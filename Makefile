@@ -1,7 +1,7 @@
 GO ?= go
 GOENV := GOWORK=off GOPROXY=off
 
-.PHONY: test test-race vet conformance check-deps verify
+.PHONY: test test-race vet conformance check-deps verify site
 
 test:
 	$(GOENV) $(GO) test -count=1 ./...
@@ -23,3 +23,6 @@ check-deps:
 	fi
 
 verify: check-deps vet test-race
+
+site:
+	cd site && $(GOENV) $(GO) vet ./... && $(GOENV) $(GO) test -count=1 ./... && $(GOENV) $(GO) run . -check

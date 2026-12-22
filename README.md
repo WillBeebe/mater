@@ -1,56 +1,143 @@
-# Mater · one decision at a time
+<h1><img src="assets/mater.svg" alt="Mater. A sleeping woman forms the horizon, with a house and a tree rooted in the layers of rock around her." width="1012"></h1>
 
-**Standalone Go library, v0.1.0.** Mater is an embeddable, stdlib-only Go 1.25+ library. An **Ada** is one running invocation, from recovery to release. A **scope** survives it. A model is an optional worker, never the owner of the scope. Replacing the worker or restarting the process must not recreate an outstanding request.
+Mater is a small Go library that sits underneath your program. It makes one decision, saves it, and only then starts the next. If the program stops halfway, the next run starts from what was saved.
 
-Consider switching from build 17 to 18 while a reader is busy. Recompute the reader's answer. If someone has already commissioned a review, however, keep that commission and check its outcome. The same loop supports both; the host chooses which rule applies before it starts.
+It’s Latin for mother. If you say it like “matter”, that’s fine too.
 
-| Host-selected scope | What can collapse | Commit boundary | Recovery |
-| --- | --- | --- | --- |
-| `Projection` | Notifications and superseded views | Install a result only under the current revision and input pin | Load the latest approved pin; abstain if unavailable |
-| `Obligation` | Notifications only | Save decision, cursor, state delta and ordered actions together | Recover the original trigger and outstanding operations before conflicting work |
+It uses only Go’s standard library. It doesn’t open connections, call AI models, keep passwords or send anything. Your program does those.
 
-There is no shared service, identity registry, external storage driver, model client, or network sender. The module has **zero external dependencies** (`go list -m all` outputs only `github.com/WillBeebe/mater`). Run `make verify` or `GOWORK=off GOPROXY=off go test -race -shuffle=on ./...` with Go 1.25 or newer.
-
-## Lifecycle
-
-```text
-host persists input or changes desired version → Signal (one buffered hint)
-                                                     ↓
-StateIdle → Run → StateRecovering (Recover) → StateReady (Next) ── empty ──→ wait for hint or reconcile tick
-                                                           ↓ ready                       │
-                                                         decide(input)                   │
-                                                           ↓                             │
-                                                         Commit(original guard, out) ────┘
-                                                           ↓ stale or more: clock.After(pause), then Signal
-Drain → StateDraining (stop admission → finish admitted pass → Release) → StateStopped
-```
-
-See the [Go contract](mater.go). `mater.New(scope, host, decide, limits)` and `mater.NewWithOptions(scope, host, decide, limits, opts)` (or `mater.NewWithReducer` with `Reducer[I,O]`) return an `Ada` exposing `Run`, `Signal`, `Drain`, and lock-free `State() LifecycleState`. `Options` injects a custom `Clock` (`Now`, `After`) and an ordered `OnTransition func(LifecycleState)` observer.
-
-- **Recover** returns a nonzero host epoch only after verifying the checkpoint and resolving or isolating outstanding work. Failure must leave no ownership behind. If `Drain` has already transitioned the invocation into `StateDraining`, recovery is skipped cleanly.
-- **Next** reads without advancing the cursor. Bound the read at source. Report item count and encoded bytes (or a safe upper bound). `ready=false` means nothing is due. A read error stops this invocation; it cannot mean success. A timer catches lost hints, not missing records.
-- **Decide** maps `I` to `O` deterministically (`func(I) (O, error)` or `Reducer[I,O]`). Put clock observations, prior answers and any sampled choices into `I`. No hidden reads, model calls, network or writes. Further inference is an action whose answer arrives as a new input.
-- **Commit** rechecks the epoch, revision, evidence, purpose and policy pins in the host transaction. `Applied` and `AlreadyApplied` can request another bounded pass with `More`. `Stale` discards the proposal; after `StaleRetries` fast retries, wait at least the reconciliation period. An ambiguous response is an error: stop, recover by the original trigger and step, and never blindly repeat the action.
-- **Release** gets a separate cleanup deadline even when the parent is canceled. Save outstanding work and the checkpoint, then surrender the fence last. A `Drain` wait timeout neither kills a goroutine nor proves that delivery stopped. Keep unresolved operations in custody. A failed release reaches both `Run` and `Drain`.
-
-## Packages
-
-| Package | Scope |
-| --- | --- |
-| [mater](mater.go) | Core `Ada` lifecycle (`LifecycleState`, `Clock`, `Options`, `NewWithOptions`, `Reducer`), durable boundary primitives ([boundary.go](boundary.go): `TupleDigest`, `RequestKey`/`RequestBinding`/`CheckRequestReplay`, `DecisionKey`, `OperationID`, `Fence`/`ValidateFence`, `BudgetLedger`), and policy gates ([policy.go](policy.go): `CheckWitnessSeparation`, `WindowGate`, `PurposeProof`/`VerifyPurpose`, `CheckpointExtension`/`VerifyCheckpointRepair`, `SpecialistSpec`, `ProfileManifest`, `ValidateManifest`, `NarrowGrant`). |
-| [activity](activity/loop.go) | Startup, coalesced signal, periodic scan and cancellation. Preserves Nectere v2.0.0 API. |
-| [decision](decision/cache.go) | Compatibility helper for reasoning versions (3 golden SHA-256 vectors) and attempt tracking. Preserves Nectere v2.0.0 API. |
-| [taskpoll](taskpoll/poll.go) | Stream silence and hard deadline with pinned [Fari source](taskpoll/progress_live.fari), generated Go, source-pin check, and parity oracle. Preserves Nectere v2.0.0 API. |
-| [effect](effect/recovery.go) | Pure classification of interrupted operations (`Recover`) and shadow parity comparison ([compare.go](effect/compare.go): `Comparison`, `Compare`, `CompareRecovery`). No authority to execute. |
-| [memory](memory/types.go) | Pure stdlib, identity-bound, rebuildable local memory engine (`Store`, atomic on-disk `FileStore`, `Engine`) separating historical attribution from live ledger duties and advisory forecasts across invariants M01–M14. |
-| [contracttest](contracttest/recovery.go) | Reusable **53-check** conformance harness: `Compatibility` (3 vectors), `Recovery` (R01–R20), `Projections` (P01–P04), `Operations` (O01–O12), and `Memory` (M01–M14), verified against reference implementations in [conformance_test.go](contracttest/conformance_test.go). |
-
-## Verification
+## Install
 
 ```sh
-GOWORK=off GOPROXY=off make verify
+go get github.com/WillBeebe/mater@v0.1.0
 ```
 
-`make verify` enforces the stdlib-only dependency invariant (`check-deps`), runs `go vet ./...`, and runs all package tests and all 53 conformance checks with `-race -shuffle=on`.
+You need Go 1.25 or newer.
 
-**Next:** [Host integration and conformance guide](INTEGRATION.md) and [contributor guidelines](AGENTS.md).
+## A complete example
+
+Three builds are waiting. Mater reviews them one at a time, and your code saves each answer.
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/WillBeebe/mater"
+)
+
+// desk is your side. It keeps the list and does the saving.
+type desk struct{ waiting, done []string }
+
+func (d *desk) Recover(context.Context, mater.Scope) (uint64, error) { return 1, nil }
+func (d *desk) Release(context.Context, mater.Owner) error           { return nil }
+
+func (d *desk) Next(_ context.Context, o mater.Owner, _ mater.Limits) (mater.Snapshot[string], bool, error) {
+	var s mater.Snapshot[string]
+	if len(d.done) == len(d.waiting) {
+		return s, false, nil
+	}
+	job := d.waiting[len(d.done)]
+	s.Guard = mater.Guard{Owner: o, Revision: uint64(len(d.done)), Trigger: job, Version: "v1"}
+	s.Items, s.Bytes, s.Input = 1, len(job), job
+	return s, true, nil
+}
+
+func (d *desk) Commit(_ context.Context, g mater.Guard, note string) (mater.Result, error) {
+	if g.Revision != uint64(len(d.done)) {
+		return mater.Result{Status: mater.Stale}, nil
+	}
+	d.done = append(d.done, note)
+	fmt.Println(note)
+	return mater.Result{Status: mater.Applied, More: len(d.done) < len(d.waiting)}, nil
+}
+
+func main() {
+	job := mater.Scope{Tenant: "demo", Application: "reader", Subject: "builds", Kind: mater.Obligation}
+	limits := mater.Limits{
+		MaxItems: 1, MaxBytes: 64,
+		PassTimeout: time.Second, Reconcile: time.Minute, Yield: time.Millisecond,
+	}
+	review := func(build string) (string, error) { return "reviewed " + build, nil }
+
+	builds := []string{"build 17", "build 18", "build 19"}
+	run, err := mater.New(job, &desk{waiting: builds}, review, limits)
+	if err != nil {
+		panic(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	run.Run(ctx)
+	fmt.Println(run.State())
+}
+```
+
+It prints:
+
+```text
+reviewed build 17
+reviewed build 18
+reviewed build 19
+stopped
+```
+
+## Does it still matter?
+
+Someone is reading build 17 when build 18 arrives. What should happen to 17? You choose before you start.
+
+| Kind | Use it when | What happens to 17 |
+| --- | --- | --- |
+| `Projection` | Only the latest answer matters | A late answer about 17 is thrown away. |
+| `Obligation` | Every request was a promise | 17 gets finished. 18 waits its turn. |
+
+## What’s the matter?
+
+Your program asked another one for something and never heard back. `effect.Recover` tells you what’s safe to do next.
+
+<table>
+<tr><th></th><th align="left">What you found out</th><th align="left">What to do</th></tr>
+<tr><td><img src="assets/recover-applied.svg" alt="A flower in full bloom" width="150"></td><td>It happened</td><td>Record it: <code>record_applied</code></td></tr>
+<tr><td><img src="assets/recover-rejected.svg" alt="A sprout whose roots have hit rock" width="150"></td><td>They refused</td><td>Record that: <code>record_rejected</code></td></tr>
+<tr><td><img src="assets/recover-observe.svg" alt="A shoot just breaking the surface" width="150"></td><td>They’re still working on it</td><td>Leave it alone: <code>observe</code></td></tr>
+<tr><td><img src="assets/recover-hold.svg" alt="A seed asleep underground" width="150"></td><td>You can’t tell</td><td>Keep it open and don’t send another: <code>hold</code></td></tr>
+<tr><td><img src="assets/recover-retry.svg" alt="The same seed, planted a second time" width="150"></td><td>It’s safe to repeat</td><td>Send the same request with the same ID: <code>retry_same</code></td></tr>
+</table>
+
+Repeating is only safe if you’re still allowed to send it, and either it definitely never arrived or the receiver recognises duplicates. `retry_same` is advice, not permission.
+
+## What’s inside
+
+| Package | What it does |
+| --- | --- |
+| [mater](mater.go) | The run itself, plus request IDs, fences, budgets and permission checks |
+| [effect](effect/recovery.go) | What to do about a request that lost its reply |
+| [memory](memory/types.go) | A local memory that keeps what was said, what’s owed and what’s a guess apart |
+| [activity](activity/loop.go) | Turns many wake-ups into one more look, with a timer in case one is missed |
+| [decision](decision/cache.go) | Reuses a saved decision when nothing it depended on has changed |
+| [taskpoll](taskpoll/poll.go) | Tells a quiet task from a stopped one |
+| [contracttest](contracttest/recovery.go) | 53 checks you can run against your own code |
+
+## Alma mater
+
+Three of these packages grew up in [Nectere](https://nectere.fyi/). Nectere 2 has a thinking loop that decides what a team of agents does after each turn. It follows fixed rules, saves the decision, then acts. Mater offers the same order of work to any Go program. `activity`, `decision` and `taskpoll` are unchanged copies of Nectere’s packages.
+
+Nothing in the [Catena family](https://catena.fyi/) uses this module yet. [The integration guide](INTEGRATION.md) covers how Nectere could.
+
+## Check it
+
+```sh
+make verify
+```
+
+This confirms there are no outside dependencies, runs `go vet`, then runs every test and all 53 checks with the race detector on.
+
+## Read next
+
+- [Add Mater to your program](INTEGRATION.md)
+- [Every rule and package in detail](REFERENCE.md)
+- [Contribute](AGENTS.md)
+
+Apache-2.0. This is version 0.1.0, an early release.
