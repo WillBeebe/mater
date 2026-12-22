@@ -1,0 +1,11 @@
+{
+  "package": "taskpoll",
+  "programs": [
+    {
+      "source": "progress_live.fari",
+      "func": "DecideProgressLive",
+      "route": "/live",
+      "output": "progress_live_gen.go"
+    }
+  ]
+}

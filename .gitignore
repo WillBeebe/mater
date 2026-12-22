@@ -1,0 +1,14 @@
+# Build and test outputs
+*.test
+*.out
+coverage.txt
+dist/
+build/
+
+# Editor and OS files
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

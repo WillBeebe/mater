@@ -1,0 +1,14 @@
+fari 2
+# Progress.Live liveness predicate for taskpoll.
+
+input streaming <00>
+input first_token_at ""
+
+res = match streaming | first_token_at
+    <01> | _         -> "yes"
+    _    | not empty -> "yes"
+    _    | _         -> "no"
+end
+
+f = a <say> $res
+serve /live $f
