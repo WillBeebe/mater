@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/WillBeebe/mater/memory/internal/farimemory"
 )
 
 // Sentinel errors returned when memory boundaries, provenance, or invariants fail closed.
@@ -45,29 +47,18 @@ const (
 
 // Valid reports whether r is a recognized source role.
 func (r SourceRole) Valid() bool {
-	switch r {
-	case RolePrimary, RoleSegment, RoleReplica, RoleExport, RoleUnresolved:
-		return true
-	default:
-		return false
-	}
+	ok, err := farimemory.TrySourceRoleValid(string(r))
+	return err == nil && ok
 }
 
 // Precedence returns the deterministic authority rank of r.
 // Local authoritative roles strictly outrank lossy exports and unresolved copies.
 func (r SourceRole) Precedence() int {
-	switch r {
-	case RolePrimary:
-		return 4
-	case RoleSegment:
-		return 3
-	case RoleReplica:
-		return 2
-	case RoleExport:
-		return 1
-	default:
+	p, err := farimemory.TrySourceRolePrecedence(string(r))
+	if err != nil {
 		return 0
 	}
+	return int(p)
 }
 
 // AttributionKind identifies the speaker or document origin of a record.
@@ -82,12 +73,8 @@ const (
 
 // Valid reports whether k is a recognized attribution kind.
 func (k AttributionKind) Valid() bool {
-	switch k {
-	case AttributionSelf, AttributionPeer, AttributionSharedDoc, AttributionSystem:
-		return true
-	default:
-		return false
-	}
+	ok, err := farimemory.TryAttributionValid(string(k))
+	return err == nil && ok
 }
 
 // RecordStatus captures mutability so late closures below the cursor are revisited.
@@ -124,7 +111,8 @@ type Audience struct {
 
 // Validate ensures all mandatory audience isolation fields are populated.
 func (a Audience) Validate() error {
-	if a.Tenant == "" || a.Subject == "" || a.Principal == "" || a.Conversation == "" || a.Purpose == "" {
+	ok, err := farimemory.TryValidateAudience(toFariAudience(a))
+	if err != nil || !ok {
 		return fmt.Errorf("%w: empty audience field", ErrAudienceMismatch)
 	}
 	return nil
@@ -164,25 +152,31 @@ type SourceManifest struct {
 
 // Validate verifies structural validity of the manifest without activating it.
 func (m SourceManifest) Validate() error {
-	if m.ManifestID == "" || m.Tenant == "" || m.Subject == "" || m.PolicyRevision == "" {
-		return fmt.Errorf("%w: manifestId, tenant, subject, and policyRevision are required", ErrInvalidManifest)
+	srcs := make([]farimemory.SourceEntryInput, len(m.Sources))
+	for i, s := range m.Sources {
+		srcs[i] = farimemory.SourceEntryInput{
+			SourceId:  s.SourceID,
+			Placement: s.Placement,
+			Lineage:   s.Lineage,
+			Role:      string(s.Role),
+			Writer:    s.Writer,
+		}
 	}
-	if len(m.Sources) == 0 {
-		return fmt.Errorf("%w: manifest must declare at least one source", ErrInvalidManifest)
+	res, err := farimemory.TryValidateManifest(farimemory.ManifestInput{
+		ManifestId:     m.ManifestID,
+		Tenant:         m.Tenant,
+		Subject:        m.Subject,
+		PolicyRevision: m.PolicyRevision,
+		Sources:        srcs,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidManifest, err)
 	}
-	seen := make(map[string]struct{}, len(m.Sources))
-	for _, s := range m.Sources {
-		if s.SourceID == "" || s.Placement == "" || s.Lineage == "" || !s.Role.Valid() {
-			return fmt.Errorf("%w: invalid source entry %q", ErrInvalidManifest, s.SourceID)
+	if !res.Ok {
+		if res.Detail != "" {
+			return fmt.Errorf("%w: %s %q", ErrInvalidManifest, res.Message, res.Detail)
 		}
-		if s.Role != RoleUnresolved && s.Writer == "" {
-			return fmt.Errorf("%w: source %q missing verified writer", ErrInvalidManifest, s.SourceID)
-		}
-		k := SourceKey(s.SourceID, s.Placement)
-		if _, dup := seen[k]; dup {
-			return fmt.Errorf("%w: duplicate source placement %q", ErrInvalidManifest, k)
-		}
-		seen[k] = struct{}{}
+		return fmt.Errorf("%w: %s", ErrInvalidManifest, res.Message)
 	}
 	return nil
 }
@@ -410,7 +404,54 @@ type GenerationReport struct {
 
 // AccountingBalanced reports whether every scanned candidate was accounted for once.
 func (r GenerationReport) AccountingBalanced() bool {
-	return r.Indexed+r.Excluded+r.Duplicates+r.Quarantined == r.Total
+	ok, err := farimemory.TryAccountingBalanced(int64(r.Total), int64(r.Indexed), int64(r.Excluded), int64(r.Duplicates), int64(r.Quarantined))
+	return err == nil && ok
+}
+
+func toFariAudience(a Audience) farimemory.AudienceInput {
+	return farimemory.AudienceInput{
+		Tenant:       a.Tenant,
+		Subject:      a.Subject,
+		Principal:    a.Principal,
+		Conversation: a.Conversation,
+		Purpose:      a.Purpose,
+		Task:         a.Task,
+	}
+}
+
+func toFariRevocation(r Revocation) farimemory.RevocationInput {
+	return farimemory.RevocationInput{
+		Tenant:       r.Tenant,
+		Subject:      r.Subject,
+		Principal:    r.Principal,
+		Conversation: r.Conversation,
+		Purpose:      r.Purpose,
+		SourceId:     r.SourceID,
+		RecordKey:    r.RecordKey,
+		EvidenceId:   r.EvidenceID,
+		AccessLabel:  r.AccessLabel,
+	}
+}
+
+func toFariRevocations(revs []Revocation) []farimemory.RevocationInput {
+	if len(revs) == 0 {
+		return nil
+	}
+	out := make([]farimemory.RevocationInput, len(revs))
+	for i, r := range revs {
+		out[i] = toFariRevocation(r)
+	}
+	return out
+}
+
+func toFariSummaryView(sum DerivedSummary) farimemory.SummaryRevView {
+	return farimemory.SummaryRevView{
+		Audience:     toFariAudience(sum.Audience),
+		SourceIds:    sum.SourceIDs,
+		RecordKeys:   sum.RecordKeys,
+		EvidenceIds:  sum.EvidenceIDs,
+		AccessLabels: sum.AccessLabels,
+	}
 }
 
 // Generation is one immutable rebuild snapshot bound to tenant, subject, and policy.

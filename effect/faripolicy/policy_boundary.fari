@@ -1,0 +1,877 @@
+fari 5
+
+export application policy_boundary
+
+profile
+    name "mater_policy_boundary"
+    max_loop_steps 65536
+    max_alloc_bytes 8388608
+    max_call_depth 24
+end
+
+export record PolicyVerdict
+    ok: Bool
+    code: Utf8<0, 64>
+    message: Utf8<0, 512>
+    needs_unicode_fold: Bool
+    detail_a: Utf8<0, 512>
+    detail_b: Utf8<0, 512>
+end
+
+export record WindowGateState
+    required: Seq<Utf8<0, 512>, 0, 512>
+    previews: Map<Utf8<0, 512>, Int64, 512>
+    finals: Set<Utf8<0, 512>, 512>
+    raw_kept: Set<Utf8<0, 512>, 512>
+end
+
+export record WindowGateOutcome
+    ok: Bool
+    code: Utf8<0, 64>
+    state: WindowGateState
+    preview_only: Seq<Utf8<0, 512>, 0, 512>
+    missing: Seq<Utf8<0, 512>, 0, 512>
+end
+
+export record ScopeInput
+    tenant: Utf8<0, 512>
+    application: Utf8<0, 512>
+    subject: Utf8<0, 512>
+    kind: UInt8
+end
+
+export record PurposeInput
+    scope: ScopeInput
+    purpose: Utf8<0, 512>
+    input_digest: Utf8<0, 512>
+    proof_digest: Utf8<0, 512>
+end
+
+export record CheckpointExtensionInput
+    intent_id: Utf8<0, 512>
+    observed_intent_id: Utf8<0, 512>
+    expected_head: Utf8<0, 512>
+    next_head: Utf8<0, 512>
+    actual_head: Utf8<0, 512>
+end
+
+export record SpecialistInput
+    name: Utf8<0, 512>
+    version: Utf8<0, 512>
+    purpose: Utf8<0, 512>
+    output_schema: Utf8<0, 512>
+    max_cost: Int64
+end
+
+export record ManifestInput
+    scope_ok: Bool
+    limits_ok: Bool
+    profile_version: Utf8<0, 512>
+    input_schema: Utf8<0, 512>
+    output_schema: Utf8<0, 512>
+    permitted_evidence: Seq<Utf8<0, 512>, 0, 512>
+    permitted_outputs: Seq<Utf8<0, 512>, 0, 512>
+    allowed_rights: Seq<Utf8<0, 512>, 0, 512>
+    specialists: Seq<SpecialistInput, 0, 256>
+end
+
+export record RequestBindingInput
+    destination: Utf8<0, 1024>
+    conversation: Utf8<0, 1024>
+    purpose: Utf8<0, 1024>
+    body_digest: Utf8<0, 1024>
+end
+
+export record FenceInput
+    owner_epoch: UInt64
+    revision: UInt64
+    task_generation: UInt64
+end
+
+export record BudgetLedgerState
+    total: Int64
+    held: Int64
+    spent: Int64
+    holds: Map<Utf8<0, 512>, Int64, 4096>
+    settled: Map<Utf8<0, 512>, Int64, 4096>
+end
+
+export record BudgetOutcome
+    ok: Bool
+    code: Utf8<0, 64>
+    state: BudgetLedgerState
+    detail_i64: Int64
+end
+
+pure fn ok_verdict() -> PolicyVerdict
+    PolicyVerdict {
+        ok: true,
+        code: "ok",
+        message: "",
+        needs_unicode_fold: false,
+        detail_a: "",
+        detail_b: "",
+    }
+end
+
+pure fn err_verdict(code: Utf8<0, 64>, msg: Utf8<0, 512>) -> PolicyVerdict
+    PolicyVerdict {
+        ok: false,
+        code: code,
+        message: msg,
+        needs_unicode_fold: false,
+        detail_a: "",
+        detail_b: "",
+    }
+end
+
+pure fn ascii_lower_byte(b: UInt8) -> UInt8
+    if b >= 65u8 && b <= 90u8 then b + 32u8 else b end
+end
+
+pure fn has_non_ascii(s: Utf8<0, 512>) -> Bool
+    let n: UInt64 = s.byte_len()
+    repeat max_iters 513 with i: UInt64 = 0u64
+        if i >= n then
+            break false
+        end
+        if s.byte_at(i).unwrap_or(0u8) >= 128u8 then
+            break true
+        end
+        continue(i + 1u64)
+    end
+end
+
+pure fn ascii_eq_fold(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Bool
+    let la: UInt64 = a.byte_len()
+    let lb: UInt64 = b.byte_len()
+    if la != lb then
+        false
+    else
+        repeat max_iters 513 with i: UInt64 = 0u64
+            if i >= la then
+                break true
+            end
+            let ba: UInt8 = ascii_lower_byte(a.byte_at(i).unwrap_or(0u8))
+            let bb: UInt8 = ascii_lower_byte(b.byte_at(i).unwrap_or(0u8))
+            if ba != bb then
+                break false
+            end
+            continue(i + 1u64)
+        end
+    end
+end
+
+pure fn cmp_str_512(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Int8
+    let la: UInt64 = a.byte_len()
+    let lb: UInt64 = b.byte_len()
+    let lim: UInt64 = if la < lb then la else lb end
+    repeat max_iters 513 with i: UInt64 = 0u64
+        if i >= lim then
+            if la < lb then
+                break -1i8
+            end
+            if la > lb then
+                break 1i8
+            end
+            break 0i8
+        end
+        let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
+        let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
+        if ba < bb then
+            break -1i8
+        end
+        if ba > bb then
+            break 1i8
+        end
+        continue(i + 1u64)
+    end
+end
+
+export pure fn check_witness_separation(worker_family: Utf8<0, 512>, witness_family: Utf8<0, 512>) -> PolicyVerdict
+    let w: Utf8<0, 512> = str_trim(worker_family)
+    let v: Utf8<0, 512> = str_trim(witness_family)
+    if str_eq(w, "") || str_eq(v, "") then
+        err_verdict("empty_family", "empty family name")
+    else
+        if ascii_eq_fold(w, v) then
+            PolicyVerdict {
+                ok: false,
+                code: "same_family",
+                message: "same family",
+                needs_unicode_fold: false,
+                detail_a: w,
+                detail_b: v,
+            }
+        else
+            if has_non_ascii(w) || has_non_ascii(v) then
+                PolicyVerdict {
+                    ok: true,
+                    code: "check_unicode",
+                    message: "",
+                    needs_unicode_fold: true,
+                    detail_a: w,
+                    detail_b: v,
+                }
+            else
+                ok_verdict()
+            end
+        end
+    end
+end
+
+pure fn set_add_512(s: Set<Utf8<0, 512>, 512>, x: Utf8<0, 512>) -> (Bool, Set<Utf8<0, 512>, 512>)
+    let r: Result<Set<Utf8<0, 512>, 512>, Unit> = s.add(x)
+    match r
+        Ok(v) -> (true, v)
+        Err(_) -> (false, s)
+    end
+end
+
+pure fn set_add_256(s: Set<Utf8<0, 512>, 256>, x: Utf8<0, 512>) -> (Bool, Set<Utf8<0, 512>, 256>)
+    let r: Result<Set<Utf8<0, 512>, 256>, Unit> = s.add(x)
+    match r
+        Ok(v) -> (true, v)
+        Err(_) -> (false, s)
+    end
+end
+
+pure fn seq_append_512(xs: Seq<Utf8<0, 512>, 0, 512>, x: Utf8<0, 512>) -> (Bool, Seq<Utf8<0, 512>, 0, 512>)
+    let r: Result<Seq<Utf8<0, 512>, 0, 512>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> (true, v)
+        Err(_) -> (false, xs)
+    end
+end
+
+pure fn map_put_512(m: Map<Utf8<0, 512>, Int64, 512>, k: Utf8<0, 512>, v: Int64) -> (Bool, Map<Utf8<0, 512>, Int64, 512>)
+    let r: Result<Map<Utf8<0, 512>, Int64, 512>, Unit> = m.put(k, v)
+    match r
+        Ok(nv) -> (true, nv)
+        Err(_) -> (false, m)
+    end
+end
+
+pure fn map_put_4096(m: Map<Utf8<0, 512>, Int64, 4096>, k: Utf8<0, 512>, v: Int64) -> (Bool, Map<Utf8<0, 512>, Int64, 4096>)
+    let r: Result<Map<Utf8<0, 512>, Int64, 4096>, Unit> = m.put(k, v)
+    match r
+        Ok(nv) -> (true, nv)
+        Err(_) -> (false, m)
+    end
+end
+
+pure fn empty_window_state() -> WindowGateState
+    WindowGateState {
+        required: [],
+        previews: map_new<Utf8<0, 512>, Int64, 512>(),
+        finals: set_new<Utf8<0, 512>, 512>(),
+        raw_kept: set_new<Utf8<0, 512>, 512>(),
+    }
+end
+
+export pure fn window_gate_init(required_tracks: Seq<Utf8<0, 512>, 0, 512>) -> WindowGateOutcome
+    if required_tracks.len() == 0u64 then
+        WindowGateOutcome {
+            ok: false,
+            code: "no_required",
+            state: empty_window_state(),
+            preview_only: [],
+            missing: [],
+        }
+    else
+        let seed_seen: Set<Utf8<0, 512>, 512> = set_new<Utf8<0, 512>, 512>()
+        let seed_req: Seq<Utf8<0, 512>, 0, 512> = []
+        let acc: (Bool, Set<Utf8<0, 512>, 512>, Seq<Utf8<0, 512>, 0, 512>) = fold required_tracks init (true, seed_seen, seed_req) max_steps 512 |cur, raw|
+                let tr: Utf8<0, 512> = str_trim(raw)
+                if str_eq(tr, "") then
+                    fold_break((false, cur.1, cur.2))
+                else
+                    if cur.1.has(tr) then
+                        fold_continue(cur)
+                    else
+                        let sr: (Bool, Set<Utf8<0, 512>, 512>) = set_add_512(cur.1, tr)
+                        let ar: (Bool, Seq<Utf8<0, 512>, 0, 512>) = seq_append_512(cur.2, tr)
+                        if !sr.0 || !ar.0 then
+                            fold_break((false, cur.1, cur.2))
+                        else
+                            fold_continue((true, sr.1, ar.1))
+                        end
+                    end
+                end
+            end
+        if !acc.0 then
+            WindowGateOutcome {
+                ok: false,
+                code: "empty_track",
+                state: empty_window_state(),
+                preview_only: [],
+                missing: [],
+            }
+        else
+            WindowGateOutcome {
+                ok: true,
+                code: "ok",
+                state: WindowGateState {
+                    required: acc.2,
+                    previews: map_new<Utf8<0, 512>, Int64, 512>(),
+                    finals: set_new<Utf8<0, 512>, 512>(),
+                    raw_kept: set_new<Utf8<0, 512>, 512>(),
+                },
+                preview_only: [],
+                missing: [],
+            }
+        end
+    end
+end
+
+export pure fn window_gate_record_preview(st: WindowGateState, track: Utf8<0, 512>) -> WindowGateOutcome
+    if st.required.len() == 0u64 then
+        WindowGateOutcome { ok: false, code: "uninitialized", state: st, preview_only: [], missing: [] }
+    else
+        let tr: Utf8<0, 512> = str_trim(track)
+        if str_eq(tr, "") then
+            WindowGateOutcome { ok: false, code: "empty_track", state: st, preview_only: [], missing: [] }
+        else
+            let prev: Int64 = st.previews.get(tr).unwrap_or(0i64)
+            let pr: (Bool, Map<Utf8<0, 512>, Int64, 512>) = map_put_512(st.previews, tr, prev + 1i64)
+            if !pr.0 then
+                WindowGateOutcome { ok: false, code: "capacity_exceeded", state: st, preview_only: [], missing: [] }
+            else
+                let next_st: WindowGateState = WindowGateState { ..st, previews: pr.1 }
+                WindowGateOutcome { ok: true, code: "ok", state: next_st, preview_only: [], missing: [] }
+            end
+        end
+    end
+end
+
+export pure fn window_gate_record_final(st: WindowGateState, track: Utf8<0, 512>) -> WindowGateOutcome
+    if st.required.len() == 0u64 then
+        WindowGateOutcome { ok: false, code: "uninitialized", state: st, preview_only: [], missing: [] }
+    else
+        let tr: Utf8<0, 512> = str_trim(track)
+        if str_eq(tr, "") then
+            WindowGateOutcome { ok: false, code: "empty_track", state: st, preview_only: [], missing: [] }
+        else
+            let fr: (Bool, Set<Utf8<0, 512>, 512>) = set_add_512(st.finals, tr)
+            let kr: (Bool, Set<Utf8<0, 512>, 512>) = set_add_512(st.raw_kept, tr)
+            if !fr.0 || !kr.0 then
+                WindowGateOutcome { ok: false, code: "capacity_exceeded", state: st, preview_only: [], missing: [] }
+            else
+                let next_st: WindowGateState = WindowGateState { ..st, finals: fr.1, raw_kept: kr.1 }
+                WindowGateOutcome { ok: true, code: "ok", state: next_st, preview_only: [], missing: [] }
+            end
+        end
+    end
+end
+
+export pure fn window_gate_try_apply(st: WindowGateState) -> WindowGateOutcome
+    if st.required.len() == 0u64 then
+        WindowGateOutcome { ok: false, code: "uninitialized", state: st, preview_only: [], missing: [] }
+    else
+        let empty_po: Seq<Utf8<0, 512>, 0, 512> = []
+        let empty_m: Seq<Utf8<0, 512>, 0, 512> = []
+        let res: (Seq<Utf8<0, 512>, 0, 512>, Seq<Utf8<0, 512>, 0, 512>) = fold st.required init (empty_po, empty_m) max_steps 512 |cur, req|
+                if !st.finals.has(req) || !st.raw_kept.has(req) then
+                    if st.previews.get(req).unwrap_or(0i64) > 0i64 && !st.finals.has(req) then
+                        let ar: (Bool, Seq<Utf8<0, 512>, 0, 512>) = seq_append_512(cur.0, req)
+                        fold_continue((ar.1, cur.1))
+                    else
+                        let ar: (Bool, Seq<Utf8<0, 512>, 0, 512>) = seq_append_512(cur.1, req)
+                        fold_continue((cur.0, ar.1))
+                    end
+                else
+                    fold_continue(cur)
+                end
+            end
+        if res.0.len() > 0u64 || res.1.len() > 0u64 then
+            WindowGateOutcome { ok: false, code: "incomplete", state: st, preview_only: res.0, missing: res.1 }
+        else
+            WindowGateOutcome { ok: true, code: "ok", state: st, preview_only: [], missing: [] }
+        end
+    end
+end
+
+export pure fn window_gate_raw_retained(st: WindowGateState) -> Bool
+    if st.required.len() == 0u64 then
+        false
+    else
+        fold st.required init true max_steps 512 |ok, req|
+            if !ok then
+                fold_break(false)
+            else
+                if !st.finals.has(req) || !st.raw_kept.has(req) then
+                    fold_break(false)
+                else
+                    fold_continue(true)
+                end
+            end
+        end
+    end
+end
+
+pure fn scope_is_zero(s: ScopeInput) -> Bool
+    str_eq(s.tenant, "") && str_eq(s.application, "") && str_eq(s.subject, "") && s.kind == 0u8
+end
+
+pure fn scope_eq(a: ScopeInput, b: ScopeInput) -> Bool
+    str_eq(a.tenant, b.tenant) && str_eq(a.application, b.application) && str_eq(a.subject, b.subject) && a.kind == b.kind
+end
+
+export pure fn verify_purpose(expected: PurposeInput, actual: PurposeInput) -> PolicyVerdict
+    if str_eq(str_trim(expected.purpose), "") || str_eq(str_trim(actual.purpose), "") then
+        err_verdict("empty_purpose", "purpose must be non-empty")
+    else
+        if !str_eq(actual.purpose, expected.purpose) then
+            PolicyVerdict {
+                ok: false,
+                code: "purpose_mismatch",
+                message: "purpose mismatch",
+                needs_unicode_fold: false,
+                detail_a: expected.purpose,
+                detail_b: actual.purpose,
+            }
+        else
+            if !scope_is_zero(expected.scope) && !scope_eq(actual.scope, expected.scope) then
+                err_verdict("scope_mismatch", "scope mismatch")
+            else
+                if !str_eq(expected.input_digest, "") && !str_eq(actual.input_digest, expected.input_digest) then
+                    err_verdict("input_mismatch", "input digest mismatch")
+                else
+                    if !str_eq(expected.proof_digest, "") && !str_eq(actual.proof_digest, expected.proof_digest) then
+                        err_verdict("proof_mismatch", "proof digest mismatch")
+                    else
+                        ok_verdict()
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn verify_checkpoint_repair(ext: CheckpointExtensionInput) -> PolicyVerdict
+    let missing_req: Bool = str_eq(str_trim(ext.intent_id), "") || str_eq(str_trim(ext.expected_head), "") || str_eq(str_trim(ext.next_head), "") || str_eq(str_trim(ext.actual_head), "")
+    if missing_req || str_eq(ext.expected_head, ext.next_head) then
+        err_verdict("invalid", "invalid checkpoint extension")
+    else
+        if !str_eq(ext.observed_intent_id, "") && !str_eq(ext.observed_intent_id, ext.intent_id) then
+            PolicyVerdict {
+                ok: false,
+                code: "intent_mismatch",
+                message: "intent mismatch",
+                needs_unicode_fold: false,
+                detail_a: ext.intent_id,
+                detail_b: ext.observed_intent_id,
+            }
+        else
+            if str_eq(ext.actual_head, ext.expected_head) then
+                PolicyVerdict {
+                    ok: false,
+                    code: "not_applied",
+                    message: "head remains at expected",
+                    needs_unicode_fold: false,
+                    detail_a: ext.expected_head,
+                    detail_b: "",
+                }
+            else
+                if !str_eq(ext.actual_head, ext.next_head) then
+                    PolicyVerdict {
+                        ok: false,
+                        code: "mismatch",
+                        message: "checkpoint head diverged",
+                        needs_unicode_fold: false,
+                        detail_a: ext.next_head,
+                        detail_b: ext.actual_head,
+                    }
+                else
+                    ok_verdict()
+                end
+            end
+        end
+    end
+end
+
+pure fn all_entries_non_empty(xs: Seq<Utf8<0, 512>, 0, 512>, msg: Utf8<0, 512>) -> PolicyVerdict
+    fold xs init ok_verdict() max_steps 512 |acc, item|
+        if !acc.ok then
+            fold_break(acc)
+        else
+            if str_eq(str_trim(item), "") then
+                fold_break(err_verdict("empty_entry", msg))
+            else
+                fold_continue(acc)
+            end
+        end
+    end
+end
+
+export pure fn validate_manifest(m: ManifestInput) -> PolicyVerdict
+    if !m.scope_ok then
+        err_verdict("bad_scope", "invalid scope")
+    else
+        if str_eq(str_trim(m.profile_version), "") || str_eq(str_trim(m.input_schema), "") then
+            err_verdict("missing_version_input", "profile version and input schema are required")
+        else
+            if !m.limits_ok then
+                err_verdict("bad_limits", "invalid limits")
+            else
+                if str_eq(str_trim(m.output_schema), "") && m.permitted_outputs.len() == 0u64 then
+                    err_verdict("missing_output", "output schema or permitted outputs required")
+                else
+                    if m.permitted_evidence.len() == 0u64 then
+                        err_verdict("missing_evidence", "at least one permitted evidence pin is required")
+                    else
+                        let v_ev: PolicyVerdict = all_entries_non_empty(m.permitted_evidence, "empty permitted evidence entry")
+                        if !v_ev.ok then
+                            v_ev
+                        else
+                            let v_out: PolicyVerdict = all_entries_non_empty(m.permitted_outputs, "empty permitted output entry")
+                            if !v_out.ok then
+                                v_out
+                            else
+                                let v_rights: PolicyVerdict = all_entries_non_empty(m.allowed_rights, "empty allowed right")
+                                if !v_rights.ok then
+                                    v_rights
+                                else
+                                    let seen_init: Set<Utf8<0, 512>, 256> = set_new<Utf8<0, 512>, 256>()
+                                    let sp_res: (PolicyVerdict, Set<Utf8<0, 512>, 256>) = fold m.specialists init (ok_verdict(), seen_init) max_steps 256 |cur, sp|
+                                            if !cur.0.ok then
+                                                fold_break(cur)
+                                            else
+                                                let sname: Utf8<0, 512> = str_trim(sp.name)
+                                                if str_eq(sname, "") || str_eq(str_trim(sp.version), "") || str_eq(str_trim(sp.purpose), "") then
+                                                    fold_break((err_verdict("bad_specialist", "specialist name, version, and purpose are required"), cur.1))
+                                                else
+                                                    if sp.max_cost < 0i64 then
+                                                        fold_break((PolicyVerdict {
+                                                            ok: false,
+                                                            code: "neg_specialist_cost",
+                                                            message: "specialist has negative max cost",
+                                                            needs_unicode_fold: false,
+                                                            detail_a: sname,
+                                                            detail_b: "",
+                                                        }, cur.1))
+                                                    else
+                                                        if cur.1.has(sname) then
+                                                            fold_break((PolicyVerdict {
+                                                                ok: false,
+                                                                code: "dup_specialist",
+                                                                message: "duplicate specialist",
+                                                                needs_unicode_fold: false,
+                                                                detail_a: sname,
+                                                                detail_b: "",
+                                                            }, cur.1))
+                                                        else
+                                                            let sr: (Bool, Set<Utf8<0, 512>, 256>) = set_add_256(cur.1, sname)
+                                                            fold_continue((cur.0, sr.1))
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    sp_res.0
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn narrow_grant(admitted: Seq<Utf8<0, 512>, 0, 512>, current: Seq<Utf8<0, 512>, 0, 512>) -> Seq<Utf8<0, 512>, 0, 512>
+    if admitted.len() == 0u64 || current.len() == 0u64 then
+        []
+    else
+        let allowed_init: Set<Utf8<0, 512>, 512> = set_new<Utf8<0, 512>, 512>()
+        let allowed: Set<Utf8<0, 512>, 512> = fold current init allowed_init max_steps 512 |acc, r|
+            let tr: Utf8<0, 512> = str_trim(r)
+            if str_eq(tr, "") then fold_continue(acc) else fold_continue(set_add_512(acc, tr).1) end
+        end
+        let seen_init: Set<Utf8<0, 512>, 512> = set_new<Utf8<0, 512>, 512>()
+        let out_init: Seq<Utf8<0, 512>, 0, 512> = []
+        let filtered: (Set<Utf8<0, 512>, 512>, Seq<Utf8<0, 512>, 0, 512>) = fold admitted init (seen_init, out_init) max_steps 512 |cur, r|
+                let tr: Utf8<0, 512> = str_trim(r)
+                if str_eq(tr, "") || !allowed.has(tr) || cur.0.has(tr) then
+                    fold_continue(cur)
+                else
+                    fold_continue((set_add_512(cur.0, tr).1, seq_append_512(cur.1, tr).1))
+                end
+            end
+        filtered.1.sort(cmp_str_512)
+    end
+end
+
+export pure fn validate_request_key(scope_ok: Bool, auth_source: Utf8<0, 512>, request_id: Utf8<0, 512>) -> Bool
+    scope_ok && !str_eq(str_trim(auth_source), "") && !str_eq(str_trim(request_id), "")
+end
+
+export pure fn validate_request_binding(b: RequestBindingInput) -> Bool
+    let d_ok: Bool = !str_eq(str_trim(b.destination), "") && !str_eq(str_trim(b.conversation), "")
+    let p_ok: Bool = !str_eq(str_trim(b.purpose), "") && !str_eq(str_trim(b.body_digest), "")
+    d_ok && p_ok
+end
+
+pure fn request_binding_is_blank(b: RequestBindingInput) -> Bool
+    let d_blank: Bool = str_eq(str_trim(b.destination), "") && str_eq(str_trim(b.conversation), "")
+    let p_blank: Bool = str_eq(str_trim(b.purpose), "") && str_eq(str_trim(b.body_digest), "")
+    d_blank && p_blank
+end
+
+pure fn request_binding_eq(a: RequestBindingInput, b: RequestBindingInput) -> Bool
+    let d_eq: Bool = str_eq(a.destination, b.destination) && str_eq(a.conversation, b.conversation)
+    let p_eq: Bool = str_eq(a.purpose, b.purpose) && str_eq(a.body_digest, b.body_digest)
+    d_eq && p_eq
+end
+
+export pure fn check_request_replay(has_existing: Bool, existing: RequestBindingInput, incoming: RequestBindingInput) -> Utf8<0, 32>
+    if request_binding_is_blank(incoming) then
+        "conflict"
+    else
+        if !has_existing then
+            "new"
+        else
+            if request_binding_is_blank(existing) || !request_binding_eq(existing, incoming) then
+                "conflict"
+            else
+                "identical"
+            end
+        end
+    end
+end
+
+export pure fn validate_decision_key(scope_ok: Bool, trigger: Utf8<0, 512>, version: Utf8<0, 512>) -> Bool
+    scope_ok && !str_eq(str_trim(trigger), "") && !str_eq(str_trim(version), "")
+end
+
+export pure fn operation_id_inputs_valid(decision_id: Utf8<0, 512>, slot: Utf8<0, 512>) -> Bool
+    !str_eq(str_trim(decision_id), "") && !str_eq(str_trim(slot), "")
+end
+
+export pure fn validate_fence(expected: FenceInput, actual: FenceInput) -> PolicyVerdict
+    if expected.owner_epoch == 0u64 || actual.owner_epoch == 0u64 then
+        err_verdict("invalid_fence", "owner epoch must be nonzero")
+    else
+        if actual.owner_epoch != expected.owner_epoch then
+            err_verdict("stale_epoch", "owner epoch mismatch")
+        else
+            if actual.revision != expected.revision then
+                err_verdict("stale_revision", "revision mismatch")
+            else
+                if actual.task_generation != expected.task_generation then
+                    err_verdict("stale_task_generation", "task generation mismatch")
+                else
+                    ok_verdict()
+                end
+            end
+        end
+    end
+end
+
+pure fn empty_budget_state() -> BudgetLedgerState
+    BudgetLedgerState {
+        total: 0i64,
+        held: 0i64,
+        spent: 0i64,
+        holds: map_new<Utf8<0, 512>, Int64, 4096>(),
+        settled: map_new<Utf8<0, 512>, Int64, 4096>(),
+    }
+end
+
+export pure fn budget_ledger_new(total: Int64) -> BudgetOutcome
+    if total < 0i64 then
+        BudgetOutcome { ok: false, code: "invalid_budget", state: empty_budget_state(), detail_i64: total }
+    else
+        BudgetOutcome {
+            ok: true,
+            code: "ok",
+            state: BudgetLedgerState {
+                total: total,
+                held: 0i64,
+                spent: 0i64,
+                holds: map_new<Utf8<0, 512>, Int64, 4096>(),
+                settled: map_new<Utf8<0, 512>, Int64, 4096>(),
+            },
+            detail_i64: 0i64,
+        }
+    end
+end
+
+export pure fn budget_ledger_available(st: BudgetLedgerState) -> Int64
+    st.total - st.spent - st.held
+end
+
+export pure fn budget_ledger_reserve(st: BudgetLedgerState, op_id: Utf8<0, 512>, max_cost: Int64) -> BudgetOutcome
+    if str_eq(str_trim(op_id), "") || max_cost <= 0i64 then
+        BudgetOutcome { ok: false, code: "invalid_budget", state: st, detail_i64: max_cost }
+    else
+        if st.holds.has(op_id) then
+            BudgetOutcome { ok: false, code: "exists_held", state: st, detail_i64: 0i64 }
+        else
+            if st.settled.has(op_id) then
+                BudgetOutcome { ok: false, code: "exists_settled", state: st, detail_i64: 0i64 }
+            else
+                let avail: Int64 = st.total - st.spent - st.held
+                if max_cost > avail then
+                    BudgetOutcome { ok: false, code: "insufficient", state: st, detail_i64: avail }
+                else
+                    let hr: (Bool, Map<Utf8<0, 512>, Int64, 4096>) = map_put_4096(st.holds, op_id, max_cost)
+                    if !hr.0 then
+                        BudgetOutcome { ok: false, code: "capacity_exceeded", state: st, detail_i64: avail }
+                    else
+                        let next_st: BudgetLedgerState = BudgetLedgerState {
+                            ..st,
+                            held: st.held + max_cost,
+                            holds: hr.1,
+                        }
+                        BudgetOutcome { ok: true, code: "ok", state: next_st, detail_i64: avail - max_cost }
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn budget_ledger_settle(st: BudgetLedgerState, op_id: Utf8<0, 512>, actual_cost: Int64) -> BudgetOutcome
+    if str_eq(str_trim(op_id), "") || actual_cost < 0i64 then
+        BudgetOutcome { ok: false, code: "invalid_budget", state: st, detail_i64: actual_cost }
+    else
+        if !st.holds.has(op_id) then
+            BudgetOutcome { ok: false, code: "missing", state: st, detail_i64: 0i64 }
+        else
+            let reserved: Int64 = st.holds.get(op_id).unwrap_or(0i64)
+            if actual_cost > reserved then
+                BudgetOutcome { ok: false, code: "overrun", state: st, detail_i64: reserved }
+            else
+                let sr: (Bool, Map<Utf8<0, 512>, Int64, 4096>) = map_put_4096(st.settled, op_id, actual_cost)
+                if !sr.0 then
+                    BudgetOutcome { ok: false, code: "capacity_exceeded", state: st, detail_i64: reserved }
+                else
+                    let next_st: BudgetLedgerState = BudgetLedgerState {
+                        ..st,
+                        held: st.held - reserved,
+                        spent: st.spent + actual_cost,
+                        holds: st.holds.delete(op_id),
+                        settled: sr.1,
+                    }
+                    BudgetOutcome { ok: true, code: "ok", state: next_st, detail_i64: reserved }
+                end
+            end
+        end
+    end
+end
+
+export pure fn budget_ledger_release(st: BudgetLedgerState, op_id: Utf8<0, 512>) -> BudgetOutcome
+    if str_eq(str_trim(op_id), "") then
+        BudgetOutcome { ok: false, code: "invalid_budget", state: st, detail_i64: 0i64 }
+    else
+        if !st.holds.has(op_id) then
+            BudgetOutcome { ok: false, code: "missing", state: st, detail_i64: 0i64 }
+        else
+            let reserved: Int64 = st.holds.get(op_id).unwrap_or(0i64)
+            let next_st: BudgetLedgerState = BudgetLedgerState {
+                ..st,
+                held: st.held - reserved,
+                holds: st.holds.delete(op_id),
+            }
+            BudgetOutcome { ok: true, code: "ok", state: next_st, detail_i64: reserved }
+        end
+    end
+end
+
+export pure fn spec_witness_entry(w: Utf8<0, 512>) -> Bool
+    spec_witness_ok(w, "family-b")
+end
+
+export pure fn spec_witness_ok(w: Utf8<0, 512>, v: Utf8<0, 512>) -> Bool
+    check_witness_separation(w, v).ok
+end
+
+export pure fn spec_window_lifecycle_ok() -> Bool
+    let g0: WindowGateOutcome = window_gate_init(["audio", "frames", "audio"])
+    let g1: WindowGateOutcome = window_gate_record_preview(g0.state, "audio")
+    let a1: WindowGateOutcome = window_gate_try_apply(g1.state)
+    let g2: WindowGateOutcome = window_gate_record_final(g1.state, "frames")
+    let g3: WindowGateOutcome = window_gate_record_final(g2.state, "audio")
+    let g4: WindowGateOutcome = window_gate_record_preview(g3.state, "audio")
+    let a2: WindowGateOutcome = window_gate_try_apply(g4.state)
+    g0.ok && !a1.ok && !window_gate_raw_retained(g2.state) && window_gate_raw_retained(g4.state) && a2.ok
+end
+
+export pure fn spec_budget_lifecycle_ok(total: Int64, reserve_amt: Int64, settle_amt: Int64) -> Bool
+    let b0: BudgetOutcome = budget_ledger_new(total)
+    if !b0.ok then
+        total < 0i64
+    else
+        let r1: BudgetOutcome = budget_ledger_reserve(b0.state, "op-1", reserve_amt)
+        let s1: BudgetOutcome = budget_ledger_settle(r1.state, "op-1", settle_amt)
+        let r_again: BudgetOutcome = budget_ledger_reserve(s1.state, "op-1", 1i64)
+        let r2: BudgetOutcome = budget_ledger_reserve(s1.state, "op-2", 1i64)
+        let rel: BudgetOutcome = budget_ledger_release(r2.state, "op-2")
+        r1.ok && s1.ok && !r_again.ok && r2.ok && rel.ok && budget_ledger_available(rel.state) == (total - settle_amt)
+    end
+end
+
+export pure fn spec_narrow_grant_size(allow_extra: Bool) -> Int64
+    let cur: Seq<Utf8<0, 512>, 0, 512> = if allow_extra then ["read", "propose", "admin"] else ["read", "admin"] end
+    let res: Seq<Utf8<0, 512>, 0, 512> = narrow_grant(["read", "propose", "read"], cur)
+    if allow_extra then
+        if res.len() == 2u64 then 2i64 else -1i64 end
+    else
+        if res.len() == 1u64 then 1i64 else -1i64 end
+    end
+end
+
+export pure fn spec_checkpoint_is(obs_intent: Utf8<0, 512>, actual_head: Utf8<0, 512>, want_code: Utf8<0, 64>) -> Bool
+    let code: Utf8<0, 64> = verify_checkpoint_repair(CheckpointExtensionInput {
+        intent_id: "i1",
+        observed_intent_id: obs_intent,
+        expected_head: "h1",
+        next_head: "h2",
+        actual_head: actual_head,
+    }).code
+    str_eq(code, want_code)
+end
+
+export pure fn spec_fence_is(exp_rev: Int64, act_epoch: Int64, act_rev: Int64, want_code: Utf8<0, 64>) -> Bool
+    let code: Utf8<0, 64> = validate_fence(
+        FenceInput { owner_epoch: 2u64, revision: exp_rev as UInt64, task_generation: 3u64 },
+        FenceInput { owner_epoch: act_epoch as UInt64, revision: act_rev as UInt64, task_generation: 3u64 },
+    ).code
+    str_eq(code, want_code)
+end
+
+export pure fn spec_replay_is(dest: Utf8<0, 1024>, want: Utf8<0, 32>) -> Bool
+    let b: RequestBindingInput = RequestBindingInput {
+        destination: "room-a",
+        conversation: "c1",
+        purpose: "inspect",
+        body_digest: "d1",
+    }
+    let got: Utf8<0, 32> = check_request_replay(true, b, RequestBindingInput { ..b, destination: dest })
+    str_eq(got, want)
+end
+
+export pure fn spec_purpose_is(actual_purpose: Utf8<0, 512>, actual_proof: Utf8<0, 512>, want_code: Utf8<0, 64>) -> Bool
+    let s: ScopeInput = ScopeInput { tenant: "t1", application: "app1", subject: "s1", kind: 1u8 }
+    let exp: PurposeInput = PurposeInput { scope: s, purpose: "review", input_digest: "d1", proof_digest: "p1" }
+    let act: PurposeInput = PurposeInput { scope: s, purpose: actual_purpose, input_digest: "d1", proof_digest: actual_proof }
+    str_eq(verify_purpose(exp, act).code, want_code)
+end
+
+export pure fn spec_manifest_is(neg_cost: Bool, dup_spec: Bool, want_code: Utf8<0, 64>) -> Bool
+    let s1: SpecialistInput = SpecialistInput { name: "r1", version: "1", purpose: "audit", output_schema: "v1", max_cost: if neg_cost then -1i64 else 10i64 end }
+    let specs: Seq<SpecialistInput, 0, 256> = if dup_spec then [s1, s1] else [s1] end
+    let m: ManifestInput = ManifestInput {
+        scope_ok: true,
+        limits_ok: true,
+        profile_version: "v1",
+        input_schema: "in/v1",
+        output_schema: "out/v1",
+        permitted_evidence: ["ev1"],
+        permitted_outputs: [],
+        allowed_rights: ["read"],
+        specialists: specs,
+    }
+    str_eq(validate_manifest(m).code, want_code)
+end

@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/WillBeebe/mater/memory/internal/farimemory"
 )
 
 const defaultPageSize = 64
@@ -78,28 +80,23 @@ func buildGeneration(
 
 	// M02: Require a single primary writer per lineage; competing primary writers
 	// across placements conflict regardless of wall clock.
-	primaryWriters := make(map[string][]SourceEntry)
-	for _, e := range sortedEntries {
-		if e.Role == RolePrimary {
-			primaryWriters[e.Lineage] = append(primaryWriters[e.Lineage], e)
+	srcInputs := make([]farimemory.SourceEntryInput, len(sortedEntries))
+	for i, e := range sortedEntries {
+		srcInputs[i] = farimemory.SourceEntryInput{
+			SourceId:  e.SourceID,
+			Placement: e.Placement,
+			Lineage:   e.Lineage,
+			Role:      string(e.Role),
+			Writer:    e.Writer,
 		}
 	}
-	for lineage, writers := range primaryWriters {
-		if len(writers) > 1 {
-			distinctWriters := make(map[string]struct{})
-			placements := make([]string, 0, len(writers))
-			for _, w := range writers {
-				distinctWriters[w.Writer] = struct{}{}
-				placements = append(placements, SourceKey(w.SourceID, w.Placement))
-			}
-			if len(distinctWriters) > 1 || len(writers) > 1 {
-				sort.Strings(placements)
-				report.Conflicts = append(report.Conflicts, ConflictDetail{
-					LogicalID:  "lineage:" + lineage,
-					Placements: placements,
-					Reason:     "multiple primary writers declared for lineage",
-				})
-			}
+	if lcs, lerr := farimemory.TryCheckPrimaryWriterConflicts(srcInputs); lerr == nil {
+		for _, lc := range lcs {
+			report.Conflicts = append(report.Conflicts, ConflictDetail{
+				LogicalID:  lc.LogicalId,
+				Placements: lc.Placements,
+				Reason:     lc.Reason,
+			})
 		}
 	}
 
@@ -279,48 +276,37 @@ func buildGeneration(
 			covMap[skey] = cov
 		}
 
-		// Step 1: Exclusions (fixtures, credentials, raw tools, private reasoning, deletions).
-		if rec.Fixture || rec.HasCredentials || rec.RawToolOutput || rec.PrivateReasoning || rec.Status == RecordDeleted {
+		computedDigest := sha256String(rec.Body)
+		decision, derr := farimemory.TryClassifySourceRecord(farimemory.RecordClassifyInput{
+			Tenant: rec.Tenant, Subject: rec.Subject, Role: string(rec.Role),
+			RecordKey: rec.RecordKey, Principal: rec.Principal, Conversation: rec.Conversation,
+			Author: rec.Author, Attribution: string(rec.Attribution), Status: string(rec.Status),
+			ClaimRef: rec.ClaimRef, Supersedes: rec.Supersedes, ContentDigest: rec.ContentDigest,
+			Fixture: rec.Fixture, HasCredentials: rec.HasCredentials,
+			RawToolOutput: rec.RawToolOutput, PrivateReasoning: rec.PrivateReasoning,
+		}, tenant, subject, computedDigest)
+		if derr != nil {
+			decision = "quarantine"
+		}
+		if decision == "exclude" {
 			cov.Excluded++
 			report.Excluded++
 			continue
 		}
-
-		// Step 2: Quarantine checks (tenant/subject mismatch, unresolved role, missing provenance, tampered digest, revocation).
-		if rec.Tenant != tenant || rec.Subject != subject || rec.Role == RoleUnresolved || !rec.Role.Valid() {
+		if decision != "accept" {
 			cov.Quarantined++
 			report.Quarantined++
-			continue
-		}
-		if rec.RecordKey == "" || rec.Principal == "" || rec.Conversation == "" || rec.Author == "" || !rec.Attribution.Valid() {
-			cov.Quarantined++
-			report.Quarantined++
-			continue
-		}
-		if rec.ClaimRef != "" && rec.Supersedes == rec.ClaimRef {
-			cov.Quarantined++
-			report.Quarantined++
-			report.Conflicts = append(report.Conflicts, ConflictDetail{
-				LogicalID:  effectiveLogicalID(rec),
-				RecordKey:  rec.RecordKey,
-				Version:    rec.Version,
-				Placements: []string{skey},
-				Reason:     "self-referential correction cycle",
-			})
-			continue
-		}
-		computedDigest := sha256String(rec.Body)
-		if rec.ContentDigest != "" && rec.ContentDigest != computedDigest {
-			cov.Quarantined++
-			report.Quarantined++
-			report.Conflicts = append(report.Conflicts, ConflictDetail{
-				LogicalID:  effectiveLogicalID(rec),
-				RecordKey:  rec.RecordKey,
-				Version:    rec.Version,
-				Placements: []string{skey},
-				Digests:    []string{rec.ContentDigest, computedDigest},
-				Reason:     "content digest mismatch",
-			})
+			if decision == "quarantine_cycle" || decision == "quarantine_digest" {
+				cd := ConflictDetail{
+					LogicalID: effectiveLogicalID(rec), RecordKey: rec.RecordKey, Version: rec.Version,
+					Placements: []string{skey}, Reason: "self-referential correction cycle",
+				}
+				if decision == "quarantine_digest" {
+					cd.Reason = "content digest mismatch"
+					cd.Digests = []string{rec.ContentDigest, computedDigest}
+				}
+				report.Conflicts = append(report.Conflicts, cd)
+			}
 			continue
 		}
 		rec.ContentDigest = computedDigest
@@ -376,7 +362,8 @@ func buildGeneration(
 		var closedConflict *ConflictDetail
 		if prev, hasPrev := priorByGroup[gk]; hasPrev && prev.Status == RecordClosed {
 			for _, cur := range batch {
-				if cur.ev.Version <= prev.Version && (cur.ev.ContentDigest != prev.ContentDigest || cur.ev.Status != prev.Status) {
+				vc, vcErr := farimemory.TryClosedVersionConflict(cur.ev.Version, prev.Version, cur.ev.ContentDigest, prev.ContentDigest, string(cur.ev.Status), string(prev.Status))
+				if vcErr != nil || vc {
 					skey := SourceKey(cur.ev.SourceID, cur.ev.Placement)
 					closedConflict = &ConflictDetail{
 						LogicalID:  cur.ev.LogicalID,
@@ -402,25 +389,22 @@ func buildGeneration(
 
 		// Rank candidates by RolePrecedence descending, then non-lossy before lossy.
 		// Wall-clock timestamps (UpdatedAt) are NEVER used to break ties or pick winners.
+		toRank := func(ev Evidence) farimemory.CandidateRankInput {
+			return farimemory.CandidateRankInput{
+				Role:          string(ev.Role),
+				Lossy:         ev.Lossy,
+				SourceId:      ev.SourceID,
+				Placement:     ev.Placement,
+				RecordKey:     ev.RecordKey,
+				ContentDigest: ev.ContentDigest,
+			}
+		}
 		sort.SliceStable(batch, func(i, j int) bool {
-			ri := batch[i].ev.Role.Precedence()
-			rj := batch[j].ev.Role.Precedence()
-			if ri != rj {
-				return ri > rj
+			c, cerr := farimemory.TryCompareCandidatePriority(toRank(batch[i].ev), toRank(batch[j].ev))
+			if cerr != nil {
+				return false
 			}
-			if batch[i].ev.Lossy != batch[j].ev.Lossy {
-				return !batch[i].ev.Lossy
-			}
-			if batch[i].ev.SourceID != batch[j].ev.SourceID {
-				return batch[i].ev.SourceID < batch[j].ev.SourceID
-			}
-			if batch[i].ev.Placement != batch[j].ev.Placement {
-				return batch[i].ev.Placement < batch[j].ev.Placement
-			}
-			if batch[i].ev.RecordKey != batch[j].ev.RecordKey {
-				return batch[i].ev.RecordKey < batch[j].ev.RecordKey
-			}
-			return batch[i].ev.ContentDigest < batch[j].ev.ContentDigest
+			return c < 0
 		})
 
 		top := batch[0]
@@ -458,22 +442,31 @@ func buildGeneration(
 		digests := make(map[string]struct{})
 		placements := make([]string, 0, len(authoritativeTier))
 		placementSet := make(map[string]struct{})
-		conflict := false
-		for _, c := range authoritativeTier {
+		tierInputs := make([]farimemory.CandidateTierInput, len(authoritativeTier))
+		for i, c := range authoritativeTier {
 			digests[c.ev.ContentDigest] = struct{}{}
 			p := SourceKey(c.ev.SourceID, c.ev.Placement)
 			if _, seen := placementSet[p]; !seen {
 				placementSet[p] = struct{}{}
 				placements = append(placements, p)
 			}
-			if c.ev.ContentDigest != top.ev.ContentDigest ||
-				c.ev.ClaimRef != top.ev.ClaimRef ||
-				c.ev.Supersedes != top.ev.Supersedes ||
-				c.ev.Build != top.ev.Build ||
-				c.ev.Verdict != top.ev.Verdict {
-				conflict = true
+			tierInputs[i] = farimemory.CandidateTierInput{
+				ContentDigest: c.ev.ContentDigest,
+				ClaimRef:      c.ev.ClaimRef,
+				Supersedes:    c.ev.Supersedes,
+				Build:         int64(c.ev.Build),
+				Verdict:       c.ev.Verdict,
 			}
 		}
+		topTierInput := farimemory.CandidateTierInput{
+			ContentDigest: top.ev.ContentDigest,
+			ClaimRef:      top.ev.ClaimRef,
+			Supersedes:    top.ev.Supersedes,
+			Build:         int64(top.ev.Build),
+			Verdict:       top.ev.Verdict,
+		}
+		conflict, cerr := farimemory.TryTierHasConflict(tierInputs, topTierInput)
+		conflict = cerr != nil || conflict
 
 		if conflict {
 			digestList := make([]string, 0, len(digests))
@@ -593,25 +586,21 @@ func buildGeneration(
 		CreatedAt:      now,
 	}
 
+	st, _ := farimemory.TrySelectGenerationStatus(missingErr != nil, accessErr != nil, int64(len(gen.Report.Conflicts)), opts.AutoActivate)
+	gen.Report.Status = GenerationStatus(st)
 	if missingErr != nil {
-		gen.Report.Status = GenerationFailed
 		gen.Report.BlockedReason = missingErr.Error()
 		return gen, missingErr
 	}
 	if accessErr != nil {
-		gen.Report.Status = GenerationFailed
 		gen.Report.BlockedReason = accessErr.Error()
 		return gen, accessErr
 	}
 	if len(gen.Report.Conflicts) > 0 {
-		gen.Report.Status = GenerationBlocked
 		gen.Report.BlockedReason = fmt.Sprintf("%d conflict(s) detected across placements", len(gen.Report.Conflicts))
 		return gen, fmt.Errorf("%w: %s", ErrGenerationConflict, gen.Report.BlockedReason)
 	}
-
-	gen.Report.Status = GenerationValidated
 	if opts.AutoActivate {
-		gen.Report.Status = GenerationActive
 		gen.ActivatedAt = now
 	}
 	return gen, nil
@@ -728,36 +717,24 @@ func evidenceFromRecord(r SourceRecord) Evidence {
 }
 
 func sortEvidenceCanonical(evs []Evidence) {
+	toSortInput := func(e Evidence) farimemory.EvidenceSortInput {
+		return farimemory.EvidenceSortInput{
+			Principal:    e.Principal,
+			Conversation: e.Conversation,
+			Purpose:      e.Purpose,
+			Task:         e.Task,
+			Seq:          e.Seq,
+			EventSec:     e.EventTime.Unix(),
+			EventNsec:    int64(e.EventTime.Nanosecond()),
+			RecordKey:    e.RecordKey,
+			Author:       e.Author,
+			Attribution:  string(e.Attribution),
+			Id:           e.ID,
+		}
+	}
 	sort.Slice(evs, func(i, j int) bool {
-		a, b := evs[i], evs[j]
-		if a.Principal != b.Principal {
-			return a.Principal < b.Principal
-		}
-		if a.Conversation != b.Conversation {
-			return a.Conversation < b.Conversation
-		}
-		if a.Purpose != b.Purpose {
-			return a.Purpose < b.Purpose
-		}
-		if a.Task != b.Task {
-			return a.Task < b.Task
-		}
-		if a.Seq != b.Seq {
-			return a.Seq < b.Seq
-		}
-		if !a.EventTime.Equal(b.EventTime) {
-			return a.EventTime.Before(b.EventTime)
-		}
-		if a.RecordKey != b.RecordKey {
-			return a.RecordKey < b.RecordKey
-		}
-		if a.Author != b.Author {
-			return a.Author < b.Author
-		}
-		if a.Attribution != b.Attribution {
-			return a.Attribution < b.Attribution
-		}
-		return a.ID < b.ID
+		c, cerr := farimemory.TryCompareEvidenceCanonical(toSortInput(evs[i]), toSortInput(evs[j]))
+		return cerr == nil && c < 0
 	})
 }
 

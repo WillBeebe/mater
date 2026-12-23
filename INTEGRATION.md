@@ -6,7 +6,7 @@
 
 1. Keep the existing store, receiver, IDs, verifiers, budgets, model broker and deployment policy. Select one stable `Scope` and pin it with `ProfileManifest` / `ValidateManifest` (input schema, limits, permitted evidence, specialist versions and outputs). Use `NarrowGrant` on profile updates so changing a profile can revoke rights but never widen an already-admitted operation.
 2. Build a **shadow projection** from approved read-only facts. No writer lease, action adapter, provider key or paid route. Use `effect.Compare` / `effect.CompareRecovery` to compare host classifications against `effect.Recover` in memory before switching a recovery branch. Authority, continuity or duplicate-effect disagreement blocks promotion.
-3. For a real obligation, use a separate `Host[I,O]` on the authoritative store, optionally supplying `Options{Clock, OnTransition}` via `NewWithOptions` (or `NewWithReducer` with `Reducer[I,O]`). `I` contains typed facts and protected references, the current duty and the unresolved slots. `O` contains a disposition, reason, local delta, cursor and ordered named slots. Keep denials as outcomes. The reducer never gets an actuator. `Commit` must validate the proposal and fence even if the reducer is local.
+3. For a real obligation, use a separate `Host[I,O]` on the authoritative store, optionally supplying `Options{Clock, OnTransition}` via `NewWithOptions` (or `NewWithReducer` with `Reducer[I,O]`). `Options.Clock` is plumbed into both retry backoff delays and `activity.NewWithClock`, making missed-wake reconciliation and stale retries deterministically testable (for example under `testing/synctest`) without real sleeps; wake-loop-only adopters can call `activity.NewWithClock(clock)` directly while `activity.New()` preserves v2.0.0 behavior. `I` contains typed facts and protected references, the current duty and the unresolved slots. `O` contains a disposition, reason, local delta, cursor and ordered named slots. Keep denials as outcomes. The reducer never gets an actuator. `Commit` must validate the proposal and fence even if the reducer is local.
 4. Exercise interrupted commits and a receiver that survives the sender. Change models between invocations. Verify recovery against the original binding. Test revoked permission, a stale owner, a late receipt and an inaccessible store. Run the applicable suites in `mater/contracttest`. Only then consider one opt-in class of **new** requests.
 
 ### Identity, fences, budgets, and policy boundaries
@@ -75,6 +75,8 @@ Hosts can plug directly into Mater's 53-check conformance harness in tests:
 | `contracttest.Memory(t, h)` | 14 (`M01`–`M14`) | Identity binding, missing/inaccessible fail-closed, cross-placement conflict blocking, >500-row paged import & rebuild digest parity, late-closure catch-up, local precedence, attribution/fixture filtering, audience isolation, first-wake receipts & budget protection, instant revocation, forecast isolation, rollback preserving live ledger, and concurrent race safety. |
 
 ## Catena placement
+
+Active module integrations (`github.com/WillBeebe/mater`) currently live in Nectere, `memoria/mater`, and Catena Ada; each host keeps authority over its own store and side effects:
 
 | Component | Keep with its owner |
 | --- | --- |

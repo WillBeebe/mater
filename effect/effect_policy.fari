@@ -1,0 +1,107 @@
+fari 5
+
+export application effect_policy
+
+profile
+    name "mater_effect_policy"
+    max_loop_steps 4096
+    max_alloc_bytes 1048576
+    max_call_depth 16
+end
+
+export record ReplayInput
+    gate_current: Bool
+    durable_deduplication: Bool
+end
+
+export record ComparisonOutput
+    host: Utf8<0, 64>
+    mater: Utf8<0, 64>
+    matched: Bool
+end
+
+export pure fn is_valid_lookup(lookup: Utf8<0, 64>) -> Bool
+    (str_eq(lookup, "applied") || str_eq(lookup, "rejected") || str_eq(lookup, "pending") || str_eq(lookup, "proven_absent") || str_eq(lookup, "uncertain"))
+end
+
+export pure fn is_valid_disposition(d: Utf8<0, 64>) -> Bool
+    (str_eq(d, "record_applied") || str_eq(d, "record_rejected") || str_eq(d, "observe") || str_eq(d, "hold") || str_eq(d, "retry_same"))
+end
+
+export pure fn recover(lookup: Utf8<0, 64>, replay: ReplayInput) -> Utf8<0, 64>
+    if str_eq(lookup, "applied") then
+        "record_applied"
+    else
+        if str_eq(lookup, "rejected") then
+            "record_rejected"
+        else
+            if str_eq(lookup, "pending") then
+                "observe"
+            else
+                if str_eq(lookup, "proven_absent") then
+                    if replay.gate_current then
+                        "retry_same"
+                    else
+                        "hold"
+                    end
+                else
+                    if str_eq(lookup, "uncertain") then
+                        if replay.gate_current && replay.durable_deduplication then
+                            "retry_same"
+                        else
+                            "hold"
+                        end
+                    else
+                        "hold"
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn recover_flags(lookup: Utf8<0, 64>, gate_current: Bool, durable_deduplication: Bool) -> Utf8<0, 64>
+    recover(lookup, ReplayInput {
+        gate_current: gate_current,
+        durable_deduplication: durable_deduplication,
+    })
+end
+
+export pure fn compare_dispositions(host: Utf8<0, 64>, mater: Utf8<0, 64>) -> ComparisonOutput
+    let matched: Bool = is_valid_disposition(host) && is_valid_disposition(mater) && str_eq(host, mater)
+    ComparisonOutput {
+        host: host,
+        mater: mater,
+        matched: matched,
+    }
+end
+
+export pure fn compare_recovery(host: Utf8<0, 64>, lookup: Utf8<0, 64>, replay: ReplayInput) -> ComparisonOutput
+    compare_dispositions(host, recover(lookup, replay))
+end
+
+export pure fn recover_matches(lookup: Utf8<0, 64>, gate_current: Bool, durable_deduplication: Bool, expected: Utf8<0, 64>) -> Bool
+    str_eq(recover_flags(lookup, gate_current, durable_deduplication), expected)
+end
+
+export pure fn uncertain_invariant_ok(mode: Int64) -> Bool
+    let gate_current: Bool = (mode == 1i64 || mode == 3i64)
+    let durable_dedup: Bool = (mode == 2i64 || mode == 3i64)
+    let got: Utf8<0, 64> = recover_flags("uncertain", gate_current, durable_dedup)
+    if gate_current && durable_dedup then
+        str_eq(got, "retry_same")
+    else
+        str_eq(got, "hold")
+    end
+end
+
+export pure fn compare_matched(host: Utf8<0, 64>, mater: Utf8<0, 64>) -> Bool
+    compare_dispositions(host, mater).matched
+end
+
+export pure fn compare_recovery_matched(host: Utf8<0, 64>, lookup: Utf8<0, 64>, gate_current: Bool, durable_dedup: Bool) -> Bool
+    compare_recovery(host, lookup, ReplayInput {
+        gate_current: gate_current,
+        durable_deduplication: durable_dedup,
+    }).matched
+end

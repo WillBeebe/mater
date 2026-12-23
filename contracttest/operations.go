@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -166,6 +167,23 @@ func Operations(t *testing.T, h OperationHarness) {
 		}
 		if l.Held() != 0 || l.Available() != 75 {
 			t.Fatalf("O05: release failed to restore available: held=%d avail=%d", l.Held(), l.Available())
+		}
+		snap := l.Snapshot()
+		restored, err := mater.RestoreBudgetLedger(snap)
+		if err != nil {
+			t.Fatalf("O05: RestoreBudgetLedger: %v", err)
+		}
+		if restored.Total() != 100 || restored.Spent() != 25 || restored.Held() != 0 || restored.Available() != 75 {
+			t.Fatalf("O05: restored conservation violated: total=%d spent=%d held=%d avail=%d",
+				restored.Total(), restored.Spent(), restored.Held(), restored.Available())
+		}
+		if err := restored.Reserve("op-a", 5); !errors.Is(err, mater.ErrReservationExists) {
+			t.Fatalf("O05: restored settled op allowed re-reserve: %v", err)
+		}
+		badSnap := snap
+		badSnap.Spent = badSnap.Total + 1
+		if err := restored.Restore(badSnap); !errors.Is(err, mater.ErrInvalidBudget) {
+			t.Fatalf("O05: corrupt snapshot accepted: %v", err)
 		}
 	})
 
@@ -343,6 +361,19 @@ func Operations(t *testing.T, h OperationHarness) {
 		if err := mater.CheckWitnessSeparation("", "family-b"); !errors.Is(err, mater.ErrWitnessSeparation) {
 			t.Fatalf("O10: empty family err=%v", err)
 		}
+		norm := func(s string) string {
+			s = strings.ToLower(strings.TrimSpace(s))
+			if strings.HasPrefix(s, "fam-a/") {
+				return "family-a"
+			}
+			return s
+		}
+		if err := mater.CheckWitnessSeparationWithNormalizer("fam-a/pro", "fam-a/flash", norm); !errors.Is(err, mater.ErrWitnessSeparation) {
+			t.Fatalf("O10: normalized same family err=%v", err)
+		}
+		if err := mater.CheckWitnessSeparationWithNormalizer("fam-a/pro", "family-b", norm); err != nil {
+			t.Fatalf("O10: normalized distinct families failed: %v", err)
+		}
 		exp := mater.NewPurposeProof(opScope, "audit", "sha256:in")
 		if err := mater.VerifyPurpose(exp, exp); err != nil {
 			t.Fatalf("O10: valid proof failed: %v", err)
@@ -397,15 +428,29 @@ func Operations(t *testing.T, h OperationHarness) {
 		if err := mater.VerifyCheckpointRepair(okExt); err != nil {
 			t.Fatalf("O12: valid repair failed: %v", err)
 		}
+		if got := mater.ClassifyCheckpointRepair(okExt); got != mater.RepairCheckpoint {
+			t.Fatalf("O12: valid repair disposition=%q, want %q", got, mater.RepairCheckpoint)
+		}
 		notApplied := okExt
 		notApplied.ActualHead = notApplied.ExpectedHead
 		if err := mater.VerifyCheckpointRepair(notApplied); !errors.Is(err, mater.ErrExtensionNotApplied) {
 			t.Fatalf("O12: unapplied err=%v", err)
 		}
+		if got := mater.ClassifyCheckpointRepair(notApplied); got != mater.RetryExtension {
+			t.Fatalf("O12: unapplied disposition=%q, want %q", got, mater.RetryExtension)
+		}
 		diverged := okExt
 		diverged.ActualHead = "head-99"
 		if err := mater.VerifyCheckpointRepair(diverged); !errors.Is(err, mater.ErrCheckpointMismatch) {
 			t.Fatalf("O12: diverged err=%v", err)
+		}
+		if got := mater.ClassifyCheckpointRepair(diverged); got != mater.HoldDiverged {
+			t.Fatalf("O12: diverged disposition=%q, want %q", got, mater.HoldDiverged)
+		}
+		invalidExt := okExt
+		invalidExt.IntentID = ""
+		if got := mater.ClassifyCheckpointRepair(invalidExt); got != mater.QuarantineInvalid {
+			t.Fatalf("O12: invalid disposition=%q, want %q", got, mater.QuarantineInvalid)
 		}
 
 		manifest := mater.ProfileManifest{

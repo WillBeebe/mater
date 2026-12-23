@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sort"
 	"sync"
+
+	"github.com/WillBeebe/mater/memory/internal/farimemory"
 )
 
 // StaticSource is a deterministic, in-memory PagedSource supporting mutable open rows
@@ -149,122 +151,58 @@ func (s *StaticSource) ReadPage(ctx context.Context, _ SourceEntry, priorCursor 
 }
 
 func audienceScopeMatches(ev Evidence, a Audience) bool {
-	if ev.Tenant != a.Tenant || ev.Subject != a.Subject {
-		return false
-	}
-	if ev.Principal != a.Principal || ev.Conversation != a.Conversation {
-		return false
-	}
-	if ev.Purpose != "" && ev.Purpose != a.Purpose {
-		return false
-	}
-	if a.Task != "" && ev.Task != "" && ev.Task != a.Task {
-		return false
-	}
-	return true
-}
-
-func audienceMatchesRevocation(a Audience, r Revocation) bool {
-	if r.Tenant != a.Tenant || r.Subject != a.Subject {
-		return false
-	}
-	if r.Principal != "" && r.Principal != a.Principal {
-		return false
-	}
-	if r.Conversation != "" && r.Conversation != a.Conversation {
-		return false
-	}
-	if r.Purpose != "" && r.Purpose != a.Purpose {
-		return false
-	}
-	// Broad revocation applies when no narrower item selector is specified.
-	return r.SourceID == "" && r.RecordKey == "" && r.EvidenceID == "" && r.AccessLabel == ""
+	ok, err := farimemory.TryAudienceScopeMatches(farimemory.ScopeView{
+		Tenant:       ev.Tenant,
+		Subject:      ev.Subject,
+		Principal:    ev.Principal,
+		Conversation: ev.Conversation,
+		Purpose:      ev.Purpose,
+		Task:         ev.Task,
+	}, toFariAudience(a))
+	return err == nil && ok
 }
 
 func audienceRevoked(a Audience, revs []Revocation) bool {
-	for _, r := range revs {
-		if audienceMatchesRevocation(a, r) {
-			return true
-		}
-	}
-	return false
-}
-
-func scopePrefixMatchesRevocation(tenant, subject, principal, conversation, purpose string, r Revocation) bool {
-	if r.Tenant != tenant || r.Subject != subject {
-		return false
-	}
-	if r.Principal != "" && r.Principal != principal {
-		return false
-	}
-	if r.Conversation != "" && r.Conversation != conversation {
-		return false
-	}
-	if r.Purpose != "" && purpose != "" && r.Purpose != purpose {
-		return false
-	}
-	return true
-}
-
-func recordMatchesRevocation(ev Evidence, r Revocation) bool {
-	if !scopePrefixMatchesRevocation(ev.Tenant, ev.Subject, ev.Principal, ev.Conversation, ev.Purpose, r) {
-		return false
-	}
-	if r.SourceID != "" && r.SourceID != ev.SourceID {
-		return false
-	}
-	if r.RecordKey != "" && r.RecordKey != ev.RecordKey {
-		return false
-	}
-	if r.EvidenceID != "" && r.EvidenceID != ev.ID {
-		return false
-	}
-	if r.AccessLabel != "" && !slices.Contains(ev.AccessLabels, r.AccessLabel) {
-		return false
-	}
-	return true
+	ok, err := farimemory.TryAudienceRevoked(toFariAudience(a), toFariRevocations(revs))
+	return err != nil || ok
 }
 
 func recordMatchesRevocations(ev Evidence, revs []Revocation) bool {
-	for _, r := range revs {
-		if recordMatchesRevocation(ev, r) {
-			return true
-		}
+	if len(revs) == 0 {
+		return false
 	}
-	return false
+	ok, err := farimemory.TryRecordMatchesRevocations(farimemory.EvidenceRevView{
+		Id:           ev.ID,
+		Tenant:       ev.Tenant,
+		Subject:      ev.Subject,
+		Principal:    ev.Principal,
+		Conversation: ev.Conversation,
+		Purpose:      ev.Purpose,
+		SourceId:     ev.SourceID,
+		RecordKey:    ev.RecordKey,
+		AccessLabels: ev.AccessLabels,
+	}, toFariRevocations(revs))
+	return err != nil || ok
 }
 
 func summaryMatchesRevocation(sum DerivedSummary, r Revocation) bool {
-	if !scopePrefixMatchesRevocation(sum.Audience.Tenant, sum.Audience.Subject, sum.Audience.Principal, sum.Audience.Conversation, sum.Audience.Purpose, r) {
-		return false
-	}
-	if r.SourceID == "" && r.RecordKey == "" && r.EvidenceID == "" && r.AccessLabel == "" {
-		return true
-	}
-	if r.SourceID != "" && !slices.Contains(sum.SourceIDs, r.SourceID) {
-		return false
-	}
-	if r.RecordKey != "" && !slices.Contains(sum.RecordKeys, r.RecordKey) {
-		return false
-	}
-	if r.EvidenceID != "" && !slices.Contains(sum.EvidenceIDs, r.EvidenceID) {
-		return false
-	}
-	if r.AccessLabel != "" && !slices.Contains(sum.AccessLabels, r.AccessLabel) {
-		return false
-	}
-	return true
+	ok, err := farimemory.TrySummaryMatchesRevocation(toFariSummaryView(sum), toFariRevocation(r))
+	return err != nil || ok
 }
 
 func validateRevocation(tenant, subject string, rev Revocation) error {
-	if rev.Tenant != tenant || rev.Subject != subject {
-		return fmt.Errorf("%w: revocation identity (%s,%s) != store (%s,%s)", ErrIdentityMismatch, rev.Tenant, rev.Subject, tenant, subject)
+	res, err := farimemory.TryValidateRevocation(tenant, subject, toFariRevocation(rev))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrAudienceMismatch, err)
 	}
-	if rev.SourceID == "" && rev.RecordKey == "" && rev.EvidenceID == "" &&
-		rev.Principal == "" && rev.Conversation == "" && rev.Purpose == "" && rev.AccessLabel == "" {
+	switch res.Code {
+	case "ok":
+		return nil
+	case "identity_mismatch":
+		return fmt.Errorf("%w: revocation identity (%s,%s) != store (%s,%s)", ErrIdentityMismatch, rev.Tenant, rev.Subject, tenant, subject)
+	default:
 		return fmt.Errorf("%w: empty revocation selector", ErrAudienceMismatch)
 	}
-	return nil
 }
 
 func filterGenerationRevocations(gen *Generation, revs []Revocation) {
@@ -305,16 +243,13 @@ func filterGenerationRevocations(gen *Generation, revs []Revocation) {
 }
 
 func matchReceipt(rec Receipt, a Audience, headClaim string) bool {
-	if rec.Ref == "" || headClaim == "" || rec.For != headClaim {
-		return false
-	}
-	if rec.Task != "" && a.Task != "" && rec.Task != a.Task {
-		return false
-	}
-	if rec.Purpose != "" && rec.Purpose != a.Purpose {
-		return false
-	}
-	return true
+	ok, err := farimemory.TryMatchReceipt(farimemory.ReceiptInput{
+		ReceiptRef: rec.Ref,
+		ReceiptFor: rec.For,
+		Task:       rec.Task,
+		Purpose:    rec.Purpose,
+	}, toFariAudience(a), headClaim)
+	return err == nil && ok
 }
 
 func synthesizeFirstWake(
@@ -325,11 +260,15 @@ func synthesizeFirstWake(
 	revs []Revocation,
 	opts FirstWakeOptions,
 ) (FirstWakeReading, error) {
-	if !hasLedger || ledger.Checkpoint == "" {
-		return FirstWakeReading{}, fmt.Errorf("%w: missing live ledger checkpoint", ErrInvalidLedger)
+	lres, lerr := farimemory.TryValidateLedger(hasLedger, ledger.Checkpoint, ledger.Acceptance.Ref, ledger.Review.Ref)
+	if lerr != nil {
+		return FirstWakeReading{}, fmt.Errorf("%w: %v", ErrInvalidLedger, lerr)
 	}
-	if ledger.Acceptance.Ref != "" && ledger.Acceptance.Ref == ledger.Review.Ref {
-		return FirstWakeReading{}, fmt.Errorf("%w: delivery receipt cannot count as review", ErrInvalidReceipt)
+	if !lres.Ok {
+		if lres.Code == "receipt_collision" {
+			return FirstWakeReading{}, fmt.Errorf("%w: delivery receipt cannot count as review", ErrInvalidReceipt)
+		}
+		return FirstWakeReading{}, fmt.Errorf("%w: missing live ledger checkpoint", ErrInvalidLedger)
 	}
 	if audienceRevoked(a, revs) {
 		return FirstWakeReading{}, ErrRevoked
@@ -403,19 +342,24 @@ func synthesizeFirstWake(
 	var headClaim Evidence
 	var corrections []Correction
 	if len(claimNodes) > 0 {
-		seenRefs := make(map[string]struct{}, len(claimNodes))
+		inputs := make([]farimemory.ClaimNodeInput, len(claimNodes))
+		for i, node := range claimNodes {
+			inputs[i] = farimemory.ClaimNodeInput{
+				ClaimRef:   node.ClaimRef,
+				Supersedes: node.Supersedes,
+				Author:     node.Author,
+				Build:      int64(node.Build),
+			}
+		}
+		cv, cerr := farimemory.TryValidateCorrectionChain(inputs)
+		if cerr != nil {
+			return FirstWakeReading{}, fmt.Errorf("%w: %v", ErrIncompleteHistory, cerr)
+		}
+		if !cv.Ok {
+			return FirstWakeReading{}, fmt.Errorf("%w: %s", ErrIncompleteHistory, cv.Message)
+		}
+		headClaim = claimNodes[len(claimNodes)-1]
 		for _, node := range claimNodes {
-			if node.ClaimRef == "" || node.Author == "" || node.Build < 1 {
-				return FirstWakeReading{}, fmt.Errorf("%w: claim missing ref, author, or build", ErrIncompleteHistory)
-			}
-			if _, dup := seenRefs[node.ClaimRef]; dup {
-				return FirstWakeReading{}, fmt.Errorf("%w: duplicate claim %q", ErrIncompleteHistory, node.ClaimRef)
-			}
-			if node.Supersedes != headClaim.ClaimRef {
-				return FirstWakeReading{}, fmt.Errorf("%w: expected supersedes %q, got %q", ErrIncompleteHistory, headClaim.ClaimRef, node.Supersedes)
-			}
-			seenRefs[node.ClaimRef] = struct{}{}
-			headClaim = node
 			if node.Supersedes != "" || len(claimNodes) > 1 {
 				corrections = append(corrections, Correction{
 					ID:           tupleDigest("corr/v1", node.ID, node.ClaimRef, node.Supersedes),

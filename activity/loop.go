@@ -17,13 +17,27 @@ const (
 	Reconcile
 )
 
-// Loop allows a single active consumer. Create it with New. Do not copy it.
+// Clock provides one-shot timers with the semantics of time.After.
+type Clock interface {
+	After(time.Duration) <-chan time.Time
+}
+
+// Loop allows a single active consumer. Create it with New or NewWithClock.
+// Do not copy it.
 type Loop struct {
 	pending chan struct{}
 	running atomic.Bool
+	clock   Clock
 }
 
-func New() *Loop { return &Loop{pending: make(chan struct{}, 1)} }
+// New creates a loop with a standard time.Ticker.
+func New() *Loop { return NewWithClock(nil) }
+
+// NewWithClock schedules reconciliation using clock. A nil clock selects the
+// standard ticker. Signals do not postpone a scheduled reconciliation.
+func NewWithClock(clock Clock) *Loop {
+	return &Loop{pending: make(chan struct{}, 1), clock: clock}
+}
 
 // Signal is safe for concurrent producers and never waits for inference.
 // Persist work first. One follow-up pass covers all signals during a pass.
@@ -45,8 +59,14 @@ func (l *Loop) Run(ctx context.Context, every time.Duration, handle func(context
 		return errors.New("activity: already running")
 	}
 	defer l.running.Store(false)
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
+	var tick <-chan time.Time
+	if l.clock == nil {
+		ticker := time.NewTicker(every)
+		defer ticker.Stop()
+		tick = ticker.C
+	} else {
+		tick = l.clock.After(every)
+	}
 	l.Signal()
 	for {
 		var cause Cause
@@ -55,11 +75,15 @@ func (l *Loop) Run(ctx context.Context, every time.Duration, handle func(context
 			return ctx.Err()
 		case <-l.pending:
 			cause = Changed
-		case <-ticker.C:
+		case <-tick:
 			cause = Reconcile
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if cause == Reconcile && l.clock != nil {
+			// Arm before the pass so a slow handler can leave one tick pending.
+			tick = l.clock.After(every)
 		}
 		handle(ctx, cause)
 	}

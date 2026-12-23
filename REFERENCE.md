@@ -27,7 +27,7 @@ StateIdle → Run → StateRecovering (Recover) → StateReady (Next) ── emp
 Drain → StateDraining (stop admission → finish admitted pass → Release) → StateStopped
 ```
 
-See the [Go contract](mater.go). `mater.New(scope, host, decide, limits)` and `mater.NewWithOptions(scope, host, decide, limits, opts)` (or `mater.NewWithReducer` with `Reducer[I,O]`) return an `Ada` exposing `Run`, `Signal`, `Drain`, and lock-free `State() LifecycleState`. `Options` injects a custom `Clock` (`Now`, `After`) and an ordered `OnTransition func(LifecycleState)` observer.
+See the [Go contract](mater.go). `mater.New(scope, host, decide, limits)` and `mater.NewWithOptions(scope, host, decide, limits, opts)` (or `mater.NewWithReducer` with `Reducer[I,O]`) return an `Ada` exposing `Run`, `Signal`, `Drain`, and lock-free `State() LifecycleState`. `Options` injects a custom `Clock` (`Now`, `After`)—plumbed to both retry backoff timers and `activity.NewWithClock` so reconciliation ticks are deterministically testable without real sleeps—and an ordered `OnTransition func(LifecycleState)` observer.
 
 - **Recover** returns a nonzero host epoch only after verifying the checkpoint and resolving or isolating outstanding work. Failure must leave no ownership behind. If `Drain` has already transitioned the invocation into `StateDraining`, recovery is skipped cleanly.
 - **Next** reads without advancing the cursor. Bound the read at source. Report item count and encoded bytes (or a safe upper bound). `ready=false` means nothing is due. A read error stops this invocation; it cannot mean success. A timer catches lost hints, not missing records.
@@ -40,7 +40,7 @@ See the [Go contract](mater.go). `mater.New(scope, host, decide, limits)` and `m
 | Package | Scope |
 | --- | --- |
 | [mater](mater.go) | Core `Ada` lifecycle (`LifecycleState`, `Clock`, `Options`, `NewWithOptions`, `Reducer`), durable boundary primitives ([boundary.go](boundary.go): `TupleDigest`, `RequestKey`/`RequestBinding`/`CheckRequestReplay`, `DecisionKey`, `OperationID`, `Fence`/`ValidateFence`, `BudgetLedger`), and policy gates ([policy.go](policy.go): `CheckWitnessSeparation`, `WindowGate`, `PurposeProof`/`VerifyPurpose`, `CheckpointExtension`/`VerifyCheckpointRepair`, `SpecialistSpec`, `ProfileManifest`, `ValidateManifest`, `NarrowGrant`). |
-| [activity](activity/loop.go) | Startup, coalesced signal, periodic scan and cancellation. Preserves Nectere v2.0.0 API. |
+| [activity](activity/loop.go) | Startup, coalesced signal, periodic scan (`NewWithClock(Clock)` for deterministic ticks) and cancellation. Preserves Nectere v2.0.0 `New()` / `Loop.Run` API. |
 | [decision](decision/cache.go) | Compatibility helper for reasoning versions (3 golden SHA-256 vectors) and attempt tracking. Preserves Nectere v2.0.0 API. |
 | [taskpoll](taskpoll/poll.go) | Stream silence and hard deadline with pinned [Fari source](taskpoll/progress_live.fari), generated Go, source-pin check, and parity oracle. Preserves Nectere v2.0.0 API. |
 | [effect](effect/recovery.go) | Pure classification of interrupted operations (`Recover`) and shadow parity comparison ([compare.go](effect/compare.go): `Comparison`, `Compare`, `CompareRecovery`). No authority to execute. |

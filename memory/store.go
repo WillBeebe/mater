@@ -9,27 +9,28 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/WillBeebe/mater/memory/internal/farimemory"
 )
 
 var _ Engine = (*Store)(nil)
 
 // Store is an in-memory, race-safe, identity-bound memory engine implementing Engine.
 type Store struct {
-	mu            sync.RWMutex
-	tenant        string
-	subject       string
-	policyRev     string
-	revEpoch      uint64
-	nextSeq       uint64
-	activeID      string
-	generations   map[string]Generation
-	genEpoch      map[string]uint64
-	hasLedger     bool
-	ledger        Ledger
-	revocations   []Revocation
-	summaries     map[string]DerivedSummary
-	forecasts     []AdvisoryForecast
-	buildInFlight bool
+	mu          sync.RWMutex
+	tenant      string
+	subject     string
+	policyRev   string
+	revEpoch    uint64
+	nextSeq     uint64
+	activeID    string
+	generations map[string]Generation
+	genEpoch    map[string]uint64
+	hasLedger   bool
+	ledger      Ledger
+	revocations []Revocation
+	summaries   map[string]DerivedSummary
+	forecasts   []AdvisoryForecast
 }
 
 // NewStore creates an identity-bound in-memory Store for a single (tenant, subject).
@@ -135,6 +136,35 @@ func (s *Store) BuildGeneration(ctx context.Context, manifest SourceManifest, so
 	return cloneGeneration(stored), buildErr
 }
 
+func mapStoreVerdict(v farimemory.MemoryVerdict, fallbackSentinel error, err error) error {
+	if err != nil {
+		return fmt.Errorf("%w: %v", fallbackSentinel, err)
+	}
+	if v.Ok {
+		return nil
+	}
+	switch v.Code {
+	case "identity_mismatch":
+		return ErrIdentityMismatch
+	case "revoked", "revoked_epoch":
+		return ErrRevoked
+	case "no_active":
+		return ErrNoActiveGeneration
+	case "conflict":
+		return fmt.Errorf("%w: %s", ErrGenerationConflict, v.Message)
+	case "not_found", "not_ready":
+		return fmt.Errorf("%w: %s", ErrGenerationNotReady, v.Message)
+	case "receipt_collision":
+		return fmt.Errorf("%w: %s", ErrInvalidReceipt, v.Message)
+	case "missing_checkpoint":
+		return fmt.Errorf("%w: %s", ErrInvalidLedger, v.Message)
+	case "invalid_forecast", "observed_forbidden":
+		return fmt.Errorf("%w: %s", ErrInvalidForecast, v.Message)
+	default:
+		return fmt.Errorf("%w: %s", ErrAudienceMismatch, v.Message)
+	}
+}
+
 // ActivateGeneration promotes a validated staged generation to active if identity,
 // conflict state, and revocation/policy boundaries remain intact.
 func (s *Store) ActivateGeneration(ctx context.Context, genID, expectedPolicyRevision string) (Generation, error) {
@@ -145,20 +175,9 @@ func (s *Store) ActivateGeneration(ctx context.Context, genID, expectedPolicyRev
 	defer s.mu.Unlock()
 
 	gen, ok := s.generations[genID]
-	if !ok {
-		return Generation{}, fmt.Errorf("%w: generation %q not found", ErrGenerationNotReady, genID)
-	}
-	if len(gen.Report.Conflicts) > 0 {
-		return Generation{}, fmt.Errorf("%w: %s", ErrGenerationConflict, gen.Report.BlockedReason)
-	}
-	if len(gen.Report.MissingSources) > 0 || gen.Report.Status == GenerationFailed || gen.Report.Status == GenerationBlocked || gen.Report.Status == GenerationRevoked {
-		return Generation{}, fmt.Errorf("%w: status=%s", ErrGenerationNotReady, gen.Report.Status)
-	}
-	if expectedPolicyRevision != "" && gen.PolicyRevision != expectedPolicyRevision {
-		return Generation{}, fmt.Errorf("%w: generation policy %q != expected %q", ErrAudienceMismatch, gen.PolicyRevision, expectedPolicyRevision)
-	}
-	if s.genEpoch[genID] != s.revEpoch {
-		return Generation{}, fmt.Errorf("%w: generation built before latest revocation", ErrRevoked)
+	v, verr := farimemory.TryCheckActivateGeneration(ok, string(gen.Report.Status), int64(len(gen.Report.Conflicts)), int64(len(gen.Report.MissingSources)), gen.PolicyRevision, expectedPolicyRevision, s.genEpoch[genID], s.revEpoch)
+	if err := mapStoreVerdict(v, ErrGenerationNotReady, verr); err != nil {
+		return Generation{}, err
 	}
 
 	if s.activeID != "" && s.activeID != genID {
@@ -185,14 +204,9 @@ func (s *Store) RollbackGeneration(ctx context.Context, genID string) (Generatio
 	defer s.mu.Unlock()
 
 	gen, ok := s.generations[genID]
-	if !ok {
-		return Generation{}, fmt.Errorf("%w: generation %q not found", ErrGenerationNotReady, genID)
-	}
-	if gen.Tenant != s.tenant || gen.Subject != s.subject {
-		return Generation{}, ErrIdentityMismatch
-	}
-	if len(gen.Report.Conflicts) > 0 || gen.Report.Status == GenerationBlocked || gen.Report.Status == GenerationFailed || gen.Report.Status == GenerationRevoked {
-		return Generation{}, fmt.Errorf("%w: cannot restore unauthorized or failed generation %q", ErrGenerationNotReady, genID)
+	v, verr := farimemory.TryCheckRollbackGeneration(ok, gen.Tenant, gen.Subject, s.tenant, s.subject, string(gen.Report.Status), int64(len(gen.Report.Conflicts)))
+	if err := mapStoreVerdict(v, ErrGenerationNotReady, verr); err != nil {
+		return Generation{}, err
 	}
 
 	// Re-apply all active revocations so rolling back never restores revoked material.
@@ -242,11 +256,9 @@ func (s *Store) GenerationByID(genID string) (Generation, bool) {
 
 // UpdateLedger persists live operational duties/receipts independently of history generations.
 func (s *Store) UpdateLedger(ledger Ledger) error {
-	if ledger.Checkpoint == "" {
-		return fmt.Errorf("%w: ledger checkpoint is required", ErrInvalidLedger)
-	}
-	if ledger.Acceptance.Ref != "" && ledger.Acceptance.Ref == ledger.Review.Ref {
-		return fmt.Errorf("%w: delivery receipt cannot match review receipt", ErrInvalidReceipt)
+	v, err := farimemory.TryValidateLedger(true, ledger.Checkpoint, ledger.Acceptance.Ref, ledger.Review.Ref)
+	if err := mapStoreVerdict(v, ErrInvalidLedger, err); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -266,27 +278,10 @@ func (s *Store) Ledger() (Ledger, bool) {
 }
 
 func (s *Store) checkActiveAndPinLocked(a Audience, pin string) (Generation, error) {
-	if err := a.Validate(); err != nil {
+	gen, hasActive := s.generations[s.activeID]
+	v, err := farimemory.TryCheckActiveAndPin(toFariAudience(a), s.tenant, s.subject, pin, toFariRevocations(s.revocations), s.activeID != "" && hasActive, gen.Pin)
+	if err := mapStoreVerdict(v, ErrAudienceMismatch, err); err != nil {
 		return Generation{}, err
-	}
-	if a.Tenant != s.tenant || a.Subject != s.subject {
-		return Generation{}, ErrIdentityMismatch
-	}
-	if pin == "" {
-		return Generation{}, ErrRevoked
-	}
-	if audienceRevoked(a, s.revocations) {
-		return Generation{}, ErrRevoked
-	}
-	if s.activeID == "" {
-		return Generation{}, ErrNoActiveGeneration
-	}
-	gen, ok := s.generations[s.activeID]
-	if !ok {
-		return Generation{}, ErrNoActiveGeneration
-	}
-	if pin != gen.Pin {
-		return Generation{}, fmt.Errorf("%w: pin mismatch", ErrAudienceMismatch)
 	}
 	return gen, nil
 }
@@ -323,16 +318,18 @@ func (s *Store) QueryEpisodes(audience Audience, pin string) ([]Episode, error) 
 	if err != nil {
 		return nil, err
 	}
+	fa := toFariAudience(audience)
 	var out []Episode
 	for _, ep := range gen.Episodes {
-		if ep.Tenant != audience.Tenant || ep.Subject != audience.Subject ||
-			ep.Principal != audience.Principal || ep.Conversation != audience.Conversation {
-			continue
-		}
-		if ep.Purpose != "" && ep.Purpose != audience.Purpose {
-			continue
-		}
-		if audience.Task != "" && ep.Task != "" && ep.Task != audience.Task {
+		ok, ferr := farimemory.TryAudienceScopeMatches(farimemory.ScopeView{
+			Tenant:       ep.Tenant,
+			Subject:      ep.Subject,
+			Principal:    ep.Principal,
+			Conversation: ep.Conversation,
+			Purpose:      ep.Purpose,
+			Task:         ep.Task,
+		}, fa)
+		if ferr != nil || !ok {
 			continue
 		}
 		cp := ep
@@ -354,13 +351,17 @@ func (s *Store) QueryRelationships(audience Audience, pin string) ([]Relationshi
 	if err != nil {
 		return nil, err
 	}
+	fa := toFariAudience(audience)
 	var out []Relationship
 	for _, rel := range gen.Relationships {
-		if rel.Tenant != audience.Tenant || rel.Subject != audience.Subject ||
-			rel.Principal != audience.Principal || rel.Conversation != audience.Conversation {
-			continue
-		}
-		if rel.Purpose != "" && rel.Purpose != audience.Purpose {
+		ok, ferr := farimemory.TryRelationshipScopeMatches(farimemory.ScopeView{
+			Tenant:       rel.Tenant,
+			Subject:      rel.Subject,
+			Principal:    rel.Principal,
+			Conversation: rel.Conversation,
+			Purpose:      rel.Purpose,
+		}, fa)
+		if ferr != nil || !ok {
 			continue
 		}
 		cp := rel
@@ -385,29 +386,16 @@ func (s *Store) FirstWake(audience Audience, pin string, opts FirstWakeOptions) 
 }
 
 func derivedSummaryMapKey(audience Audience, key string) string {
-	return audience.Key() + "::" + key
+	return tupleDigest("summary-key/v1", audience.Key(), key)
 }
 
 // PutDerivedSummary caches a derived projection summary if its dependencies are unrevoked.
 func (s *Store) PutDerivedSummary(summary DerivedSummary) error {
-	if summary.Key == "" {
-		return fmt.Errorf("%w: summary key is required", ErrAudienceMismatch)
-	}
-	if err := summary.Audience.Validate(); err != nil {
-		return err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if summary.Audience.Tenant != s.tenant || summary.Audience.Subject != s.subject {
-		return ErrIdentityMismatch
-	}
-	if summary.Pin == "" {
-		return ErrRevoked
-	}
-	for _, rev := range s.revocations {
-		if summaryMatchesRevocation(summary, rev) {
-			return ErrRevoked
-		}
+	v, err := farimemory.TryCheckPutDerivedSummary(summary.Key, toFariAudience(summary.Audience), s.tenant, s.subject, summary.Pin, toFariSummaryView(summary), toFariRevocations(s.revocations))
+	if err := mapStoreVerdict(v, ErrAudienceMismatch, err); err != nil {
+		return err
 	}
 	cp := cloneSummary(summary)
 	if cp.CreatedAt.IsZero() {
@@ -419,28 +407,15 @@ func (s *Store) PutDerivedSummary(summary DerivedSummary) error {
 
 // GetDerivedSummary retrieves a cached derived summary if isolated, bound, and unrevoked.
 func (s *Store) GetDerivedSummary(audience Audience, key, pin string) (DerivedSummary, bool, error) {
-	if err := audience.Validate(); err != nil {
-		return DerivedSummary{}, false, err
-	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if audience.Tenant != s.tenant || audience.Subject != s.subject {
-		return DerivedSummary{}, false, ErrIdentityMismatch
-	}
-	if pin == "" || audienceRevoked(audience, s.revocations) {
-		return DerivedSummary{}, false, ErrRevoked
-	}
 	sum, ok := s.summaries[derivedSummaryMapKey(audience, key)]
-	if !ok {
+	v, err := farimemory.TryCheckGetDerivedSummary(toFariAudience(audience), s.tenant, s.subject, pin, toFariRevocations(s.revocations), ok, sum.Pin, toFariSummaryView(sum))
+	if err == nil && !v.Ok && v.Code == "miss" {
 		return DerivedSummary{}, false, nil
 	}
-	if sum.Pin != pin {
-		return DerivedSummary{}, false, ErrAudienceMismatch
-	}
-	for _, rev := range s.revocations {
-		if summaryMatchesRevocation(sum, rev) {
-			return DerivedSummary{}, false, ErrRevoked
-		}
+	if err := mapStoreVerdict(v, ErrAudienceMismatch, err); err != nil {
+		return DerivedSummary{}, false, err
 	}
 	return cloneSummary(sum), true, nil
 }
@@ -493,16 +468,11 @@ func (s *Store) Revocations() []Revocation {
 
 // RecordForecast stores an advisory forecast in complete isolation from observed truth.
 func (s *Store) RecordForecast(f AdvisoryForecast) error {
-	if f.Tenant == "" || f.Subject == "" || f.Domain == "" || f.ID == "" {
-		return fmt.Errorf("%w: id, tenant, subject, and domain are required", ErrInvalidForecast)
-	}
-	if f.Observed {
-		return fmt.Errorf("%w: advisory forecast cannot enter observed evidence stream", ErrInvalidForecast)
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if f.Tenant != s.tenant || f.Subject != s.subject {
-		return ErrIdentityMismatch
+	v, err := farimemory.TryValidateForecast(f.ID, f.Tenant, f.Subject, f.Domain, f.Observed, s.tenant, s.subject)
+	if err := mapStoreVerdict(v, ErrInvalidForecast, err); err != nil {
+		return err
 	}
 	cp := f
 	cp.Counts = slices.Clone(f.Counts)

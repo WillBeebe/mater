@@ -439,35 +439,26 @@ func (h *blockingRecoverHost) Recover(ctx context.Context, s mater.Scope) (uint6
 	return h.queue.Recover(ctx, s)
 }
 
-type fakeClock struct {
-	mu      sync.Mutex
-	now     time.Time
-	waiters []chan time.Time
-}
+// The test drives each timer only after synctest.Wait has parked the runner.
+type fakeClock map[time.Duration]chan time.Time
 
-func (c *fakeClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
+func (c fakeClock) Now() time.Time { return time.Now() }
 
-func (c *fakeClock) After(time.Duration) <-chan time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c fakeClock) After(d time.Duration) <-chan time.Time {
 	ch := make(chan time.Time, 1)
-	c.waiters = append(c.waiters, ch)
+	c[d] = ch
 	return ch
 }
 
-func (c *fakeClock) fireAll() {
-	c.mu.Lock()
-	waiters := c.waiters
-	c.waiters = nil
-	now := c.now
-	c.mu.Unlock()
-	for _, ch := range waiters {
-		ch <- now
+func (c fakeClock) fire(t *testing.T, d time.Duration) {
+	t.Helper()
+	ch := c[d]
+	if ch == nil {
+		t.Fatalf("no timer armed for %v", d)
 	}
+	delete(c, d)
+	ch <- c.Now()
+	synctest.Wait()
 }
 
 func TestLifecycleCustomClockAndReducer(t *testing.T) {
@@ -475,58 +466,35 @@ func TestLifecycleCustomClockAndReducer(t *testing.T) {
 		t.Fatal("accepted nil reducer")
 	}
 
-	q := &queue{inbox: []int{1, 2}, stale: true}
-	clk := &fakeClock{now: time.Unix(100, 0)}
-	red := mater.ReducerFunc[[]int, []int](func(in []int) ([]int, error) {
-		q.mu.Lock()
-		q.decisions++
-		q.mu.Unlock()
-		return in, nil
+	synctest.Test(t, func(t *testing.T) {
+		q := &queue{inbox: []int{1, 2}, stale: true}
+		clk := make(fakeClock)
+		red := mater.ReducerFunc[[]int, []int](func(in []int) ([]int, error) { return in, nil })
+		a, err := mater.NewWithReducer(scope, q, red, limits, mater.Options{Clock: clk})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			if err := a.Run(t.Context()); err != nil {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		defer drain(t, a)
+		if q.attempts != 1 || len(q.outbox) != 0 {
+			t.Fatalf("expected stale startup: attempts=%d outbox=%v", q.attempts, q.outbox)
+		}
+		q.stale = false
+		clk.fire(t, limits.Yield)
+		if !slices.Equal(q.outbox, []int{1, 2}) {
+			t.Fatalf("after retry: outbox=%v", q.outbox)
+		}
+
+		// Persist more work without signaling. Only the injected tick can wake it.
+		q.inbox = append(q.inbox, 3)
+		clk.fire(t, limits.Reconcile)
+		if !slices.Equal(q.outbox, []int{1, 2, 3}) {
+			t.Fatalf("after reconciliation: outbox=%v", q.outbox)
+		}
 	})
-	// Use a large Reconcile so only fakeClock drives the retry wake.
-	customLimits := limits
-	customLimits.Reconcile = time.Hour
-	customLimits.StaleRetries = 3
-
-	a, err := mater.NewWithReducer(scope, q, red, customLimits, mater.Options{Clock: clk})
-	if err != nil {
-		t.Fatal(err)
-	}
-	runErr := make(chan error, 1)
-	go func() { runErr <- a.Run(t.Context()) }()
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		clk.mu.Lock()
-		n := len(clk.waiters)
-		clk.mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	q.mu.Lock()
-	q.stale = false
-	q.mu.Unlock()
-	clk.fireAll()
-
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		q.mu.Lock()
-		done := slices.Equal(q.outbox, q.inbox)
-		q.mu.Unlock()
-		if done {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if err := a.Drain(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-runErr; err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(q.outbox, q.inbox) {
-		t.Fatalf("outbox=%v want %v", q.outbox, q.inbox)
-	}
 }

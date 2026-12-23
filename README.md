@@ -115,16 +115,16 @@ Repeating is only safe if you’re still allowed to send it, and either it defin
 | [mater](mater.go) | The run itself, plus request IDs, fences, budgets and permission checks |
 | [effect](effect/recovery.go) | What to do about a request that lost its reply |
 | [memory](memory/types.go) | A local memory that keeps what was said, what’s owed and what’s a guess apart |
-| [activity](activity/loop.go) | Turns many wake-ups into one more look, with a timer in case one is missed |
+| [activity](activity/loop.go) | Turns many wake-ups into one more look, with a real or injected `Clock` in case one is missed |
 | [decision](decision/cache.go) | Reuses a saved decision when nothing it depended on has changed |
 | [taskpoll](taskpoll/poll.go) | Tells a quiet task from a stopped one |
 | [contracttest](contracttest/recovery.go) | 53 checks you can run against your own code |
 
 ## Alma mater
 
-Three of these packages grew up in [Nectere](https://nectere.fyi/). Nectere 2 has a thinking loop that decides what a team of agents does after each turn. It follows fixed rules, saves the decision, then acts. Mater offers the same order of work to any Go program. `activity`, `decision` and `taskpoll` are unchanged copies of Nectere’s packages.
+Three of these packages grew up in [Nectere](https://nectere.fyi/). Nectere 2 has a thinking loop that decides what a team of agents does after each turn. It follows fixed rules, saves the decision, then acts. Mater offers the same order of work to any Go program. `decision` and `taskpoll` remain exact v2.0.0 copies of Nectere’s packages, while `activity` preserves the exact `New()` and `Loop.Run` signatures and behavior alongside `NewWithClock(Clock)` for deterministic tick testing.
 
-Nothing in the [Catena family](https://catena.fyi/) uses this module yet. [The integration guide](INTEGRATION.md) covers how Nectere could.
+Within the [Catena family](https://catena.fyi/), `github.com/WillBeebe/mater` is imported by [Nectere](https://nectere.fyi/), Memoria’s `memoria/mater` watcher adapter, and Catena Ada (`github.com/WillBeebe/ada`). See [the integration guide](INTEGRATION.md) for host ownership boundaries, effect recovery, and conformance testing.
 
 ## Check it
 

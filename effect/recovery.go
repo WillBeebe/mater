@@ -2,6 +2,8 @@
 // authenticate, settle, infer absence from a timeout, or grant authority.
 package effect
 
+import "github.com/WillBeebe/mater/effect/internal/farieffect"
+
 type Lookup string
 
 const (
@@ -33,21 +35,12 @@ const (
 // candidate for a fresh fence, budget and authorization check, not a permit.
 // Receipt accounting is valid even if the route has since been revoked.
 func Recover(lookup Lookup, replay Replay) Disposition {
-	switch lookup {
-	case Applied:
-		return RecordApplied
-	case Rejected:
-		return RecordRejected
-	case Pending:
-		return Observe
-	case ProvenAbsent:
-		if replay.GateCurrent {
-			return RetrySame
-		}
-	case Uncertain:
-		if replay.GateCurrent && replay.DurableDeduplication {
-			return RetrySame
-		}
+	got, err := farieffect.TryRecover(string(lookup), farieffect.ReplayInput{
+		GateCurrent:          replay.GateCurrent,
+		DurableDeduplication: replay.DurableDeduplication,
+	})
+	if err != nil {
+		return Hold
 	}
-	return Hold
+	return Disposition(got)
 }

@@ -3,6 +3,7 @@ package mater_test
 import (
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -22,6 +23,67 @@ func TestCheckWitnessSeparation(t *testing.T) {
 		if err := mater.CheckWitnessSeparation(tc[0], tc[1]); !errors.Is(err, mater.ErrWitnessSeparation) {
 			t.Fatalf("pair %q/%q: got err=%v, want ErrWitnessSeparation", tc[0], tc[1], err)
 		}
+	}
+}
+
+func TestCheckWitnessSeparationWithNormalizer(t *testing.T) {
+	canonicalFamily := func(raw string) string {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		switch {
+		case strings.Contains(s, "gemini") || strings.HasPrefix(s, "google/"):
+			return "google"
+		case strings.Contains(s, "claude") || strings.HasPrefix(s, "anthropic/"):
+			return "anthropic"
+		case strings.Contains(s, "gpt") || strings.HasPrefix(s, "openai/"):
+			return "openai"
+		default:
+			return ""
+		}
+	}
+
+	if err := mater.CheckWitnessSeparationWithNormalizer("gemini-2.5-pro", "claude-opus-4", canonicalFamily); err != nil {
+		t.Fatalf("cross-family models rejected: %v", err)
+	}
+	if err := mater.CheckWitnessSeparationWithNormalizer("google", "anthropic", nil); err != nil {
+		t.Fatalf("nil normalizer distinct families rejected: %v", err)
+	}
+
+	for name, tc := range map[string]struct {
+		worker  string
+		witness string
+		norm    func(string) string
+	}{
+		"same_canonical_aliases": {
+			worker:  "gemini-2.5-pro",
+			witness: "google/gemini-3-flash",
+			norm:    canonicalFamily,
+		},
+		"unknown_worker_fails_closed": {
+			worker:  "mystery-model",
+			witness: "claude-opus-4",
+			norm:    canonicalFamily,
+		},
+		"unknown_witness_fails_closed": {
+			worker:  "gemini-2.5-pro",
+			witness: "mystery-model",
+			norm:    canonicalFamily,
+		},
+		"blank_raw_cannot_be_defaulted": {
+			worker:  "   ",
+			witness: "claude-opus-4",
+			norm:    func(s string) string { return "fallback-" + s },
+		},
+		"nil_normalizer_same_family": {
+			worker:  "Anthropic",
+			witness: "anthropic",
+			norm:    nil,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := mater.CheckWitnessSeparationWithNormalizer(tc.worker, tc.witness, tc.norm); !errors.Is(err, mater.ErrWitnessSeparation) {
+				t.Fatalf("got err=%v, want ErrWitnessSeparation", err)
+			}
+		})
 	}
 }
 
@@ -173,6 +235,98 @@ func TestVerifyCheckpointRepair(t *testing.T) {
 			tc.mutate(&ext)
 			if err := mater.VerifyCheckpointRepair(ext); !errors.Is(err, tc.want) {
 				t.Fatalf("err=%v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyCheckpointRepair(t *testing.T) {
+	for _, valid := range []mater.CheckpointDisposition{
+		mater.RepairCheckpoint,
+		mater.RetryExtension,
+		mater.HoldDiverged,
+		mater.QuarantineInvalid,
+	} {
+		if !mater.IsValidCheckpointDisposition(valid) {
+			t.Fatalf("expected valid disposition %q", valid)
+		}
+	}
+	if mater.IsValidCheckpointDisposition("") || mater.IsValidCheckpointDisposition("unknown") {
+		t.Fatal("invalid disposition accepted")
+	}
+
+	base := mater.CheckpointExtension{
+		IntentID:         "intent-1",
+		ObservedIntentID: "intent-1",
+		ExpectedHead:     "head-1",
+		NextHead:         "head-2",
+		ActualHead:       "head-2",
+	}
+
+	for name, tc := range map[string]struct {
+		mutate   func(*mater.CheckpointExtension)
+		wantDisp mater.CheckpointDisposition
+		wantErr  error
+	}{
+		"exact_extension": {
+			mutate:   func(*mater.CheckpointExtension) {},
+			wantDisp: mater.RepairCheckpoint,
+			wantErr:  nil,
+		},
+		"exact_extension_head_only": {
+			mutate:   func(e *mater.CheckpointExtension) { e.ObservedIntentID = "" },
+			wantDisp: mater.RepairCheckpoint,
+			wantErr:  nil,
+		},
+		"not_applied_retry": {
+			mutate:   func(e *mater.CheckpointExtension) { e.ActualHead = e.ExpectedHead },
+			wantDisp: mater.RetryExtension,
+			wantErr:  mater.ErrExtensionNotApplied,
+		},
+		"head_diverged": {
+			mutate:   func(e *mater.CheckpointExtension) { e.ActualHead = "head-99" },
+			wantDisp: mater.HoldDiverged,
+			wantErr:  mater.ErrCheckpointMismatch,
+		},
+		"intent_mismatch_diverged": {
+			mutate:   func(e *mater.CheckpointExtension) { e.ObservedIntentID = "intent-other" },
+			wantDisp: mater.HoldDiverged,
+			wantErr:  mater.ErrCheckpointIntentMatch,
+		},
+		"missing_intent_quarantine": {
+			mutate:   func(e *mater.CheckpointExtension) { e.IntentID = "" },
+			wantDisp: mater.QuarantineInvalid,
+			wantErr:  mater.ErrCheckpointInvalid,
+		},
+		"missing_actual_head_quarantine": {
+			mutate:   func(e *mater.CheckpointExtension) { e.ActualHead = "   " },
+			wantDisp: mater.QuarantineInvalid,
+			wantErr:  mater.ErrCheckpointInvalid,
+		},
+		"noop_expected_equals_next_quarantine": {
+			mutate:   func(e *mater.CheckpointExtension) { e.NextHead = e.ExpectedHead },
+			wantDisp: mater.QuarantineInvalid,
+			wantErr:  mater.ErrCheckpointInvalid,
+		},
+		"oversized_field_quarantine": {
+			mutate:   func(e *mater.CheckpointExtension) { e.ActualHead = strings.Repeat("x", 600) },
+			wantDisp: mater.QuarantineInvalid,
+			wantErr:  mater.ErrCheckpointInvalid,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ext := base
+			tc.mutate(&ext)
+			if got := mater.ClassifyCheckpointRepair(ext); got != tc.wantDisp {
+				t.Fatalf("ClassifyCheckpointRepair=%q, want %q", got, tc.wantDisp)
+			}
+			err := mater.VerifyCheckpointRepair(ext)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("VerifyCheckpointRepair=%v, want nil", err)
+				}
+			} else if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("VerifyCheckpointRepair=%v, want %v", err, tc.wantErr)
 			}
 		})
 	}

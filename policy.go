@@ -3,9 +3,10 @@ package mater
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
+
+	"github.com/WillBeebe/mater/effect/faripolicy"
 )
 
 var (
@@ -19,135 +20,128 @@ var (
 	ErrInvalidProfileManifest = errors.New("mater: invalid profile manifest")
 )
 
-// CheckWitnessSeparation enforces cross-family independence between worker and
-// witness families. Empty families fail closed.
+// CheckWitnessSeparation enforces cross-family independence between canonical
+// worker and witness family names (trimmed, case-insensitive). Empty families
+// fail closed. Callers passing raw model or provider identifiers should map
+// them to canonical families via CheckWitnessSeparationWithNormalizer.
 func CheckWitnessSeparation(workerFamily, witnessFamily string) error {
-	w := strings.TrimSpace(workerFamily)
-	v := strings.TrimSpace(witnessFamily)
-	if w == "" || v == "" {
-		return fmt.Errorf("%w: empty family name", ErrWitnessSeparation)
+	res, err := faripolicy.TryCheckWitnessSeparation(workerFamily, witnessFamily)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrWitnessSeparation, err)
 	}
-	if strings.EqualFold(w, v) {
-		return fmt.Errorf("%w: %q == %q", ErrWitnessSeparation, w, v)
+	switch res.Code {
+	case "empty_family":
+		return fmt.Errorf("%w: empty family name", ErrWitnessSeparation)
+	case "same_family":
+		return fmt.Errorf("%w: %q == %q", ErrWitnessSeparation, res.DetailA, res.DetailB)
+	case "check_unicode":
+		if strings.EqualFold(res.DetailA, res.DetailB) {
+			return fmt.Errorf("%w: %q == %q", ErrWitnessSeparation, res.DetailA, res.DetailB)
+		}
 	}
 	return nil
+}
+
+// CheckWitnessSeparationWithNormalizer canonicalizes workerFamily and
+// witnessFamily using normalize (when non-nil) before enforcing cross-family
+// separation via CheckWitnessSeparation. Blank raw or normalized values fail
+// closed with ErrWitnessSeparation.
+func CheckWitnessSeparationWithNormalizer(workerFamily, witnessFamily string, normalize func(string) string) error {
+	rawWorker := strings.TrimSpace(workerFamily)
+	rawWitness := strings.TrimSpace(witnessFamily)
+	if rawWorker == "" || rawWitness == "" {
+		return fmt.Errorf("%w: empty family name", ErrWitnessSeparation)
+	}
+	if normalize != nil {
+		workerFamily = normalize(rawWorker)
+		witnessFamily = normalize(rawWitness)
+	}
+	return CheckWitnessSeparation(workerFamily, witnessFamily)
 }
 
 // WindowGate enforces finality and raw-track retention across mandatory tracks
 // before permitting a downstream slot to apply. Previews never satisfy finality.
 type WindowGate struct {
-	mu       sync.Mutex
-	required []string
-	previews map[string]int
-	finals   map[string]bool
-	rawKept  map[string]bool
+	mu    sync.Mutex
+	state faripolicy.WindowGateState
 }
 
 // NewWindowGate constructs a WindowGate requiring at least one mandatory track.
 func NewWindowGate(requiredTracks ...string) (*WindowGate, error) {
-	if len(requiredTracks) == 0 {
-		return nil, fmt.Errorf("%w: at least one required track must be specified", ErrWindowIncomplete)
-	}
-	seen := make(map[string]struct{}, len(requiredTracks))
-	req := make([]string, 0, len(requiredTracks))
-	for _, t := range requiredTracks {
-		trimmed := strings.TrimSpace(t)
-		if trimmed == "" {
-			return nil, fmt.Errorf("%w: empty track name", ErrWindowIncomplete)
+	out, err := faripolicy.TryWindowGateInit(requiredTracks)
+	if err != nil || !out.Ok {
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrWindowIncomplete, err)
 		}
-		if _, ok := seen[trimmed]; ok {
-			continue
-		}
-		seen[trimmed] = struct{}{}
-		req = append(req, trimmed)
+		return nil, fmt.Errorf("%w: %s", ErrWindowIncomplete, out.Code)
 	}
-	return &WindowGate{
-		required: req,
-		previews: make(map[string]int),
-		finals:   make(map[string]bool),
-		rawKept:  make(map[string]bool),
-	}, nil
+	return &WindowGate{state: out.State}, nil
 }
 
 // RecordPreview records a non-final preview observation for track. Previews do
 // not clear existing final observations, and cannot by themselves authorize TryApply.
 func (g *WindowGate) RecordPreview(track string) error {
-	if g == nil || len(g.required) == 0 {
+	if g == nil {
 		return fmt.Errorf("%w: uninitialized window gate", ErrWindowIncomplete)
-	}
-	trimmed := strings.TrimSpace(track)
-	if trimmed == "" {
-		return fmt.Errorf("%w: empty track name", ErrWindowIncomplete)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.previews == nil {
-		g.previews = make(map[string]int)
+	out, err := faripolicy.TryWindowGateRecordPreview(g.state, track)
+	if err != nil || !out.Ok {
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrWindowIncomplete, err)
+		}
+		return fmt.Errorf("%w: %s", ErrWindowIncomplete, out.Code)
 	}
-	g.previews[trimmed]++
+	g.state = out.State
 	return nil
 }
 
 // RecordFinal records a final observation for track and retains its raw track.
 func (g *WindowGate) RecordFinal(track string) error {
-	if g == nil || len(g.required) == 0 {
+	if g == nil {
 		return fmt.Errorf("%w: uninitialized window gate", ErrWindowIncomplete)
-	}
-	trimmed := strings.TrimSpace(track)
-	if trimmed == "" {
-		return fmt.Errorf("%w: empty track name", ErrWindowIncomplete)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.finals == nil {
-		g.finals = make(map[string]bool)
+	out, err := faripolicy.TryWindowGateRecordFinal(g.state, track)
+	if err != nil || !out.Ok {
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrWindowIncomplete, err)
+		}
+		return fmt.Errorf("%w: %s", ErrWindowIncomplete, out.Code)
 	}
-	if g.rawKept == nil {
-		g.rawKept = make(map[string]bool)
-	}
-	g.finals[trimmed] = true
-	g.rawKept[trimmed] = true
+	g.state = out.State
 	return nil
 }
 
 // TryApply checks that every required track has a final observation and raw
 // track retention; previews or missing tracks fail closed.
 func (g *WindowGate) TryApply() error {
-	if g == nil || len(g.required) == 0 {
+	if g == nil {
 		return fmt.Errorf("%w: uninitialized window gate", ErrWindowIncomplete)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	var missing []string
-	var previewOnly []string
-	for _, req := range g.required {
-		if !g.finals[req] || !g.rawKept[req] {
-			if g.previews[req] > 0 && !g.finals[req] {
-				previewOnly = append(previewOnly, req)
-			} else {
-				missing = append(missing, req)
-			}
-		}
+	out, err := faripolicy.TryWindowGateTryApply(g.state)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrWindowIncomplete, err)
 	}
-	if len(previewOnly) > 0 || len(missing) > 0 {
-		return fmt.Errorf("%w: preview_only=%v missing=%v", ErrWindowIncomplete, previewOnly, missing)
+	if !out.Ok {
+		return fmt.Errorf("%w: preview_only=%v missing=%v", ErrWindowIncomplete, out.PreviewOnly, out.Missing)
 	}
 	return nil
 }
 
 // RawTracksRetained reports whether all required tracks retain final raw tracks.
 func (g *WindowGate) RawTracksRetained() bool {
-	if g == nil || len(g.required) == 0 {
+	if g == nil {
 		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for _, req := range g.required {
-		if !g.finals[req] || !g.rawKept[req] {
-			return false
-		}
-	}
-	return true
+	ok, err := faripolicy.TryWindowGateRawRetained(g.state)
+	return err == nil && ok
 }
 
 // PurposeProof binds an observation or artifact digest to a Scope, Purpose, and InputDigest.
@@ -179,25 +173,30 @@ func NewPurposeProof(scope Scope, purpose, inputDigest string) PurposeProof {
 // VerifyPurpose verifies that actual matches expected across purpose, scope,
 // input digest, and proof digest. Empty purposes fail closed.
 func VerifyPurpose(expected, actual PurposeProof) error {
-	if strings.TrimSpace(expected.Purpose) == "" || strings.TrimSpace(actual.Purpose) == "" {
-		return fmt.Errorf("%w: purpose must be non-empty", ErrPurposeMismatch)
-	}
-	if actual.Purpose != expected.Purpose {
-		return fmt.Errorf("%w: expected %q, got %q", ErrPurposeMismatch, expected.Purpose, actual.Purpose)
-	}
 	if expected.Scope != (Scope{}) {
 		if err := expected.Scope.Validate(); err != nil {
 			return fmt.Errorf("%w: %v", ErrPurposeMismatch, err)
 		}
-		if actual.Scope != expected.Scope {
-			return fmt.Errorf("%w: scope mismatch", ErrPurposeMismatch)
+	}
+	toInput := func(p PurposeProof) faripolicy.PurposeInput {
+		return faripolicy.PurposeInput{
+			Scope: faripolicy.ScopeInput{
+				Tenant:      p.Scope.Tenant,
+				Application: p.Scope.Application,
+				Subject:     p.Scope.Subject,
+				Kind:        uint8(p.Scope.Kind),
+			},
+			Purpose:     p.Purpose,
+			InputDigest: p.InputDigest,
+			ProofDigest: p.ProofDigest,
 		}
 	}
-	if expected.InputDigest != "" && actual.InputDigest != expected.InputDigest {
-		return fmt.Errorf("%w: input digest mismatch", ErrPurposeMismatch)
+	res, err := faripolicy.TryVerifyPurpose(toInput(expected), toInput(actual))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrPurposeMismatch, err)
 	}
-	if expected.ProofDigest != "" && actual.ProofDigest != expected.ProofDigest {
-		return fmt.Errorf("%w: proof digest mismatch", ErrPurposeMismatch)
+	if !res.Ok {
+		return fmt.Errorf("%w: %s", ErrPurposeMismatch, res.Message)
 	}
 	return nil
 }
@@ -212,27 +211,77 @@ type CheckpointExtension struct {
 	ActualHead       string
 }
 
+// CheckpointDisposition is the typed 4-way recovery classification for an
+// interrupted cross-store bridge extension.
+type CheckpointDisposition string
+
+const (
+	// RepairCheckpoint confirms ActualHead == NextHead != ExpectedHead with
+	// matching (or absent) ObservedIntentID; repair the missing local
+	// checkpoint without re-issuing the extension.
+	RepairCheckpoint CheckpointDisposition = "repair_checkpoint"
+	// RetryExtension confirms ActualHead == ExpectedHead with matching (or
+	// absent) ObservedIntentID; the extension never applied and may be
+	// conditionally retried when live gates still hold.
+	RetryExtension CheckpointDisposition = "retry_extension"
+	// HoldDiverged indicates the destination head or observed intent diverged
+	// from the expected transition; hold without overwriting or blindly retrying.
+	HoldDiverged CheckpointDisposition = "hold_diverged"
+	// QuarantineInvalid indicates a structurally invalid checkpoint extension
+	// (missing required fields, ExpectedHead == NextHead, or bound violation).
+	QuarantineInvalid CheckpointDisposition = "quarantine_invalid"
+)
+
+// IsValidCheckpointDisposition reports whether d is a defined
+// CheckpointDisposition constant.
+func IsValidCheckpointDisposition(d CheckpointDisposition) bool {
+	switch d {
+	case RepairCheckpoint, RetryExtension, HoldDiverged, QuarantineInvalid:
+		return true
+	default:
+		return false
+	}
+}
+
+func evalCheckpointRepair(ext CheckpointExtension) (CheckpointDisposition, error) {
+	res, err := faripolicy.TryVerifyCheckpointRepair(faripolicy.CheckpointExtensionInput{
+		IntentId:         ext.IntentID,
+		ObservedIntentId: ext.ObservedIntentID,
+		ExpectedHead:     ext.ExpectedHead,
+		NextHead:         ext.NextHead,
+		ActualHead:       ext.ActualHead,
+	})
+	if err != nil {
+		return QuarantineInvalid, fmt.Errorf("%w: %v", ErrCheckpointInvalid, err)
+	}
+	switch res.Code {
+	case "ok":
+		return RepairCheckpoint, nil
+	case "invalid":
+		return QuarantineInvalid, ErrCheckpointInvalid
+	case "intent_mismatch":
+		return HoldDiverged, fmt.Errorf("%w: expected %q, observed %q", ErrCheckpointIntentMatch, res.DetailA, res.DetailB)
+	case "not_applied":
+		return RetryExtension, fmt.Errorf("%w: head remains at %q", ErrExtensionNotApplied, res.DetailA)
+	default:
+		return HoldDiverged, fmt.Errorf("%w: expected %q, actual %q", ErrCheckpointMismatch, res.DetailA, res.DetailB)
+	}
+}
+
+// ClassifyCheckpointRepair classifies an interrupted cross-store bridge
+// extension into RepairCheckpoint, RetryExtension, HoldDiverged, or
+// QuarantineInvalid using the same Fari policy as VerifyCheckpointRepair.
+func ClassifyCheckpointRepair(ext CheckpointExtension) CheckpointDisposition {
+	disp, _ := evalCheckpointRepair(ext)
+	return disp
+}
+
 // VerifyCheckpointRepair confirms that an interrupted cross-store bridge
 // completed the exact intended extension (ActualHead == NextHead != ExpectedHead)
 // so the caller should repair the missing checkpoint instead of re-issuing.
 func VerifyCheckpointRepair(ext CheckpointExtension) error {
-	if strings.TrimSpace(ext.IntentID) == "" ||
-		strings.TrimSpace(ext.ExpectedHead) == "" ||
-		strings.TrimSpace(ext.NextHead) == "" ||
-		strings.TrimSpace(ext.ActualHead) == "" ||
-		ext.ExpectedHead == ext.NextHead {
-		return ErrCheckpointInvalid
-	}
-	if ext.ObservedIntentID != "" && ext.ObservedIntentID != ext.IntentID {
-		return fmt.Errorf("%w: expected %q, observed %q", ErrCheckpointIntentMatch, ext.IntentID, ext.ObservedIntentID)
-	}
-	if ext.ActualHead == ext.ExpectedHead {
-		return fmt.Errorf("%w: head remains at %q", ErrExtensionNotApplied, ext.ExpectedHead)
-	}
-	if ext.ActualHead != ext.NextHead {
-		return fmt.Errorf("%w: expected %q, actual %q", ErrCheckpointMismatch, ext.NextHead, ext.ActualHead)
-	}
-	return nil
+	_, err := evalCheckpointRepair(ext)
+	return err
 }
 
 // SpecialistSpec pins one external specialist's version, purpose, output schema,
@@ -264,46 +313,35 @@ func ValidateManifest(m ProfileManifest) error {
 	if err := m.Scope.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidProfileManifest, err)
 	}
-	if strings.TrimSpace(m.ProfileVersion) == "" || strings.TrimSpace(m.InputSchema) == "" {
-		return fmt.Errorf("%w: profile version and input schema are required", ErrInvalidProfileManifest)
-	}
 	if err := m.Limits.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidProfileManifest, err)
 	}
-	if strings.TrimSpace(m.OutputSchema) == "" && len(m.PermittedOutputs) == 0 {
-		return fmt.Errorf("%w: output schema or permitted outputs required", ErrInvalidProfileManifest)
-	}
-	if len(m.PermittedEvidence) == 0 {
-		return fmt.Errorf("%w: at least one permitted evidence pin is required", ErrInvalidProfileManifest)
-	}
-	for _, ev := range m.PermittedEvidence {
-		if strings.TrimSpace(ev) == "" {
-			return fmt.Errorf("%w: empty permitted evidence entry", ErrInvalidProfileManifest)
+	specs := make([]faripolicy.SpecialistInput, len(m.Specialists))
+	for i, sp := range m.Specialists {
+		specs[i] = faripolicy.SpecialistInput{
+			Name:         sp.Name,
+			Version:      sp.Version,
+			Purpose:      sp.Purpose,
+			OutputSchema: sp.OutputSchema,
+			MaxCost:      sp.MaxCost,
 		}
 	}
-	for _, out := range m.PermittedOutputs {
-		if strings.TrimSpace(out) == "" {
-			return fmt.Errorf("%w: empty permitted output entry", ErrInvalidProfileManifest)
-		}
+	res, err := faripolicy.TryValidateManifest(faripolicy.ManifestInput{
+		ScopeOk:           true,
+		LimitsOk:          true,
+		ProfileVersion:    m.ProfileVersion,
+		InputSchema:       m.InputSchema,
+		OutputSchema:      m.OutputSchema,
+		PermittedEvidence: m.PermittedEvidence,
+		PermittedOutputs:  m.PermittedOutputs,
+		AllowedRights:     m.AllowedRights,
+		Specialists:       specs,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidProfileManifest, err)
 	}
-	for _, r := range m.AllowedRights {
-		if strings.TrimSpace(r) == "" {
-			return fmt.Errorf("%w: empty allowed right", ErrInvalidProfileManifest)
-		}
-	}
-	seenSpec := make(map[string]struct{}, len(m.Specialists))
-	for _, sp := range m.Specialists {
-		name := strings.TrimSpace(sp.Name)
-		if name == "" || strings.TrimSpace(sp.Version) == "" || strings.TrimSpace(sp.Purpose) == "" {
-			return fmt.Errorf("%w: specialist name, version, and purpose are required", ErrInvalidProfileManifest)
-		}
-		if sp.MaxCost < 0 {
-			return fmt.Errorf("%w: specialist %q has negative max cost", ErrInvalidProfileManifest, name)
-		}
-		if _, dup := seenSpec[name]; dup {
-			return fmt.Errorf("%w: duplicate specialist %q", ErrInvalidProfileManifest, name)
-		}
-		seenSpec[name] = struct{}{}
+	if !res.Ok {
+		return fmt.Errorf("%w: %s", ErrInvalidProfileManifest, res.Message)
 	}
 	return nil
 }
@@ -312,32 +350,9 @@ func ValidateManifest(m ProfileManifest) error {
 // changing the profile can revoke rights but never widen the rights of an
 // already-admitted operation.
 func NarrowGrant(admitted, current []string) []string {
-	if len(admitted) == 0 || len(current) == 0 {
+	out, err := faripolicy.TryNarrowGrant(admitted, current)
+	if err != nil || len(out) == 0 {
 		return nil
 	}
-	allowed := make(map[string]struct{}, len(current))
-	for _, r := range current {
-		trimmed := strings.TrimSpace(r)
-		if trimmed != "" {
-			allowed[trimmed] = struct{}{}
-		}
-	}
-	seen := make(map[string]struct{}, len(admitted))
-	var out []string
-	for _, r := range admitted {
-		trimmed := strings.TrimSpace(r)
-		if trimmed == "" {
-			continue
-		}
-		if _, ok := allowed[trimmed]; !ok {
-			continue
-		}
-		if _, dup := seen[trimmed]; dup {
-			continue
-		}
-		seen[trimmed] = struct{}{}
-		out = append(out, trimmed)
-	}
-	slices.Sort(out)
 	return out
 }

@@ -131,7 +131,8 @@ func (s LifecycleState) String() string {
 	}
 }
 
-// Clock supplies time observations and timer channels for lifecycle backoff.
+// Clock supplies time observations and one-shot timers for reconciliation and
+// retry delays. Context deadlines, including PassTimeout, are independent.
 type Clock interface {
 	Now() time.Time
 	After(time.Duration) <-chan time.Time
@@ -226,7 +227,7 @@ func NewWithOptions[I, O any](s Scope, h Host[I, O], decide func(I) (O, error), 
 		host:         h,
 		decide:       decide,
 		limits:       l,
-		loop:         activity.New(),
+		loop:         activity.NewWithClock(opts.Clock),
 		clock:        clk,
 		onTransition: opts.OnTransition,
 		done:         make(chan struct{}),

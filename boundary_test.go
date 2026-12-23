@@ -1,8 +1,10 @@
 package mater_test
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
@@ -213,5 +215,228 @@ func TestBudgetLedger(t *testing.T) {
 	wg.Wait()
 	if l.Held() != 0 || l.Spent() != 45 || l.Available() != 55 {
 		t.Fatalf("concurrent end state: held=%d spent=%d avail=%d", l.Held(), l.Spent(), l.Available())
+	}
+}
+
+func TestBudgetLedgerSnapshotRestoreAndCrashBoundaries(t *testing.T) {
+	l, err := mater.NewBoundedBudgetLedger(100, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Reserve("op-1", 30); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Settle("op-1", 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Reserve("op-2", 25); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture state before an in-flight mutation, mutate, simulate persistence
+	// failure before visibility, and verify Restore rolls back cleanly.
+	preSnap := l.Snapshot()
+	if err := l.Settle("op-2", 15); err != nil {
+		t.Fatal(err)
+	}
+	if l.Spent() != 35 || l.Held() != 0 {
+		t.Fatalf("post-settle state unexpected: spent=%d held=%d", l.Spent(), l.Held())
+	}
+	if err := l.Restore(preSnap); err != nil {
+		t.Fatalf("Restore(preSnap): %v", err)
+	}
+	if l.Total() != 100 || l.Spent() != 20 || l.Held() != 25 || l.Available() != 55 || l.SettledCount() != 1 {
+		t.Fatalf("rollback mismatch: total=%d spent=%d held=%d avail=%d settled=%d",
+			l.Total(), l.Spent(), l.Held(), l.Available(), l.SettledCount())
+	}
+
+	// Mutating returned snapshot must not affect ledger.
+	preSnap.Holds["op-2"] = 999
+	preSnap.Settled["op-1"] = 999
+	preSnap.SettledOrder[0] = "tampered"
+	if l.Held() != 25 || l.Spent() != 20 {
+		t.Fatalf("snapshot mutation leaked into ledger: held=%d spent=%d", l.Held(), l.Spent())
+	}
+
+	// Simulate persistence succeeding after mutation -> JSON round-trip -> fresh
+	// RestoreBudgetLedger after crash recovery.
+	if err := l.Settle("op-2", 15); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Reserve("op-3", 10); err != nil {
+		t.Fatal(err)
+	}
+	postSnap := l.Snapshot()
+	raw, err := json.Marshal(postSnap)
+	if err != nil {
+		t.Fatalf("Marshal snapshot: %v", err)
+	}
+	var decoded mater.BudgetLedgerSnapshot
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("Unmarshal snapshot: %v", err)
+	}
+	restored, err := mater.RestoreBudgetLedger(decoded)
+	if err != nil {
+		t.Fatalf("RestoreBudgetLedger: %v", err)
+	}
+	if restored.Total() != 100 || restored.Spent() != 35 || restored.Held() != 10 || restored.Available() != 55 || restored.MaxSettledOps() != 4 {
+		t.Fatalf("restored mismatch: total=%d spent=%d held=%d avail=%d max=%d",
+			restored.Total(), restored.Spent(), restored.Held(), restored.Available(), restored.MaxSettledOps())
+	}
+	if err := restored.Reserve("op-2", 5); !errors.Is(err, mater.ErrReservationExists) {
+		t.Fatalf("restored settled op re-reserved: %v", err)
+	}
+	if err := restored.Reserve("op-3", 5); !errors.Is(err, mater.ErrReservationExists) {
+		t.Fatalf("restored held op re-reserved: %v", err)
+	}
+	if err := restored.Settle("op-3", 7); err != nil {
+		t.Fatalf("settle restored hold: %v", err)
+	}
+	if restored.Spent() != 42 || restored.Held() != 0 || restored.Available() != 58 {
+		t.Fatalf("post-restore settle state bad: spent=%d held=%d avail=%d", restored.Spent(), restored.Held(), restored.Available())
+	}
+
+	// Corrupt snapshots must fail closed and leave restored untouched.
+	good := restored.Snapshot()
+	for name, tc := range map[string]struct {
+		mutate func(*mater.BudgetLedgerSnapshot)
+		want   error
+	}{
+		"negative_total": {
+			mutate: func(s *mater.BudgetLedgerSnapshot) { s.Total = -1 },
+			want:   mater.ErrInvalidBudget,
+		},
+		"conservation_overflow": {
+			mutate: func(s *mater.BudgetLedgerSnapshot) { s.Spent = 95; s.Held = 10; s.Holds = map[string]int64{"x": 10} },
+			want:   mater.ErrInvalidBudget,
+		},
+		"holds_sum_mismatch": {
+			mutate: func(s *mater.BudgetLedgerSnapshot) { s.Held = 10; s.Holds = map[string]int64{"x": 5} },
+			want:   mater.ErrInvalidBudget,
+		},
+		"overlap_hold_and_settled": {
+			mutate: func(s *mater.BudgetLedgerSnapshot) {
+				s.Held = 5
+				s.Holds = map[string]int64{"op-1": 5}
+			},
+			want: mater.ErrReservationExists,
+		},
+		"settled_sum_exceeds_spent": {
+			mutate: func(s *mater.BudgetLedgerSnapshot) { s.Spent = 1 },
+			want:   mater.ErrInvalidBudget,
+		},
+		"settled_exceeds_max": {
+			mutate: func(s *mater.BudgetLedgerSnapshot) { s.MaxSettledOps = 1 },
+			want:   mater.ErrInvalidBudget,
+		},
+		"unknown_settled_order": {
+			mutate: func(s *mater.BudgetLedgerSnapshot) { s.SettledOrder = append(slices.Clone(s.SettledOrder), "ghost") },
+			want:   mater.ErrInvalidBudget,
+		},
+		"duplicate_settled_order": {
+			mutate: func(s *mater.BudgetLedgerSnapshot) { s.SettledOrder = []string{"op-1", "op-1"} },
+			want:   mater.ErrInvalidBudget,
+		},
+		"invalid_max_settled_neg": {
+			mutate: func(s *mater.BudgetLedgerSnapshot) { s.MaxSettledOps = -1 },
+			want:   mater.ErrInvalidBudget,
+		},
+		"invalid_max_settled_over": {
+			mutate: func(s *mater.BudgetLedgerSnapshot) { s.MaxSettledOps = mater.DefaultMaxSettledOps + 1 },
+			want:   mater.ErrInvalidBudget,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := restored.Snapshot()
+			tc.mutate(&bad)
+			if err := restored.Restore(bad); !errors.Is(err, tc.want) {
+				t.Fatalf("Restore(%s) err=%v, want %v", name, err, tc.want)
+			}
+			after := restored.Snapshot()
+			if after.Total != good.Total || after.Spent != good.Spent || after.Held != good.Held || len(after.Settled) != len(good.Settled) {
+				t.Fatalf("failed Restore(%s) mutated ledger: got %+v, want %+v", name, after, good)
+			}
+		})
+	}
+}
+
+func TestBudgetLedgerBoundedSettledEviction(t *testing.T) {
+	if _, err := mater.NewBoundedBudgetLedger(100, 0); !errors.Is(err, mater.ErrInvalidBudget) {
+		t.Fatalf("zero maxSettledOps accepted: %v", err)
+	}
+	if _, err := mater.NewBoundedBudgetLedger(100, mater.DefaultMaxSettledOps+1); !errors.Is(err, mater.ErrInvalidBudget) {
+		t.Fatalf("oversized maxSettledOps accepted: %v", err)
+	}
+
+	l, err := mater.NewBoundedBudgetLedger(1000, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep an active hold across evictions; holds must never be evicted.
+	if err := l.Reserve("active-hold", 50); err != nil {
+		t.Fatal(err)
+	}
+	// Use non-lexicographic names to prove FIFO eviction order is respected.
+	names := []string{"z-1", "a-2", "m-3", "b-4", "c-5"}
+	for _, id := range names {
+		if err := l.Reserve(id, 10); err != nil {
+			t.Fatalf("reserve %s: %v", id, err)
+		}
+		if err := l.Settle(id, 7); err != nil {
+			t.Fatalf("settle %s: %v", id, err)
+		}
+	}
+	if l.SettledCount() != 3 || l.Spent() != 35 || l.Held() != 50 || l.Available() != 915 {
+		t.Fatalf("bounded state bad: settled=%d spent=%d held=%d avail=%d",
+			l.SettledCount(), l.Spent(), l.Held(), l.Available())
+	}
+
+	// Failed settle at capacity must NOT evict oldest retained settled op ("m-3").
+	if err := l.Settle("active-hold", 999); !errors.Is(err, mater.ErrBudgetOverrun) {
+		t.Fatalf("overrun settle err=%v", err)
+	}
+	if err := l.Settle("missing-op", 1); !errors.Is(err, mater.ErrReservationMissing) {
+		t.Fatalf("missing settle err=%v", err)
+	}
+	snap := l.Snapshot()
+	if !slices.Equal(snap.SettledOrder, []string{"m-3", "b-4", "c-5"}) {
+		t.Fatalf("settled order=%v, want [m-3 b-4 c-5]", snap.SettledOrder)
+	}
+
+	// Restore preserves FIFO eviction order and allows spent > sum(retained settled).
+	restored, err := mater.RestoreBudgetLedger(snap)
+	if err != nil {
+		t.Fatalf("RestoreBudgetLedger after eviction: %v", err)
+	}
+	if err := restored.Settle("active-hold", 40); err != nil {
+		t.Fatalf("settle active-hold after restore: %v", err)
+	}
+	afterSnap := restored.Snapshot()
+	if !slices.Equal(afterSnap.SettledOrder, []string{"b-4", "c-5", "active-hold"}) {
+		t.Fatalf("post-restore FIFO order=%v, want [b-4 c-5 active-hold]", afterSnap.SettledOrder)
+	}
+	if restored.Spent() != 75 || restored.Held() != 0 || restored.Available() != 925 {
+		t.Fatalf("post-restore conservation violated: spent=%d held=%d avail=%d",
+			restored.Spent(), restored.Held(), restored.Available())
+	}
+
+	// Crossing the default 4096 Fari policy map bound must succeed with exact conservation.
+	large, err := mater.NewBudgetLedger(10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const totalOps = mater.DefaultMaxSettledOps + 12
+	for i := range totalOps {
+		id := fmt.Sprintf("op-%05d", i)
+		if err := large.Reserve(id, 2); err != nil {
+			t.Fatalf("reserve %s: %v", id, err)
+		}
+		if err := large.Settle(id, 1); err != nil {
+			t.Fatalf("settle %s: %v", id, err)
+		}
+	}
+	if large.SettledCount() != mater.DefaultMaxSettledOps || large.Spent() != totalOps || large.Held() != 0 || large.Available() != 10000-totalOps {
+		t.Fatalf("over-4096 ledger bad: settled=%d spent=%d held=%d avail=%d",
+			large.SettledCount(), large.Spent(), large.Held(), large.Available())
 	}
 }
