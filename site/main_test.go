@@ -187,3 +187,51 @@ func TestReadmeLinks(t *testing.T) {
 		}
 	}
 }
+
+var (
+	fariBlockRE = regexp.MustCompile(`^(rule|media) "((?:[^"\\]|\\")*)"$`)
+	fariDeclRE  = regexp.MustCompile(`^([a-z_]+) = "((?:[^"\\]|\\")*)"( important)?$`)
+)
+
+// TestStylesheetsMatchFari catches a stylesheet edited by hand, or a source
+// edited without running make site-css. It reads only the parts of Fari the
+// site uses, so it needs no compiler.
+func TestStylesheetsMatchFari(t *testing.T) {
+	for _, name := range sheets {
+		lines := strings.Split(strings.TrimSpace(read(t, name+".fari")), "\n")
+		if lines[0] != "fari 4" || lines[len(lines)-1] != "end" {
+			t.Fatalf("%s.fari is not a Fari 4 module", name)
+		}
+		var css strings.Builder
+		css.WriteString(sheetHeader(name))
+		for i, raw := range lines[1 : len(lines)-1] {
+			line := strings.TrimLeft(raw, " ")
+			if line == "" || strings.HasPrefix(line, "#") || line == "export stylesheet mater_"+name {
+				continue
+			}
+			css.WriteString(raw[2 : len(raw)-len(line)])
+			if m := fariBlockRE.FindStringSubmatch(line); m != nil {
+				if m[1] == "media" {
+					css.WriteString("@media ")
+				}
+				css.WriteString(strings.ReplaceAll(m[2], `\"`, `"`) + " {\n")
+			} else if m := fariDeclRE.FindStringSubmatch(line); m != nil {
+				css.WriteString(strings.ReplaceAll(m[1], "_", "-") + ": " + strings.ReplaceAll(m[2], `\"`, `"`))
+				if m[3] != "" {
+					css.WriteString(" !important")
+				}
+				css.WriteString(";\n")
+			} else if line == "end" {
+				css.WriteString("}\n")
+			} else {
+				t.Fatalf("%s.fari line %d is new to this test: %s", name, i+2, line)
+			}
+		}
+		if css.String() != read(t, name+".css") {
+			t.Errorf("%s.css does not match %s.fari; run make site-css", name, name)
+		}
+	}
+	if err := checkCSS("home.css", "body {}\n"); err == nil {
+		t.Error("accepted a stylesheet written by hand")
+	}
+}

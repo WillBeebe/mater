@@ -1,0 +1,430 @@
+fari 4
+# The engineering page.
+export stylesheet mater_engineering
+  rule "body"
+    font_size = "18px"
+    line_height = "1.5"
+  end
+  rule ".lead"
+    font_size = "clamp(20px, 1.55vw, 23px)"
+  end
+  rule "h1"
+    font_size = "clamp(58px, 9.4vw, 142px)"
+    line_height = ".92"
+  end
+  rule "h2"
+    font_size = "clamp(35px, 4.3vw, 63px)"
+  end
+  rule "h3"
+    font_size = "24px"
+    line_height = "1.15"
+  end
+  rule ".top"
+    background = "#34101A"
+    color = "#FFF0D8"
+  end
+  rule ".hh"
+    display = "grid"
+    grid_template_columns = "minmax(0, 1fr) minmax(0, 1fr)"
+    gap = "20px 5vw"
+    align_items = "end"
+    margin_bottom = "26px"
+  end
+  rule ".hd"
+    padding_top = "14px" important
+  end
+  rule ".hd .hh"
+    margin_bottom = "34px"
+  end
+  rule ".hh.t"
+    margin = "30px 0 16px"
+  end
+  rule ".nt"
+    display = "inline-block"
+    min_width = "25px"
+    height = "25px"
+    border_radius = "13px"
+    background = "#34101A"
+    color = "#FFF0D8"
+    font = "700 14px/25px 'Instrument Sans', sans-serif"
+    text_align = "center"
+    text_decoration = "none"
+    vertical_align = "2px"
+    padding = "0 5px"
+  end
+  rule ".um .nt, .lapis .nt, .moss .nt, .brick .nt"
+    background = "#FFB01F" important
+    color = "#34101A" important
+  end
+  rule ".pk"
+    display = "grid"
+    grid_template_columns = "minmax(0, 1fr) minmax(0, 1fr)"
+    gap = "14px 5vw"
+    margin_top = "16px"
+    align_items = "start"
+  end
+  rule ".pt"
+    font_size = "19px"
+    min_height = "5.9em"
+  end
+  rule ".nw"
+    white_space = "nowrap"
+  end
+  rule ".pt b"
+    color = "#FFB01F"
+  end
+  rule ".pick button"
+    font_size = "18.5px"
+    min_height = "44px"
+  end
+  rule ".lp"
+    display = "grid"
+    grid_template_columns = "minmax(0, 23fr) minmax(0, 49fr) minmax(0, 28fr)"
+    gap = "20px 2.5vw"
+    align_items = "center"
+  end
+  rule ".pick.col"
+    flex_direction = "column"
+    gap = "0"
+    margin_top = "18px"
+    align_items = "flex-start"
+  end
+  rule ".lp h2"
+    font_size = "clamp(35px, 3.15vw, 45px)"
+  end
+  rule ".lp h2 + p"
+    margin_top = "18px"
+  end
+  rule ".say h3"
+    margin_bottom = "10px"
+  end
+  rule "pre"
+    font_size = "15px"
+    line_height = "1.55"
+    white_space = "pre-wrap"
+    overflow_wrap = "anywhere"
+    margin_top = "14px"
+  end
+  rule ".lp .say"
+    min_height = "350px"
+  end
+  rule ".four"
+    display = "grid"
+    grid_template_columns = "repeat(4, minmax(0, 1fr))"
+    gap = "22px 3vw"
+    margin_top = "26px"
+    font_size = "17px"
+  end
+  rule ".four b"
+    display = "block"
+    font = "400 20px/1.2 'Dela Gothic One', 'Arial Black', sans-serif"
+    letter_spacing = "-.01em"
+    margin_bottom = "6px"
+  end
+  rule "code"
+    font_size = ".88em"
+  end
+  rule ".sm"
+    display = "grid"
+    grid_template_columns = "minmax(0, 33fr) minmax(0, 67fr)"
+    gap = "30px 4vw"
+    align_items = "center"
+  end
+  rule ".sl .lead"
+    margin = "20px 0 14px"
+  end
+  rule ".sl .say"
+    min_height = "285px"
+    margin_top = "22px"
+  end
+  rule ".key"
+    margin_top = "14px"
+    font_size = "17px"
+  end
+  rule ".rock"
+    position = "relative"
+    color = "#FFF0D8"
+    padding = "24px 5% 30px 6%"
+  end
+  rule ".rock > svg"
+    position = "absolute"
+    inset = "0"
+    width = "100%"
+    height = "100%"
+  end
+  rule ".gr"
+    position = "relative"
+    display = "grid"
+    grid_template_columns = "minmax(0, 1.15fr) repeat(4, minmax(0, 1fr))"
+    align_items = "end"
+  end
+  rule ".gr > b"
+    font_weight = "600"
+    font_size = "17px"
+    line_height = "1.25"
+    text_align = "center"
+    padding = "8px 4px"
+  end
+  rule ".gr small"
+    display = "block"
+    font_size = "15px"
+    font_weight = "500"
+    color = "#FFB01F"
+  end
+  rule ".gr > code"
+    align_self = "center"
+    font_weight = "600"
+    font_size = "15.5px"
+  end
+  rule ".gr button"
+    display = "block"
+    padding = "6px 12% 5px"
+  end
+  rule ".gr i"
+    display = "block"
+    font = "500 14px/1.3 'IBM Plex Mono', ui-monospace, Menlo, monospace"
+    text_align = "center"
+  end
+  rule ".gr button[aria-pressed=\"true\"]"
+    background = "#7A1F4E"
+    border_radius = "46% 54% 50% 50%"
+  end
+  rule ".gr button svg"
+    max_width = "130px"
+    margin = "0 auto"
+  end
+  rule ".two"
+    display = "grid"
+    grid_template_columns = "minmax(0, 1fr) minmax(0, 1fr)"
+    gap = "40px 5vw"
+  end
+  rule ".two .lead"
+    margin = "18px 0 12px"
+  end
+  rule ".two .pick"
+    gap = "0 24px"
+    min_height = "90px"
+    align_content = "flex-start"
+  end
+  rule ".two svg"
+    margin_top = "6px"
+  end
+  rule ".out"
+    font_size = "15.5px"
+    font_weight = "600"
+    min_height = "3.2em"
+  end
+  rule ".scroll"
+    overflow_x = "auto"
+  end
+  rule ".scroll svg"
+    min_width = "1000px"
+  end
+  # Check names read down three columns. The row count follows the length of the list.
+  rule ".ck"
+    list_style = "none"
+    display = "grid"
+    grid_auto_flow = "column"
+    grid_template_columns = "repeat(3, minmax(0, 1fr))"
+    grid_template_rows = "auto"
+    align_content = "start"
+    column_gap = "4vw"
+    margin_top = "16px"
+    min_height = "176px"
+  end
+  rule ".ck:has(li:nth-child(4))"
+    grid_template_rows = "repeat(2, auto)"
+  end
+  rule ".ck:has(li:nth-child(7))"
+    grid_template_rows = "repeat(3, auto)"
+  end
+  rule ".ck:has(li:nth-child(10))"
+    grid_template_rows = "repeat(4, auto)"
+  end
+  rule ".ck:has(li:nth-child(13))"
+    grid_template_rows = "repeat(5, auto)"
+  end
+  rule ".ck li"
+    padding = "5px 0"
+    font_size = "17px"
+  end
+  rule ".ck code"
+    font_weight = "600"
+    color = "#FFF0D8"
+    margin_right = "6px"
+  end
+  rule "#checks .pick"
+    margin_top = "10px"
+    gap = "0 30px"
+  end
+  rule ".tri"
+    display = "grid"
+    grid_template_columns = "repeat(3, minmax(0, 1fr))"
+    gap = "14px 4vw"
+    margin_top = "18px"
+  end
+  rule ".tri p"
+    text_align = "center"
+    padding = "0 8%"
+  end
+  rule ".note"
+    margin_top = "20px"
+    max_width = "75em"
+  end
+  rule "dl"
+    display = "grid"
+    grid_template_columns = "repeat(4, minmax(0, 1fr))"
+    gap = "28px 3vw"
+  end
+  rule "dt"
+    font = "600 17.5px/1.3 'IBM Plex Mono', ui-monospace, Menlo, monospace"
+    color = "#FFF0D8"
+    overflow_wrap = "anywhere"
+  end
+  rule "dd"
+    margin_top = "6px"
+    font_size = "17px"
+  end
+  rule "dd code"
+    display = "block"
+    margin_top = "8px"
+    font_size = "14.5px"
+    overflow_wrap = "anywhere"
+    color = "#FFE9CC"
+  end
+  rule ".nn"
+    display = "grid"
+    grid_template_columns = "minmax(0, 7fr) minmax(0, 4fr)"
+    gap = "40px 5vw"
+  end
+  # Twelve sources, six to a column.
+  rule ".nn ol"
+    list_style = "none"
+    display = "grid"
+    grid_auto_flow = "column"
+    grid_template_columns = "repeat(2, minmax(0, 1fr))"
+    grid_template_rows = "repeat(6, auto)"
+    column_gap = "3vw"
+    margin_top = "22px"
+  end
+  rule ".nn li"
+    display = "flex"
+    gap = "14px"
+    padding = "7px 0"
+    font_size = "16.5px"
+  end
+  rule ".nn li b"
+    font = "400 21px/1.25 'Dela Gothic One', 'Arial Black', sans-serif"
+    color = "#FFB01F"
+    width = "30px"
+    flex = "none"
+  end
+  rule ".nn p"
+    margin_top = "14px"
+  end
+  rule ".nn h2"
+    font_size = "clamp(32px, 3.3vw, 48px)"
+  end
+  rule ".ftr"
+    margin_top = "36px"
+    font_size = "16px"
+  end
+  rule ".ftr a"
+    margin_right = "20px"
+    display = "inline-block"
+    padding = "8px 0"
+  end
+  rule ".ftr span"
+    color = "#FFB01F"
+  end
+  media "(max-width: 1000px)"
+    rule ".hh, .lp, .sm, .two, .nn, .pk"
+      grid_template_columns = "minmax(0, 1fr)"
+    end
+    rule ".four, dl"
+      grid_template_columns = "repeat(2, minmax(0, 1fr))"
+    end
+    rule ".ck"
+      grid_template_columns = "repeat(2, minmax(0, 1fr))"
+    end
+    rule ".ck:has(li:nth-child(3))"
+      grid_template_rows = "repeat(2, auto)"
+    end
+    rule ".ck:has(li:nth-child(5))"
+      grid_template_rows = "repeat(3, auto)"
+    end
+    rule ".ck:has(li:nth-child(7))"
+      grid_template_rows = "repeat(4, auto)"
+    end
+    rule ".ck:has(li:nth-child(9))"
+      grid_template_rows = "repeat(5, auto)"
+    end
+    rule ".ck:has(li:nth-child(11))"
+      grid_template_rows = "repeat(6, auto)"
+    end
+    rule ".ck:has(li:nth-child(13))"
+      grid_template_rows = "repeat(7, auto)"
+    end
+    rule ".lp .say, .sl .say, .pt"
+      min_height = "0"
+    end
+    rule ".ring .m"
+      display = "none"
+    end
+    rule ".tri p"
+      padding = "0"
+      text_align = "left"
+    end
+  end
+  media "(max-width: 600px)"
+    rule "pre"
+      font_size = "13.4px"
+    end
+    rule ".four, dl, .tri"
+      grid_template_columns = "minmax(0, 1fr)"
+    end
+    rule ".ck, .nn ol"
+      grid_auto_flow = "row"
+      grid_template_columns = "minmax(0, 1fr)"
+      grid_template_rows = "none" important
+    end
+    rule ".rock"
+      padding = "20px 3% 24px"
+      margin = "0 -10px"
+    end
+    rule ".gr > code"
+      font_size = "11.5px"
+      overflow_wrap = "anywhere"
+    end
+    rule ".gr > b"
+      font_size = "13px"
+      padding = "4px 1px"
+    end
+    rule ".gr small"
+      font_size = "12px"
+    end
+    rule ".gr button"
+      padding = "4px 2px"
+    end
+    rule ".gr i"
+      font_size = "12px"
+    end
+  end
+  rule ".seg"
+    opacity = ".3"
+  end
+  rule ".lab"
+    opacity = ".6"
+  end
+  rule ".seg.on, .lab.on, [data-part-root=\"0\"] .seg, [data-part-root=\"0\"] .lab"
+    opacity = "1"
+  end
+  rule ".vein"
+    stroke = "#1D5320"
+    stroke_width = "7"
+  end
+  rule ".vein.on"
+    stroke = "#FFB01F"
+    stroke_width = "14"
+  end
+end

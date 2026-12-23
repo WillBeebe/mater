@@ -1,0 +1,218 @@
+fari 4
+# Shared by both pages: colours, type, the top bar and buttons.
+export stylesheet mater_base
+  rule "*"
+    box_sizing = "border-box"
+  end
+  rule "body"
+    margin = "0"
+    font = "19px/1.55 'Instrument Sans', sans-serif, -apple-system, 'Segoe UI', Arial, sans-serif"
+    color = "#34101A"
+    background = "#8CE3E8"
+    overflow_x = "clip"
+  end
+  rule ":where(h1, h2, h3, p, ol, ul, dl, dd, pre, fieldset)"
+    margin = "0"
+    padding = "0"
+    border = "0"
+  end
+  rule "h1, h2, h3, .big"
+    font_family = "'Dela Gothic One', 'Arial Black', sans-serif"
+    font_weight = "400"
+    line_height = "1.02"
+    letter_spacing = "-.02em"
+    text_wrap = "balance"
+  end
+  # Fari has no text-decoration-thickness, and Safari before 26.2 skips a thickness given
+  # here, so each thick underline follows a plain rule. There, the chosen button is the one
+  # without an underline.
+  rule "a"
+    text_decoration = "underline"
+  end
+  rule "a"
+    color = "inherit"
+    text_decoration = "underline 2px"
+    text_underline_offset = "4px"
+  end
+  rule "button"
+    font = "inherit"
+    color = "inherit"
+    background = "none"
+    border = "0"
+    padding = "0"
+    cursor = "pointer"
+  end
+  rule ":focus-visible"
+    outline = "3px solid currentColor"
+    outline_offset = "5px"
+  end
+  rule "code, pre"
+    font_family = "'IBM Plex Mono', ui-monospace, Menlo, monospace"
+  end
+  rule ".top"
+    position = "relative"
+    z_index = "2"
+    display = "flex"
+    flex_wrap = "wrap"
+    align_items = "center"
+    gap = "10px 32px"
+    padding = "24px 5vw"
+    font_size = "16px"
+    font_weight = "500"
+  end
+  rule ".top a"
+    text_decoration = "none"
+    padding = "6px 0"
+  end
+  rule ".top a:hover"
+    text_decoration = "underline"
+  end
+  rule ".top .me"
+    font = "400 27px/1 'Dela Gothic One', 'Arial Black', sans-serif"
+    letter_spacing = "-.02em"
+  end
+  rule ".top .fam, .top .loc"
+    display = "flex"
+    flex_wrap = "wrap"
+    gap = "2px 20px"
+  end
+  rule ".top .loc"
+    margin_left = "auto"
+  end
+  rule ".top .on"
+    text_decoration = "underline"
+  end
+  rule ".top .on"
+    text_decoration = "underline 4px"
+    text_underline_offset = "9px"
+  end
+  rule ".sec"
+    padding = "clamp(34px, 2.7vw, 40px) 5vw clamp(36px, 2.8vw, 42px)"
+  end
+  rule ".lead"
+    font_size = "clamp(21px, 1.7vw, 25px)"
+    line_height = "1.42"
+    text_wrap = "pretty"
+  end
+  rule ".small"
+    font_size = "16px"
+    line_height = "1.5"
+  end
+  rule ".pick"
+    display = "flex"
+    flex_wrap = "wrap"
+    gap = "4px 30px"
+  end
+  rule ".pick button"
+    text_decoration = "underline"
+  end
+  rule ".pick button"
+    min_height = "48px"
+    font_weight = "600"
+    font_size = "20px"
+    text_decoration = "underline 2px"
+    text_underline_offset = "7px"
+    text_align = "left"
+  end
+  rule ".pick button[aria-pressed=\"true\"]"
+    text_decoration = "none"
+  end
+  rule ".pick button[aria-pressed=\"true\"]"
+    text_decoration = "underline 6px"
+  end
+  rule ".go"
+    display = "inline-flex"
+    align_items = "center"
+    min_height = "58px"
+    padding = "4px 30px"
+    border_radius = "29px"
+    background = "#34101A"
+    color = "#FFF0D8"
+    font_weight = "600"
+    font_size = "19px"
+    text_decoration = "none"
+  end
+  rule ".edge"
+    display = "block"
+    margin_bottom = "-1px"
+    overflow = "hidden"
+  end
+  rule ".edge svg"
+    min_width = "900px"
+  end
+  rule ".um"
+    background = "#34101A"
+    color = "#FFF0D8"
+  end
+  rule ".brick"
+    background = "#B93A1E"
+    color = "#FFF0D8"
+  end
+  rule ".saf"
+    background = "#FFB01F"
+  end
+  rule ".coral"
+    background = "#FF8F7A"
+  end
+  rule ".lapis"
+    background = "#2F4BC2"
+    color = "#FFF0D8"
+  end
+  rule ".sky"
+    background = "#8CE3E8"
+  end
+  rule ".bone"
+    background = "#FFF0D8"
+  end
+  rule ".lime"
+    background = "#BBD531"
+  end
+  rule ".moss"
+    background = "#2F7D32"
+    color = "#FFF0D8"
+  end
+  rule ".plum"
+    background = "#7A1F4E"
+    color = "#FFF0D8"
+  end
+  media "(max-width: 760px)"
+    rule "body"
+      font_size = "18px"
+    end
+    rule ".top .loc"
+      margin_left = "0"
+    end
+  end
+  rule "[hidden]"
+    display = "none" important
+  end
+  rule ".art"
+    display = "block"
+    width = "100%"
+    height = "auto"
+  end
+  rule ".d"
+    font_family = "'Dela Gothic One', 'Arial Black', sans-serif"
+  end
+  rule ".mo"
+    font_family = "'IBM Plex Mono', ui-monospace, Menlo, monospace"
+  end
+  rule ".sheet"
+    position = "absolute"
+  end
+  rule ".skip"
+    position = "absolute"
+    left = "5vw"
+    top = "-80px"
+    z_index = "3"
+    padding = "12px 20px"
+    background = "#34101A"
+    color = "#FFF0D8"
+  end
+  rule ".skip:focus"
+    top = "10px"
+  end
+  rule "main:focus"
+    outline = "none"
+  end
+end

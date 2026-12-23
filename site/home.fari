@@ -1,0 +1,433 @@
+fari 4
+# The homepage.
+export stylesheet mater_home
+  rule "h2"
+    font_size = "clamp(35px, 4.3vw, 63px)"
+  end
+  rule "h3"
+    font_size = "clamp(21px, 1.75vw, 26px)"
+    line_height = "1.15"
+  end
+  rule ".acts"
+    display = "flex"
+    flex_wrap = "wrap"
+    align_items = "center"
+    gap = "14px 30px"
+    margin_top = "30px"
+  end
+  rule ".plain"
+    text_decoration = "underline"
+  end
+  rule ".plain"
+    font_weight = "600"
+    min_height = "48px"
+    display = "inline-flex"
+    align_items = "center"
+    text_decoration = "underline 2px"
+    text_underline_offset = "6px"
+  end
+  rule ".hero"
+    position = "relative"
+    margin_top = "-86px"
+  end
+  rule ".ht"
+    position = "absolute"
+    z_index = "1"
+    left = "5vw"
+    top = "104px"
+    width = "56vw"
+  end
+  rule ".hero h1"
+    font_size = "clamp(88px, 14.6vw, 212px)"
+    line_height = ".9"
+    letter_spacing = "-.035em"
+    margin_left = "-.035em"
+  end
+  rule ".hero .lead"
+    margin_top = "20px"
+    max_width = "30em"
+    text_wrap = "balance"
+  end
+  rule ".ht .acts"
+    margin_top = "20px"
+  end
+  rule ".say1"
+    display = "grid"
+    grid_template_columns = "minmax(0, 5fr) minmax(0, 7fr)"
+    gap = "14px 5vw"
+    align_items = "center"
+    padding_top = "22px"
+    padding_bottom = "36px"
+  end
+  rule ".say1 .big"
+    font_size = "clamp(28px, 3vw, 44px)"
+    color = "#FFB01F"
+  end
+  rule ".hdr2"
+    display = "grid"
+    grid_template_columns = "minmax(0, 7fr) minmax(0, 5fr)"
+    gap = "20px 5vw"
+    align_items = "end"
+  end
+  rule "#ground"
+    padding_bottom = "0"
+  end
+  rule "#ground .pick, #kinds .pick"
+    margin_top = "30px"
+  end
+  rule ".note"
+    margin_top = "22px"
+    max_width = "40em"
+    font_size = "21px"
+    line_height = "1.45"
+    min_height = "3em"
+  end
+  rule "#kinds .note"
+    min_height = "1.5em"
+    max_width = "none"
+  end
+  rule "#ground .note"
+    min_height = "0"
+    margin_top = "14px"
+  end
+  rule ".bleed"
+    overflow = "hidden"
+  end
+  rule ".bleed svg"
+    min_width = "900px"
+  end
+  rule ".under"
+    padding_top = "22px"
+  end
+  rule ".under .big"
+    font_size = "clamp(28px, 3vw, 44px)"
+    color = "#FFB01F"
+  end
+  rule ".under ul"
+    list_style = "none"
+    display = "grid"
+    grid_template_columns = "repeat(4, minmax(0, 1fr))"
+    gap = "22px 3vw"
+    margin_top = "24px"
+  end
+  rule ".under b"
+    display = "block"
+    font_size = "21px"
+    line_height = "1.3"
+    margin_bottom = "4px"
+  end
+  rule ".two"
+    display = "grid"
+    grid_template_columns = "minmax(0, 1fr) minmax(0, 1fr)"
+    gap = "40px 6vw"
+    align_items = "center"
+  end
+  rule ".two .lead"
+    margin_top = "22px"
+  end
+  rule ".two .lead + p"
+    margin_top = "20px"
+  end
+  rule ".two p + p"
+    margin_top = "15px"
+  end
+  rule ".pick.col"
+    flex_direction = "column"
+    gap = "0"
+    align_items = "flex-start"
+  end
+  rule "fieldset"
+    margin_top = "0" important
+  end
+  media "(max-width: 980px)"
+    rule "fieldset"
+      margin_top = "26px" important
+    end
+  end
+  rule "legend"
+    font_weight = "600"
+    margin = "0 0 4px"
+    padding = "0"
+    color = "#FFB01F"
+  end
+  rule ".ticks"
+    display = "grid"
+    margin_top = "18px"
+  end
+  rule ".ticks label"
+    display = "flex"
+    align_items = "center"
+    gap = "14px"
+    min_height = "46px"
+    cursor = "pointer"
+  end
+  rule ".ticks input"
+    width = "24px"
+    height = "24px"
+    margin = "0"
+    accent_color = "#FFB01F"
+    flex = "none"
+  end
+  rule ".res .pl"
+    max_width = "590px"
+  end
+  rule ".sayit"
+    font_size = "clamp(28px, 3.1vw, 46px)"
+    color = "#FFB01F"
+    margin = "16px 0 12px"
+  end
+  rule ".res code"
+    color = "#FFB01F"
+  end
+  rule ".lanes"
+    display = "grid"
+    grid_template_columns = "repeat(4, minmax(0, 1fr))"
+    gap = "28px 3vw"
+    margin = "34px 0 0"
+  end
+  rule ".tags"
+    display = "flex"
+    flex_wrap = "wrap"
+    gap = "8px"
+    margin_top = "14px"
+    min_height = "92px"
+    align_content = "flex-start"
+  end
+  rule ".tg"
+    width = "108px"
+  end
+  rule ".echo"
+    font = "400 clamp(26px, 2.9vw, 42px)/1.12 'Dela Gothic One', 'Arial Black', sans-serif"
+    color = "#FFB01F"
+    min_height = "2.25em"
+    letter_spacing = "-.02em"
+  end
+  rule "#mom .two"
+    margin_top = "26px"
+  end
+  rule ".mo"
+    font = "400 30px/1 'Dela Gothic One', 'Arial Black', sans-serif"
+    min_height = "76px"
+    padding = "6px 44px 10px"
+    border_radius = "38px"
+  end
+  rule ".go.lt"
+    background = "#FFB01F"
+    color = "#34101A"
+  end
+  rule ".her"
+    margin_right = "-5vw"
+  end
+  rule ".jobs"
+    margin_top = "22px"
+    display = "grid"
+    grid_template_columns = "minmax(0, 4fr) minmax(0, 7fr)"
+    gap = "18px 5vw"
+    align_items = "center"
+  end
+  rule ".jobs p"
+    margin_top = "14px"
+  end
+  rule ".scroll"
+    overflow_x = "auto"
+  end
+  rule ".steps"
+    list_style = "none"
+    margin_top = "26px"
+  end
+  rule ".steps button"
+    display = "flex"
+    align_items = "center"
+    gap = "18px"
+    min_height = "50px"
+    font_weight = "600"
+    font_size = "21px"
+  end
+  rule ".steps span"
+    text_decoration = "underline"
+  end
+  rule ".steps span"
+    text_decoration = "underline 2px"
+    text_underline_offset = "7px"
+  end
+  rule ".steps i"
+    font = "400 26px/1 'Dela Gothic One', 'Arial Black', sans-serif"
+    color = "#B93A1E"
+    width = "28px"
+    text_align = "left"
+  end
+  rule ".steps button[aria-pressed=\"true\"] span"
+    text_decoration = "none"
+  end
+  rule ".steps button[aria-pressed=\"true\"] span"
+    text_decoration = "underline 6px"
+  end
+  rule "#memory"
+    padding_bottom = "18px"
+  end
+  rule ".str"
+    display = "grid"
+    grid_template_columns = "minmax(0, 5fr) minmax(0, 7fr)"
+    gap = "14px 4vw"
+    align_items = "center"
+    padding = "4px 5vw 8px"
+  end
+  rule ".str p"
+    margin_top = "8px"
+  end
+  rule ".lp"
+    grid_template_columns = "minmax(0, 6fr) minmax(0, 5fr)"
+  end
+  rule ".no"
+    list_style = "none"
+    display = "grid"
+    grid_template_columns = "repeat(3, minmax(0, 1fr))"
+    gap = "6px 4vw"
+    margin_top = "28px"
+  end
+  rule ".no li"
+    font = "400 clamp(22px, 2.2vw, 33px)/1.3 'Dela Gothic One', 'Arial Black', sans-serif"
+    letter_spacing = "-.02em"
+    color = "#FFB01F"
+  end
+  rule "#wont .lead"
+    margin_top = "18px"
+  end
+  rule "#wont .note"
+    min_height = "0"
+    max_width = "none"
+  end
+  rule ".cmd"
+    white_space = "pre-wrap"
+    overflow_wrap = "anywhere"
+    margin = "22px 0 32px"
+    font_size = "clamp(16px, 2.1vw, 30px)"
+    color = "#FFB01F"
+  end
+  rule ".code"
+    align_items = "start"
+  end
+  rule ".code pre"
+    margin_top = "16px"
+    font_size = "16.5px"
+    line_height = "1.7"
+    overflow_x = "auto"
+  end
+  rule ".code p"
+    margin_top = "16px"
+  end
+  rule ".ft"
+    display = "grid"
+    gap = "14px"
+    padding_top = "44px"
+    padding_bottom = "44px"
+  end
+  rule ".ft .big"
+    font_size = "clamp(34px, 4.4vw, 62px)"
+  end
+  rule ".ft a"
+    margin_right = "22px"
+    display = "inline-block"
+    padding = "8px 0"
+  end
+  rule ".two.mt"
+    margin_top = "26px"
+  end
+  rule ".tri3"
+    grid_template_columns = "minmax(0, 3fr) minmax(0, 5fr) minmax(0, 4fr)" important
+    gap = "20px 3vw" important
+  end
+  rule ".sayit"
+    font_size = "clamp(28px, 2.5vw, 37px)" important
+    margin_top = "0" important
+  end
+  rule ".echo + h2"
+    margin_top = "18px"
+  end
+  rule "#mom .two"
+    margin_top = "0" important
+  end
+  media "(max-width: 980px)"
+    rule ".two.mt"
+      margin_top = "0"
+      grid_template_columns = "minmax(0, 1fr)" important
+    end
+    rule ".pl"
+      max_width = "560px"
+    end
+    rule ".her"
+      margin_right = "-5vw"
+    end
+    rule ".hero"
+      margin_top = "0"
+    end
+    rule ".ht"
+      position = "static"
+      width = "auto"
+      padding = "10px 5vw 0"
+    end
+    rule ".ha"
+      overflow = "hidden"
+    end
+    rule ".ha svg"
+      width = "1010px" important
+      margin = "-84px 0 0 calc(100vw - 1010px)"
+    end
+    rule ".say1, .hdr2, .two, .two.lp, .jobs, .str"
+      grid_template_columns = "minmax(0, 1fr)"
+    end
+    rule ".lanes, .under ul, .no"
+      grid_template_columns = "repeat(2, minmax(0, 1fr))"
+    end
+    rule ".jobs .scroll svg, .str .scroll svg"
+      min_width = "640px"
+    end
+    rule ".str"
+      padding_top = "26px"
+    end
+  end
+  media "(max-width: 560px)"
+    rule ".no, .under ul"
+      grid_template_columns = "minmax(0, 1fr)"
+    end
+    rule ".tg"
+      width = "84px"
+    end
+  end
+  rule ".cm"
+    color = "#FF8F7A"
+  end
+  rule ".kw"
+    color = "#FFB01F"
+  end
+  rule ".tg .pa"
+    fill = "#FFB01F"
+  end
+  rule ".tg .pb"
+    stroke = "#FFF0D8"
+  end
+  rule ".tg .pc"
+    fill = "#34101A"
+  end
+  rule "[data-lane=\"now\"] .pa"
+    fill = "#B93A1E"
+  end
+  rule "[data-lane=\"now\"] .pb"
+    stroke = "#FFB01F"
+  end
+  rule "[data-lane=\"now\"] .pc, [data-lane=\"done\"] .pc"
+    fill = "#FFF0D8"
+  end
+  rule "[data-lane=\"done\"] .pa"
+    fill = "#2F7D32"
+  end
+  rule "[data-lane=\"done\"] .pb"
+    stroke = "#BBD531"
+  end
+  rule "[data-lane=\"drop\"] .pa"
+    fill = "#F5B5A6"
+  end
+  rule "[data-lane=\"drop\"] .pb"
+    stroke = "#FFD3C7"
+  end
+end

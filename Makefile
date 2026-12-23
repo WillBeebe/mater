@@ -1,7 +1,8 @@
 GO ?= go
 GOENV := GOWORK=off GOPROXY=off
+FARI_WIRE ?= ../fari/wire
 
-.PHONY: test test-race vet conformance check-deps verify site
+.PHONY: test test-race vet conformance check-deps verify site site-css
 
 test:
 	$(GOENV) $(GO) test -count=1 ./...
@@ -26,3 +27,8 @@ verify: check-deps vet test-race
 
 site:
 	cd site && $(GOENV) $(GO) vet ./... && $(GOENV) $(GO) test -count=1 ./... && $(GOENV) $(GO) run . -check
+
+# Write the site's stylesheets from their .fari sources, using a Fari checkout.
+site-css:
+	$(GO) -C "$(FARI_WIRE)" build -mod=readonly -o "$(CURDIR)/build/faric" ./cmd/faric
+	cd site && $(GOENV) $(GO) run . -css -faric "$(CURDIR)/build/faric"

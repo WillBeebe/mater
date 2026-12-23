@@ -19,7 +19,7 @@ Mater (`github.com/WillBeebe/mater`) is a standalone, stdlib-only Go 1.25+ libra
 - `effect`: Pure interrupted-operation recovery classification (`Recover`) and shadow parity comparison (`Compare`, `CompareRecovery`).
 - `memory`: Identity-bound, rebuildable local memory engine (`Store`, atomic on-disk `FileStore`, `Engine`) covering invariants M01–M14.
 - `contracttest`: Reusable 53-check conformance harness (`Compatibility` 3, `Recovery` R01–R20, `Projections` P01–P04, `Operations` O01–O12, `Memory` M01–M14) verified by `conformance_test.go`.
-- `site`: The website, as its own module so its pages and fonts never travel with `go get`. `make site` checks it, checks that its recovery answers match `effect.Recover`, and runs the README example.
+- `site`: The website, as its own module so its pages and fonts never travel with `go get`. `make site` checks it, checks that its recovery answers match `effect.Recover`, and runs the README example. Edit `base.fari`, `home.fari` and `engineering.fari`, never their `.css`, then run `make site-css`.
 - `assets`: Pictures for `README.md`.
 
 ## Language & Tooling Policy (Go + Fari Only)
