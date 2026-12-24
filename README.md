@@ -9,7 +9,7 @@ It uses only Go’s standard library. It doesn’t open connections, call AI mod
 ## Install
 
 ```sh
-go get github.com/WillBeebe/mater@v0.1.0
+go get github.com/WillBeebe/mater@v0.3.0
 ```
 
 You need Go 1.25 or newer.
@@ -118,13 +118,14 @@ Repeating is only safe if you’re still allowed to send it, and either it defin
 | [activity](activity/loop.go) | Turns many wake-ups into one more look, with a real or injected `Clock` in case one is missed |
 | [decision](decision/cache.go) | Reuses a saved decision when nothing it depended on has changed |
 | [taskpoll](taskpoll/poll.go) | Tells a quiet task from a stopped one |
+| [projection](projection/projection.go) | Keeps one read-only view fresh, and drops it when its source changes |
 | [contracttest](contracttest/recovery.go) | 53 checks you can run against your own code |
 
 ## Alma mater
 
-Three of these packages grew up in [Nectere](https://nectere.fyi/). Nectere 2 has a thinking loop that decides what a team of agents does after each turn. It follows fixed rules, saves the decision, then acts. Mater offers the same order of work to any Go program. `decision` and `taskpoll` remain exact v2.0.0 copies of Nectere’s packages, while `activity` preserves the exact `New()` and `Loop.Run` signatures and behavior alongside `NewWithClock(Clock)` for deterministic tick testing.
+Three of these packages grew up in [Nectere](https://nectere.fyi/). Nectere 2 has a thinking loop that decides what a team of agents does after each turn. It follows fixed rules, saves the decision, then acts. Mater offers the same order of work to any Go program. Nectere 2.5.2 now delegates its own `activity`, `decision` and `taskpoll` to these packages. `activity` keeps the original `New()` and `Loop.Run`, and adds `NewWithClock(Clock)` for deterministic tick testing.
 
-Within the [Catena family](https://catena.fyi/), `github.com/WillBeebe/mater` is imported by [Nectere](https://nectere.fyi/), Memoria’s `memoria/mater` watcher adapter, and Catena Ada (`github.com/WillBeebe/ada`). See [the integration guide](INTEGRATION.md) for host ownership boundaries, effect recovery, and conformance testing.
+Within the [Catena family](https://catena.fyi/), `github.com/WillBeebe/mater` is imported by [Nectere](https://nectere.fyi/), [Nexum](https://nexum.fyi/), [Eventum](https://eventum.fyi/), Memoria’s `memoria/mater` watcher adapter, and Catena Ada (`github.com/WillBeebe/ada`). See [the integration guide](INTEGRATION.md) for host ownership boundaries, effect recovery, and conformance testing.
 
 ## Check it
 
@@ -140,4 +141,4 @@ This confirms there are no outside dependencies, runs `go vet`, then runs every 
 - [Every rule and package in detail](REFERENCE.md)
 - [Contribute](AGENTS.md)
 
-Apache-2.0. This is version 0.1.0, an early release.
+Apache-2.0. This is version 0.3.0, an early release.

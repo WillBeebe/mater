@@ -1,9 +1,9 @@
 # Mater: notes for coding agents
 
-> Mater is a small Go library that sits underneath a program. It makes one decision, saves it, and only then starts the next. Module: `github.com/WillBeebe/mater`. Version 0.1.0, Go 1.25 or newer, standard library only, Apache-2.0.
+> Mater is a small Go library that sits underneath a program. It makes one decision, saves it, and only then starts the next. Module: `github.com/WillBeebe/mater`. Version 0.3.0, Go 1.25 or newer, standard library only, Apache-2.0.
 
 ```sh
-go get github.com/WillBeebe/mater@v0.1.0
+go get github.com/WillBeebe/mater@v0.3.0
 ```
 
 ## The parts you write
@@ -32,7 +32,7 @@ go get github.com/WillBeebe/mater@v0.1.0
 
 ## Relation to Nectere's thinking loop
 
-`activity`, `decision` and `taskpoll` are unchanged copies of Nectere v2.0.0 packages. Nectere's thinking loop (TurnLoop) decides what a team of agents does after each turn without calling a model, saves the decision, then acts. Mater keeps the same order for any Go program. Nothing in the Catena family imports Mater yet.
+`activity`, `decision` and `taskpoll` started as Nectere packages. Nectere 2.5.2 now delegates its own to them. Nectere's thinking loop (TurnLoop) decides what a team of agents does after each turn without calling a model, saves the decision, then acts. Mater keeps the same order for any Go program. Nectere, Nexum, Eventum and Memoria’s `mater` module import Mater.
 
 ## Check your own host
 
@@ -40,6 +40,6 @@ go get github.com/WillBeebe/mater@v0.1.0
 
 ## Read next
 
-- [Integration guide](https://github.com/WillBeebe/mater/blob/v0.1.0/INTEGRATION.md)
-- [Working on Mater](https://github.com/WillBeebe/mater/blob/v0.1.0/AGENTS.md)
+- [Integration guide](https://github.com/WillBeebe/mater/blob/v0.3.0/INTEGRATION.md)
+- [Working on Mater](https://github.com/WillBeebe/mater/blob/v0.3.0/AGENTS.md)
 - [Source](https://github.com/WillBeebe/mater)
