@@ -1,0 +1,455 @@
+fari 5
+export application mater_home_demo
+
+profile
+    name "mater_home_demo"
+    max_loop_steps 65536
+    max_alloc_bytes 2097152
+    allow_float64 false
+end
+
+export record BuildsState
+    rule: Utf8<0, 16>
+    newest: Int64
+    now: Seq<Int64, 0, 16>
+    next: Seq<Int64, 0, 256>
+    done: Seq<Int64, 0, 256>
+    drop: Seq<Int64, 0, 256>
+end
+
+export record BuildsStep
+    state: BuildsState
+    message: Utf8<0, 256>
+end
+
+export record CallsStep
+    calls: Int64
+    repeat_text: Utf8<0, 128>
+    message: Utf8<0, 256>
+    eyes: Utf8<0, 16>
+end
+
+pure fn digit_utf8(d: Int64) -> Utf8<0, 2>
+    match d
+        0i64 -> "0"
+        1i64 -> "1"
+        2i64 -> "2"
+        3i64 -> "3"
+        4i64 -> "4"
+        5i64 -> "5"
+        6i64 -> "6"
+        7i64 -> "7"
+        8i64 -> "8"
+        9i64 -> "9"
+        _ -> "0"
+    end
+end
+
+pure fn int64_to_utf8(n: Int64) -> Utf8<0, 32>
+    if n == 0i64 then
+        return "0"
+    end
+    let neg: Bool = n < 0i64
+    let abs_start: Int64 = if neg then
+        if n == -9223372036854775808i64 then 9223372036854775807i64 else 0i64 - n end
+    else
+        n
+    end
+    let digits: Utf8<0, 24> = repeat max_iters 24 with v: Int64 = abs_start, acc: Utf8<0, 24> = ""
+        let prev_v: Int64 = v
+        let prev_acc: Utf8<0, 24> = acc
+        if prev_v <= 0i64 then
+            break prev_acc
+        end
+        let rem: Int64 = prev_v % 10i64
+        let next_v: Int64 = prev_v / 10i64
+        let next_acc: Utf8<0, 24> = str_byte_slice(str_concat(digit_utf8(rem), prev_acc), 0u64, 24u64)
+        continue(next_v, next_acc)
+    end
+    if neg then
+        str_byte_slice(str_concat("-", digits), 0u64, 32u64)
+    else
+        str_byte_slice(digits, 0u64, 32u64)
+    end
+end
+
+pure fn append_i64_6(xs: Seq<Int64, 0, 6>, v: Int64) -> Seq<Int64, 0, 6>
+    let r: Result<Seq<Int64, 0, 6>, Unit> = xs.append(v)
+    match r
+        Ok(out) -> out
+        Err(_) -> xs
+    end
+end
+
+pure fn append_i64_256(xs: Seq<Int64, 0, 256>, v: Int64) -> Seq<Int64, 0, 256>
+    let r: Result<Seq<Int64, 0, 256>, Unit> = xs.append(v)
+    match r
+        Ok(out) -> out
+        Err(_) -> xs
+    end
+end
+
+# Demo 1: "What's the matter?" — recovery table matching effect.Recover.
+export pure fn recovery_answer_key(found: Utf8<0, 32>, may_send: Bool, spots_duplicates: Bool) -> Utf8<0, 32>
+    let send_bit: Int64 = if may_send then 2i64 else 0i64 end
+    let dedup_bit: Int64 = if spots_duplicates then 1i64 else 0i64 end
+    let col: Int64 = send_bit + dedup_bit
+    if found == "applied" then
+        return "applied"
+    end
+    if found == "rejected" then
+        return "rejected"
+    end
+    if found == "pending" then
+        return "observe"
+    end
+    if found == "absent" then
+        return if col >= 2i64 then "absent-retry" else "absent-hold" end
+    end
+    if found == "uncertain" then
+        if col < 2i64 then
+            return "uncertain-shut"
+        end
+        if col == 2i64 then
+            return "uncertain-twice"
+        end
+        return "uncertain-retry"
+    end
+    "uncertain-shut"
+end
+
+pure fn slice_tail6(xs: Seq<Int64, 0, 256>) -> Seq<Int64, 0, 6>
+    let n: UInt64 = xs.len()
+    let start: UInt64 = if n > 6u64 then n - 6u64 else 0u64 end
+    repeat max_iters 7 with i: UInt64 = start, out: Seq<Int64, 0, 6> = []
+        let prev_i: UInt64 = i
+        let prev_out: Seq<Int64, 0, 6> = out
+        if prev_i >= n then
+            break prev_out
+        end
+        let v: Int64 = xs.get(prev_i).unwrap_or(0i64)
+        continue(prev_i + 1u64, append_i64_6(prev_out, v))
+    end
+end
+
+pure fn slice_head6(xs: Seq<Int64, 0, 256>) -> Seq<Int64, 0, 6>
+    let n: UInt64 = xs.len()
+    let lim: UInt64 = if n > 6u64 then 6u64 else n end
+    repeat max_iters 7 with i: UInt64 = 0u64, out: Seq<Int64, 0, 6> = []
+        let prev_i: UInt64 = i
+        let prev_out: Seq<Int64, 0, 6> = out
+        if prev_i >= lim then
+            break prev_out
+        end
+        let v: Int64 = xs.get(prev_i).unwrap_or(0i64)
+        continue(prev_i + 1u64, append_i64_6(prev_out, v))
+    end
+end
+
+pure fn slice_now_tail6(xs: Seq<Int64, 0, 16>) -> Seq<Int64, 0, 6>
+    let n: UInt64 = xs.len()
+    let start: UInt64 = if n > 6u64 then n - 6u64 else 0u64 end
+    repeat max_iters 7 with i: UInt64 = start, out: Seq<Int64, 0, 6> = []
+        let prev_i: UInt64 = i
+        let prev_out: Seq<Int64, 0, 6> = out
+        if prev_i >= n then
+            break prev_out
+        end
+        let v: Int64 = xs.get(prev_i).unwrap_or(0i64)
+        continue(prev_i + 1u64, append_i64_6(prev_out, v))
+    end
+end
+
+pure fn keep_last_n_256(xs: Seq<Int64, 0, 256>, keep: UInt64) -> Seq<Int64, 0, 256>
+    let n: UInt64 = xs.len()
+    let start: UInt64 = if n > keep then n - keep else 0u64 end
+    repeat max_iters 257 with i: UInt64 = start, out: Seq<Int64, 0, 256> = []
+        let prev_i: UInt64 = i
+        let prev_out: Seq<Int64, 0, 256> = out
+        if prev_i >= n then
+            break prev_out
+        end
+        let v: Int64 = xs.get(prev_i).unwrap_or(0i64)
+        continue(prev_i + 1u64, append_i64_256(prev_out, v))
+    end
+end
+
+pure fn push_tail_256(xs: Seq<Int64, 0, 256>, v: Int64) -> Seq<Int64, 0, 256>
+    let base: Seq<Int64, 0, 256> = if xs.len() >= 256u64 then
+        keep_last_n_256(xs, 128u64)
+    else
+        xs
+    end
+    append_i64_256(base, v)
+end
+
+pure fn concat_tail_256(xs: Seq<Int64, 0, 256>, ys: Seq<Int64, 0, 256>) -> Seq<Int64, 0, 256>
+    let ny: UInt64 = ys.len()
+    repeat max_iters 257 with i: UInt64 = 0u64, acc: Seq<Int64, 0, 256> = xs
+        let prev_i: UInt64 = i
+        let prev_acc: Seq<Int64, 0, 256> = acc
+        if prev_i >= ny then
+            break prev_acc
+        end
+        let v: Int64 = ys.get(prev_i).unwrap_or(0i64)
+        continue(prev_i + 1u64, push_tail_256(prev_acc, v))
+    end
+end
+
+pure fn drop_first_256(xs: Seq<Int64, 0, 256>) -> Seq<Int64, 0, 256>
+    let n: UInt64 = xs.len()
+    if n <= 1u64 then
+        return []
+    end
+    repeat max_iters 257 with i: UInt64 = 1u64, out: Seq<Int64, 0, 256> = []
+        let prev_i: UInt64 = i
+        let prev_out: Seq<Int64, 0, 256> = out
+        if prev_i >= n then
+            break prev_out
+        end
+        let v: Int64 = xs.get(prev_i).unwrap_or(0i64)
+        continue(prev_i + 1u64, append_i64_256(prev_out, v))
+    end
+end
+
+# Demo 2: "Does it still matter?" — latest vs promise build queue.
+export pure fn builds_start(rule: Utf8<0, 16>) -> BuildsStep
+    let latest: Bool = rule == "latest"
+    let next_list: Seq<Int64, 0, 256> = if latest then [19i64] else [18i64, 19i64] end
+    let drop_list: Seq<Int64, 0, 256> = if latest then [18i64] else [] end
+    let msg: Utf8<0, 256> = if latest then
+        "It’s reading build 17, but build 19 has already replaced it. Build 18 never needs reading. Try finishing this one."
+    else
+        "It promised to read all three, so builds 18 and 19 wait their turn. Try finishing this one."
+    end
+    BuildsStep {
+        state: BuildsState {
+            rule: rule,
+            newest: 19i64,
+            now: [17i64],
+            next: next_list,
+            done: [],
+            drop: drop_list,
+        },
+        message: msg,
+    }
+end
+
+export pure fn builds_arrive(st: BuildsState) -> BuildsStep
+    let build: Int64 = st.newest + 1i64
+    let build_s: Utf8<0, 32> = int64_to_utf8(build)
+    if st.now.len() == 0u64 then
+        let msg: Utf8<0, 256> = str_byte_slice(
+            str_concat("Build ", str_concat(build_s, " arrived, and nobody was busy. It’s being read.")),
+            0u64, 256u64
+        )
+        return BuildsStep {
+            state: BuildsState {
+                rule: st.rule,
+                newest: build,
+                now: [build],
+                next: st.next,
+                done: st.done,
+                drop: st.drop,
+            },
+            message: msg,
+        }
+    end
+    let cur_s: Utf8<0, 32> = int64_to_utf8(st.now.get(0u64).unwrap_or(0i64))
+    if st.rule == "latest" then
+        let skipped: Utf8<0, 64> = if st.next.len() > 0u64 then
+            str_byte_slice(
+                str_concat(" Build ", str_concat(int64_to_utf8(st.next.get(0u64).unwrap_or(0i64)), " never needs reading.")),
+                0u64, 64u64
+            )
+        else
+            ""
+        end
+        let p1: Utf8<0, 128> = str_byte_slice(str_concat("Build ", str_concat(build_s, " is the one to read next.")), 0u64, 128u64)
+        let p2: Utf8<0, 128> = str_byte_slice(str_concat(" Whatever comes of build ", str_concat(cur_s, " is already out of date.")), 0u64, 128u64)
+        let msg: Utf8<0, 256> = str_byte_slice(str_concat(p1, str_concat(skipped, p2)), 0u64, 256u64)
+        return BuildsStep {
+            state: BuildsState {
+                rule: st.rule,
+                newest: build,
+                now: st.now,
+                next: [build],
+                done: st.done,
+                drop: concat_tail_256(st.drop, st.next),
+            },
+            message: msg,
+        }
+    end
+    let next_q: Seq<Int64, 0, 256> = if st.next.len() < 256u64 then
+        append_i64_256(st.next, build)
+    else
+        st.next
+    end
+    let p1: Utf8<0, 128> = str_byte_slice(str_concat("Build ", str_concat(build_s, " waits its turn. Build ")), 0u64, 128u64)
+    let msg: Utf8<0, 256> = str_byte_slice(str_concat(p1, str_concat(cur_s, " still gets finished.")), 0u64, 256u64)
+    BuildsStep {
+        state: BuildsState {
+            rule: st.rule,
+            newest: build,
+            now: st.now,
+            next: next_q,
+            done: st.done,
+            drop: st.drop,
+        },
+        message: msg,
+    }
+end
+
+export pure fn builds_finish(st: BuildsState) -> BuildsStep
+    if st.now.len() == 0u64 then
+        return BuildsStep {
+            state: st,
+            message: "There’s nothing to finish. Wait for another build.",
+        }
+    end
+    let build: Int64 = st.now.get(0u64).unwrap_or(0i64)
+    let build_s: Utf8<0, 32> = int64_to_utf8(build)
+    let has_next: Bool = st.next.len() > 0u64
+    let late: Bool = st.rule == "latest" && has_next
+    let new_drop: Seq<Int64, 0, 256> = if late then push_tail_256(st.drop, build) else st.drop end
+    let new_done: Seq<Int64, 0, 256> = if late then st.done else push_tail_256(st.done, build) end
+    let new_now: Seq<Int64, 0, 16> = if has_next then [st.next.get(0u64).unwrap_or(0i64)] else [] end
+    let new_next: Seq<Int64, 0, 256> = drop_first_256(st.next)
+    let msg: Utf8<0, 256> = if late then
+        let now_s: Utf8<0, 32> = int64_to_utf8(new_now.get(0u64).unwrap_or(0i64))
+        let p1: Utf8<0, 160> = str_byte_slice(str_concat("The answer for build ", str_concat(build_s, " came too late, so nobody ever sees it. Now it’s reading build ")), 0u64, 160u64)
+        str_byte_slice(str_concat(p1, str_concat(now_s, ".")), 0u64, 256u64)
+    else
+        let base: Utf8<0, 128> = str_byte_slice(str_concat("Build ", str_concat(build_s, " is finished and written down.")), 0u64, 128u64)
+        if has_next then
+            let now_s: Utf8<0, 32> = int64_to_utf8(new_now.get(0u64).unwrap_or(0i64))
+            str_byte_slice(str_concat(base, str_concat(" Now build ", str_concat(now_s, "."))), 0u64, 256u64)
+        else
+            str_byte_slice(base, 0u64, 256u64)
+        end
+    end
+    BuildsStep {
+        state: BuildsState {
+            rule: st.rule,
+            newest: st.newest,
+            now: new_now,
+            next: new_next,
+            done: new_done,
+            drop: new_drop,
+        },
+        message: msg,
+    }
+end
+
+export pure fn builds_lane_slice(st: BuildsState, lane: Utf8<0, 16>) -> Seq<Int64, 0, 6>
+    if lane == "next" then
+        return slice_head6(st.next)
+    end
+    if lane == "now" then
+        return slice_now_tail6(st.now)
+    end
+    if lane == "done" then
+        return slice_tail6(st.done)
+    end
+    if lane == "drop" then
+        return slice_tail6(st.drop)
+    end
+    []
+end
+
+# Demo 3: "I heard you the first time." — coalesced wakeup calls.
+pure fn calls_repeat_text(calls: Int64) -> Utf8<0, 128>
+    if calls <= 0i64 then
+        return "Shh."
+    end
+    let lim: Int64 = if calls > 18i64 then 18i64 else calls end
+    repeat max_iters 19 with i: Int64 = 0i64, acc: Utf8<0, 128> = ""
+        let prev_i: Int64 = i
+        let prev_acc: Utf8<0, 128> = acc
+        if prev_i >= lim then
+            break prev_acc
+        end
+        let piece: Utf8<0, 8> = if prev_i == 0i64 then "Mom!" else " Mom!" end
+        let next_acc: Utf8<0, 128> = str_byte_slice(str_concat(prev_acc, piece), 0u64, 128u64)
+        continue(prev_i + 1i64, next_acc)
+    end
+end
+
+pure fn calls_eyes(calls: Int64) -> Utf8<0, 16>
+    if calls > 0i64 then "awake" else "asleep" end
+end
+
+export pure fn calls_call_her(calls: Int64) -> CallsStep
+    let next: Int64 = calls + 1i64
+    let msg: Utf8<0, 256> = if next == 1i64 then
+        "One call. It will take one look."
+    else
+        str_byte_slice(str_concat(int64_to_utf8(next), " calls. It will take one look."), 0u64, 256u64)
+    end
+    CallsStep {
+        calls: next,
+        repeat_text: calls_repeat_text(next),
+        message: msg,
+        eyes: calls_eyes(next),
+    }
+end
+
+export pure fn calls_let_her_look(calls: Int64) -> CallsStep
+    if calls <= 0i64 then
+        return CallsStep {
+            calls: 0i64,
+            repeat_text: "Shh.",
+            message: "Nobody’s calling. Go on.",
+            eyes: "asleep",
+        }
+    end
+    let phrase: Utf8<0, 64> = if calls == 1i64 then
+        "once"
+    else
+        str_byte_slice(str_concat(int64_to_utf8(calls), " times"), 0u64, 64u64)
+    end
+    let msg: Utf8<0, 256> = str_byte_slice(
+        str_concat("You called ", str_concat(phrase, ". It took one look and saw everything that was waiting.")),
+        0u64, 256u64
+    )
+    CallsStep {
+        calls: 0i64,
+        repeat_text: "Shh.",
+        message: msg,
+        eyes: "asleep",
+    }
+end
+
+export pure fn spec_calls_step_ok(calls: Int64) -> Bool
+    let c: CallsStep = calls_call_her(calls)
+    let l: CallsStep = calls_let_her_look(c.calls)
+    c.calls == calls + 1i64 && c.eyes == "awake" && l.calls == 0i64 && l.eyes == "asleep" && l.repeat_text == "Shh."
+end
+
+export pure fn spec_home_demo_ok() -> Bool
+    let r1: Bool = recovery_answer_key("applied", false, false) == "applied"
+    let r2: Bool = recovery_answer_key("absent", false, true) == "absent-hold"
+    let r3: Bool = recovery_answer_key("absent", true, false) == "absent-retry"
+    let r4: Bool = recovery_answer_key("uncertain", false, true) == "uncertain-shut"
+    let r5: Bool = recovery_answer_key("uncertain", true, false) == "uncertain-twice"
+    let r6: Bool = recovery_answer_key("uncertain", true, true) == "uncertain-retry"
+    let r7: Bool = recovery_answer_key("pending", true, true) == "observe"
+    let b0: BuildsStep = builds_start("promise")
+    let b1: BuildsStep = builds_arrive(b0.state)
+    let b2: BuildsStep = builds_finish(b1.state)
+    let l0: BuildsStep = builds_start("latest")
+    let l1: BuildsStep = builds_arrive(l0.state)
+    let l2: BuildsStep = builds_finish(l1.state)
+    let l3: BuildsStep = builds_finish(l2.state)
+    let l4: BuildsStep = builds_finish(l3.state)
+    let l5: BuildsStep = builds_arrive(l4.state)
+    let c0: CallsStep = calls_call_her(0i64)
+    let c1: CallsStep = calls_call_her(7i64)
+    let c2: CallsStep = calls_let_her_look(1i64)
+    let c3: CallsStep = calls_let_her_look(0i64)
+    let c4: CallsStep = calls_call_her(25i64)
+    let b_ok: Bool = builds_lane_slice(b1.state, "next").len() == 3u64 && builds_lane_slice(b2.state, "done").len() == 1u64
+    let l_ok: Bool = builds_lane_slice(l1.state, "drop").len() == 2u64 && builds_lane_slice(l2.state, "drop").len() == 3u64 && builds_lane_slice(l3.state, "done").len() == 1u64 && builds_lane_slice(l5.state, "now").len() == 1u64
+    let c_ok: Bool = c0.calls == 1i64 && c0.repeat_text == "Mom!" && c1.calls == 8i64 && c2.calls == 0i64 && c2.eyes == "asleep" && c3.message == "Nobody’s calling. Go on." && c4.eyes == "awake"
+    r1 && r2 && r3 && r4 && r5 && r6 && r7 && b_ok && l_ok && c_ok
+end

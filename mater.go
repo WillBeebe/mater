@@ -6,12 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/WillBeebe/mater/activity"
+	"github.com/WillBeebe/mater/internal/farimater"
 )
 
 // Kind is fixed by the embedding application, never chosen by a reducer.
@@ -22,16 +22,24 @@ const (
 	Obligation                 // The host retains each accepted input until resolved.
 )
 
+func toFariScope(s Scope) farimater.ScopeInput {
+	return farimater.ScopeInput{HasTenant: s.Tenant != "", HasApplication: s.Application != "", HasSubject: s.Subject != "", Kind: uint8(s.Kind)}
+}
+
+func toFariLimits(l Limits) farimater.LimitsInput {
+	return farimater.LimitsInput{
+		MaxItems: int64(l.MaxItems), MaxBytes: int64(l.MaxBytes),
+		PassTimeoutNs: int64(l.PassTimeout), ReconcileNs: int64(l.Reconcile),
+		YieldNs: int64(l.Yield), StaleRetries: int64(l.StaleRetries),
+	}
+}
+
 // String returns the canonical lowercase name of k.
 func (k Kind) String() string {
-	switch k {
-	case Projection:
-		return "projection"
-	case Obligation:
-		return "obligation"
-	default:
-		return fmt.Sprintf("Kind(%d)", k)
+	if s, err := farimater.TryKindName(uint8(k)); err == nil && s != "unknown" {
+		return s
 	}
+	return fmt.Sprintf("Kind(%d)", k)
 }
 
 // Scope is a stable namespace, not the identity of a process or a model.
@@ -42,7 +50,7 @@ type Scope struct {
 
 // Validate checks that s names a complete tenant, application, subject, and Kind.
 func (s Scope) Validate() error {
-	if s.Tenant == "" || s.Application == "" || s.Subject == "" || (s.Kind != Projection && s.Kind != Obligation) {
+	if ok, err := farimater.TryValidateScope(toFariScope(s)); err != nil || !ok {
 		return errors.New("mater: invalid scope")
 	}
 	return nil
@@ -75,7 +83,7 @@ type Limits struct {
 // Validate checks that all batch, timing, and retry limits are positive (with
 // StaleRetries >= 0).
 func (l Limits) Validate() error {
-	if l.MaxItems <= 0 || l.MaxBytes <= 0 || l.PassTimeout <= 0 || l.Reconcile <= 0 || l.Yield <= 0 || l.StaleRetries < 0 {
+	if ok, err := farimater.TryValidateLimits(toFariLimits(l)); err != nil || !ok {
 		return errors.New("mater: invalid limits")
 	}
 	return nil
@@ -115,20 +123,10 @@ const (
 
 // String returns the canonical lowercase name of s.
 func (s LifecycleState) String() string {
-	switch s {
-	case StateIdle:
-		return "idle"
-	case StateRecovering:
-		return "recovering"
-	case StateReady:
-		return "ready"
-	case StateDraining:
-		return "draining"
-	case StateStopped:
-		return "stopped"
-	default:
-		return fmt.Sprintf("LifecycleState(%d)", s)
+	if name, err := farimater.TryLifecycleStateName(uint8(s)); err == nil && name != "unknown" {
+		return name
 	}
+	return fmt.Sprintf("LifecycleState(%d)", s)
 }
 
 // Clock supplies time observations and one-shot timers for reconciliation and
@@ -209,28 +207,19 @@ func New[I, O any](s Scope, h Host[I, O], decide func(I) (O, error), l Limits) (
 // NewWithOptions binds a pure, bounded reducer to a host with optional lifecycle
 // Clock and state-transition hooks.
 func NewWithOptions[I, O any](s Scope, h Host[I, O], decide func(I) (O, error), l Limits, opts Options) (Ada, error) {
-	if err := s.Validate(); err != nil {
+	if v, err := farimater.TryValidateRunnerInit(toFariScope(s), h != nil, decide != nil, toFariLimits(l)); err != nil {
 		return nil, err
-	}
-	if h == nil || decide == nil {
-		return nil, errors.New("mater: missing host, reducer or explicit limits")
-	}
-	if err := l.Validate(); err != nil {
-		return nil, errors.New("mater: missing host, reducer or explicit limits")
+	} else if !v.Ok {
+		return nil, errors.New(v.Message)
 	}
 	clk := opts.Clock
 	if clk == nil {
 		clk = realClock{}
 	}
 	return &runner[I, O]{
-		scope:        s,
-		host:         h,
-		decide:       decide,
-		limits:       l,
-		loop:         activity.NewWithClock(opts.Clock),
-		clock:        clk,
-		onTransition: opts.OnTransition,
-		done:         make(chan struct{}),
+		scope: s, host: h, decide: decide, limits: l,
+		loop: activity.NewWithClock(opts.Clock), clock: clk, onTransition: opts.OnTransition,
+		done: make(chan struct{}),
 	}, nil
 }
 
@@ -250,10 +239,11 @@ func (a *runner[I, O]) setState(next LifecycleState, allowedFrom ...LifecycleSta
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
 	cur := LifecycleState(a.state.Load())
-	if cur == next || cur == StateStopped {
-		return false
+	allowed := make([]uint8, len(allowedFrom))
+	for i, s := range allowedFrom {
+		allowed[i] = uint8(s)
 	}
-	if len(allowedFrom) > 0 && !slices.Contains(allowedFrom, cur) {
+	if ok, err := farimater.TryCanTransitionState(uint8(cur), uint8(next), allowed); err != nil || !ok {
 		return false
 	}
 	a.state.Store(uint32(next))
@@ -310,14 +300,18 @@ func (a *runner[I, O]) serve(ctx, wake context.Context, stop context.CancelFunc)
 	}
 	l := a.limits
 	recoverCtx, cancel := context.WithTimeout(ctx, l.PassTimeout)
-	epoch, err := a.host.Recover(recoverCtx, a.scope)
+	epoch, recErr := a.host.Recover(recoverCtx, a.scope)
 	recoveryDeadline := recoverCtx.Err()
 	cancel()
-	if err != nil {
-		return fmt.Errorf("mater: recover: %w", err)
+	recOut, rerr := farimater.TryEvalRecoverOutcome(recErr != nil, epoch, recoveryDeadline != nil, wake.Err() != nil)
+	if rerr != nil {
+		return rerr
 	}
-	if epoch == 0 {
-		return errors.New("mater: invalid owner epoch")
+	if !recOut.NeedsRelease {
+		if recOut.Action == "recover_err" {
+			return fmt.Errorf("mater: recover: %w", recErr)
+		}
+		return errors.New(recOut.Message)
 	}
 	owner := Owner{a.scope, epoch}
 	defer func() {
@@ -328,12 +322,10 @@ func (a *runner[I, O]) serve(ctx, wake context.Context, stop context.CancelFunc)
 			err = errors.Join(err, fmt.Errorf("mater: release: %w", e))
 		}
 	}()
-
-	if recoveryDeadline != nil {
+	if recOut.Action == "late_deadline" {
 		return fmt.Errorf("mater: late recovery: %w", recoveryDeadline)
 	}
-
-	if wake.Err() != nil {
+	if recOut.DrainState {
 		a.setState(StateDraining, StateRecovering)
 		return ctx.Err()
 	}
@@ -344,8 +336,6 @@ func (a *runner[I, O]) serve(ctx, wake context.Context, stop context.CancelFunc)
 	var passErr error
 	stales := 0
 	loopErr := a.loop.Run(wake, l.Reconcile, func(_ context.Context, _ activity.Cause) {
-		// Admission is the final wake check. Drain cancels wake, not a pass
-		// already admitted. Parent cancellation still reaches all host I/O.
 		if wake.Err() != nil {
 			return
 		}
@@ -355,33 +345,33 @@ func (a *runner[I, O]) serve(ctx, wake context.Context, stop context.CancelFunc)
 			stop()
 			return
 		}
-		pause := l.Yield
-		if result.Status == Stale {
-			stales++
-			if stales > l.StaleRetries {
-				pause = max(l.Yield, l.Reconcile)
-				stales = 0
-			}
-		} else {
-			stales = 0
-			if !result.More {
-				return
-			}
+		follow, ferr := farimater.TryEvalPassFollowup(uint8(result.Status), result.More, int64(stales), int64(l.StaleRetries), int64(l.Yield), int64(l.Reconcile))
+		if ferr != nil {
+			passErr = ferr
+			stop()
+			return
 		}
-		// A single queued hint covers both this retry and concurrent signals.
-		select {
-		case <-wake.Done():
-		case <-a.clock.After(pause):
-			a.Signal()
+		stales = int(follow.NextStales)
+		if follow.ShouldSleep {
+			select {
+			case <-wake.Done():
+			case <-a.clock.After(time.Duration(follow.SleepNs)):
+				a.Signal()
+			}
 		}
 	})
-	if passErr != nil {
+	exitKind, eerr := farimater.TryClassifyLoopExit(passErr != nil, errors.Is(loopErr, context.Canceled))
+	if eerr != nil {
+		return eerr
+	}
+	switch exitKind {
+	case "pass_err":
 		return passErr
+	case "ctx_err":
+		return ctx.Err()
+	default:
+		return loopErr
 	}
-	if errors.Is(loopErr, context.Canceled) {
-		return ctx.Err() // nil on clean Drain
-	}
-	return loopErr
 }
 
 func (a *runner[I, O]) pass(parent context.Context, owner Owner) (Result, error) {
@@ -389,17 +379,22 @@ func (a *runner[I, O]) pass(parent context.Context, owner Owner) (Result, error)
 	ctx, cancel := context.WithTimeout(parent, l.PassTimeout)
 	defer cancel()
 	s, ready, err := a.host.Next(ctx, owner, l)
-	if err != nil {
+	nx, nerr := farimater.TryEvalNextOutcome(err != nil, ctx.Err() != nil, ready, farimater.PassGuardInput{
+		OwnerMatches: s.Guard.Owner == owner, HasTrigger: s.Guard.Trigger != "", HasVersion: s.Guard.Version != "",
+		Items: int64(s.Items), MaxItems: int64(l.MaxItems), Bytes: int64(s.Bytes), MaxBytes: int64(l.MaxBytes),
+	})
+	if nerr != nil {
+		return Result{}, nerr
+	}
+	switch nx.Action {
+	case "next_err":
 		return Result{}, fmt.Errorf("mater: next: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return Result{}, err
-	}
-	if !ready {
+	case "ctx_err":
+		return Result{}, ctx.Err()
+	case "idle":
 		return Result{}, nil
-	}
-	if s.Guard.Owner != owner || s.Guard.Trigger == "" || s.Guard.Version == "" || s.Items < 1 || s.Items > l.MaxItems || s.Bytes < 0 || s.Bytes > l.MaxBytes {
-		return Result{}, errors.New("mater: invalid snapshot guard or batch size")
+	case "bad_snapshot":
+		return Result{}, errors.New(nx.Message)
 	}
 	proposal, err := a.decide(s.Input)
 	if err != nil {
@@ -409,13 +404,13 @@ func (a *runner[I, O]) pass(parent context.Context, owner Owner) (Result, error)
 		return Result{}, err
 	}
 	r, err := a.host.Commit(ctx, s.Guard, proposal)
-	if err != nil {
-		return Result{}, fmt.Errorf("mater: commit: %w", err)
+	if cout, cerr := farimater.TryEvalCommitOutcome(err != nil, uint8(r.Status)); cerr != nil {
+		return Result{}, cerr
+	} else if !cout.Ok {
+		if cout.Code == "commit_err" {
+			return Result{}, fmt.Errorf("mater: commit: %w", err)
+		}
+		return Result{}, errors.New(cout.Message)
 	}
-	switch r.Status {
-	case Applied, AlreadyApplied, Stale:
-		return r, nil
-	default:
-		return Result{}, errors.New("mater: unknown commit outcome")
-	}
+	return r, nil
 }

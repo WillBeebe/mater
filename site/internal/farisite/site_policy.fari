@@ -1,0 +1,901 @@
+fari 5
+
+export application site_policy
+
+profile
+    name "mater_site_policy"
+    max_loop_steps 524288
+    max_alloc_bytes 16777216
+    max_call_depth 24
+end
+
+export record SiteURLOut
+    ok: Bool
+    normalized: Utf8<0, 2052>
+    message: Utf8<0, 256>
+end
+
+export record SiteVerdict
+    ok: Bool
+    code: Utf8<0, 64>
+    message: Utf8<0, 512>
+end
+
+export record PageIDEntry
+    page: Utf8<0, 128>
+    id: Utf8<0, 256>
+end
+
+export record CssScanOut
+    has_import_or_escape: Bool
+    urls: Seq<Utf8<0, 512>, 0, 256>
+    overflow: Bool
+end
+
+export record HtmlScanState
+    in_loader_tag: Bool
+    prev_byte: UInt8
+    links_placeholder_count: Int64
+    brace_count: Int64
+    inline_hit: Utf8<0, 256>
+    external_hit: Utf8<0, 256>
+    ids: Seq<Utf8<0, 256>, 0, 512>
+    refs: Seq<Utf8<0, 512>, 0, 512>
+    overflow: Bool
+end
+
+pure fn safe_slice_2048(s: Utf8<0, 2048>, lo: UInt64, hi: UInt64) -> Utf8<0, 2048>
+    let r: Result<Utf8<0, 2048>, Unit> = s.byte_slice(lo, hi)
+    match r
+        Ok(v) -> v
+        Err(_) -> ""
+    end
+end
+
+pure fn safe_slice_512(s: Utf8<0, 512>, lo: UInt64, hi: UInt64) -> Utf8<0, 512>
+    let r: Result<Utf8<0, 512>, Unit> = s.byte_slice(lo, hi)
+    match r
+        Ok(v) -> v
+        Err(_) -> ""
+    end
+end
+
+pure fn safe_slice_4096(s: Utf8<0, 4096>, lo: UInt64, hi: UInt64) -> Utf8<0, 4096>
+    let r: Result<Utf8<0, 4096>, Unit> = s.byte_slice(lo, hi)
+    match r
+        Ok(v) -> v
+        Err(_) -> ""
+    end
+end
+
+pure fn narrow_4096_256(s: Utf8<0, 4096>, lo: UInt64, hi: UInt64) -> Result<Utf8<0, 256>, Unit>
+    let r: Result<Utf8<0, 256>, Unit> = s.byte_slice(lo, hi)
+    r
+end
+
+pure fn narrow_4096_512(s: Utf8<0, 4096>, lo: UInt64, hi: UInt64) -> Result<Utf8<0, 512>, Unit>
+    let r: Result<Utf8<0, 512>, Unit> = s.byte_slice(lo, hi)
+    r
+end
+
+pure fn narrow_8192_512(s: Utf8<0, 8192>, lo: UInt64, hi: UInt64) -> Result<Utf8<0, 512>, Unit>
+    let r: Result<Utf8<0, 512>, Unit> = s.byte_slice(lo, hi)
+    r
+end
+
+pure fn set_add_256_512(s: Set<Utf8<0, 256>, 512>, x: Utf8<0, 256>) -> Set<Utf8<0, 256>, 512>
+    let r: Result<Set<Utf8<0, 256>, 512>, Unit> = s.add(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> s
+    end
+end
+
+pure fn set_add_1025_1024(s: Set<Utf8<0, 1025>, 1024>, x: Utf8<0, 1025>) -> Set<Utf8<0, 1025>, 1024>
+    let r: Result<Set<Utf8<0, 1025>, 1024>, Unit> = s.add(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> s
+    end
+end
+
+pure fn to_lower_ascii(b: UInt8) -> UInt8
+    if b >= 65u8 && b <= 90u8 then b + 32u8 else b end
+end
+
+pure fn is_ascii_digit(b: UInt8) -> Bool
+    b >= 48u8 && b <= 57u8
+end
+
+pure fn is_ascii_letter(b: UInt8) -> Bool
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+end
+
+pure fn is_ascii_word(b: UInt8) -> Bool
+    is_ascii_digit(b) || is_ascii_letter(b) || b == 95u8
+end
+
+pure fn is_re2_space(b: UInt8) -> Bool
+    b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+end
+
+pure fn match_exact_4096(s: Utf8<0, 4096>, pos: UInt64, pat: Utf8<0, 32>) -> Bool
+    let n: UInt64 = s.byte_len()
+    let pn: UInt64 = pat.byte_len()
+    if pos + pn > n then
+        false
+    else
+        repeat max_iters 33 with k: UInt64 = 0u64
+            let prev_k: UInt64 = k
+            if prev_k >= pn then
+                break true
+            end
+            if s.byte_at(pos + prev_k).unwrap_or(0u8) != pat.byte_at(prev_k).unwrap_or(0u8) then
+                break false
+            end
+            continue(prev_k + 1u64)
+        end
+    end
+end
+
+pure fn match_ci_4096(s: Utf8<0, 4096>, pos: UInt64, pat_lower: Utf8<0, 32>) -> Bool
+    let n: UInt64 = s.byte_len()
+    let pn: UInt64 = pat_lower.byte_len()
+    if pos + pn > n then
+        false
+    else
+        repeat max_iters 33 with k: UInt64 = 0u64
+            let prev_k: UInt64 = k
+            if prev_k >= pn then
+                break true
+            end
+            if to_lower_ascii(s.byte_at(pos + prev_k).unwrap_or(0u8)) != pat_lower.byte_at(prev_k).unwrap_or(0u8) then
+                break false
+            end
+            continue(prev_k + 1u64)
+        end
+    end
+end
+
+pure fn match_exact_8192(s: Utf8<0, 8192>, pos: UInt64, pat: Utf8<0, 16>) -> Bool
+    let n: UInt64 = s.byte_len()
+    let pn: UInt64 = pat.byte_len()
+    if pos + pn > n then
+        false
+    else
+        repeat max_iters 17 with k: UInt64 = 0u64
+            let prev_k: UInt64 = k
+            if prev_k >= pn then
+                break true
+            end
+            if s.byte_at(pos + prev_k).unwrap_or(0u8) != pat.byte_at(prev_k).unwrap_or(0u8) then
+                break false
+            end
+            continue(prev_k + 1u64)
+        end
+    end
+end
+
+pure fn parse_dot_octet(s: Utf8<0, 4096>, pos: UInt64) -> Int64
+    let n: UInt64 = s.byte_len()
+    if pos + 2u64 > n || s.byte_at(pos).unwrap_or(0u8) != 46u8 then
+        -1i64
+    else
+        if !is_ascii_digit(s.byte_at(pos + 1u64).unwrap_or(0u8)) then
+            -1i64
+        else
+            let p2: UInt64 = pos + 2u64
+            if p2 < n && is_ascii_digit(s.byte_at(p2).unwrap_or(0u8)) then
+                let p3: UInt64 = pos + 3u64
+                if p3 < n && is_ascii_digit(s.byte_at(p3).unwrap_or(0u8)) then
+                    (pos + 4u64) as Int64
+                else
+                    p3 as Int64
+                end
+            else
+                p2 as Int64
+            end
+        end
+    end
+end
+
+pure fn match_private_ip_end(s: Utf8<0, 4096>, i: UInt64, prev_is_word: Bool, next_is_word: Bool) -> Int64
+    let n: UInt64 = s.byte_len()
+    let prev_word: Bool = if i > 0u64 then
+        is_ascii_word(s.byte_at(i - 1u64).unwrap_or(0u8))
+    else
+        prev_is_word
+    end
+    if prev_word then
+        -1i64
+    else
+        let prefix_end: Int64 = if match_exact_4096(s, i, "192.168") then
+            (i + 7u64) as Int64
+        else
+            if match_exact_4096(s, i, "172.") && i + 6u64 <= n then
+                let d1: UInt8 = s.byte_at(i + 4u64).unwrap_or(0u8)
+                let d2: UInt8 = s.byte_at(i + 5u64).unwrap_or(0u8)
+                let in_16_31: Bool = (d1 == 49u8 && d2 >= 54u8 && d2 <= 57u8) || (d1 == 50u8 && is_ascii_digit(d2)) || (d1 == 51u8 && (d2 == 48u8 || d2 == 49u8))
+                if in_16_31 then (i + 6u64) as Int64 else -1i64 end
+            else
+                if match_exact_4096(s, i, "10") then (i + 2u64) as Int64 else -1i64 end
+            end
+        end
+        if prefix_end < 0i64 then
+            -1i64
+        else
+            let g1: Int64 = parse_dot_octet(s, prefix_end as UInt64)
+            if g1 < 0i64 then
+                -1i64
+            else
+                let g2: Int64 = parse_dot_octet(s, g1 as UInt64)
+                if g2 < 0i64 then
+                    -1i64
+                else
+                    let g3: Int64 = parse_dot_octet(s, g2 as UInt64)
+                    let g3_ok: Bool = g3 >= 0i64 && if (g3 as UInt64) < n then
+                        !is_ascii_word(s.byte_at(g3 as UInt64).unwrap_or(0u8))
+                    else
+                        !next_is_word
+                    end
+                    if g3_ok then
+                        g3
+                    else
+                        let g2_ok: Bool = if (g2 as UInt64) < n then
+                            !is_ascii_word(s.byte_at(g2 as UInt64).unwrap_or(0u8))
+                        else
+                            !next_is_word
+                        end
+                        if g2_ok then g2 else -1i64 end
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn find_private_path_or_ip(chunk: Utf8<0, 4096>, prev_is_word: Bool, next_is_word: Bool) -> Utf8<0, 4096>
+    let n: UInt64 = chunk.byte_len()
+    repeat max_iters 4097 with i: UInt64 = 0u64
+        let prev_i: UInt64 = i
+        if prev_i >= n then
+            break ""
+        end
+        let b: UInt8 = chunk.byte_at(prev_i).unwrap_or(0u8)
+        let hit: Utf8<0, 4096> = if b == 47u8 then
+            if match_ci_4096(chunk, prev_i, "/users/") then
+                safe_slice_4096(chunk, prev_i, prev_i + 7u64)
+            else
+                if match_ci_4096(chunk, prev_i, "/home/") then
+                    safe_slice_4096(chunk, prev_i, prev_i + 6u64)
+                else
+                    if match_ci_4096(chunk, prev_i, "/private/tmp/") then
+                        safe_slice_4096(chunk, prev_i, prev_i + 13u64)
+                    else
+                        if match_ci_4096(chunk, prev_i, "/root/") then
+                            safe_slice_4096(chunk, prev_i, prev_i + 6u64)
+                        else
+                            ""
+                        end
+                    end
+                end
+            end
+        else
+            if b == 49u8 then
+                let end_ip: Int64 = match_private_ip_end(chunk, prev_i, prev_is_word, next_is_word)
+                if end_ip > (prev_i as Int64) then
+                    safe_slice_4096(chunk, prev_i, end_ip as UInt64)
+                else
+                    ""
+                end
+            else
+                ""
+            end
+        end
+        if !str_eq(hit, "") then
+            break hit
+        end
+        continue(prev_i + 1u64)
+    end
+end
+
+pure fn skip_re2_spaces_8192(s: Utf8<0, 8192>, pos: UInt64) -> UInt64
+    let n: UInt64 = s.byte_len()
+    repeat max_iters 8193 with i: UInt64 = pos
+        let prev_i: UInt64 = i
+        if prev_i >= n || !is_re2_space(s.byte_at(prev_i).unwrap_or(0u8)) then
+            break prev_i
+        end
+        continue(prev_i + 1u64)
+    end
+end
+
+pure fn scan_css_url_end(s: Utf8<0, 8192>, pos: UInt64) -> UInt64
+    let n: UInt64 = s.byte_len()
+    repeat max_iters 8193 with i: UInt64 = pos
+        let prev_i: UInt64 = i
+        if prev_i >= n then
+            break prev_i
+        end
+        let b: UInt8 = s.byte_at(prev_i).unwrap_or(0u8)
+        if b == 34u8 || b == 39u8 || b == 41u8 then
+            break prev_i
+        end
+        continue(prev_i + 1u64)
+    end
+end
+
+pure fn append_css_url(chunk: Utf8<0, 8192>, lo: UInt64, hi: UInt64, urls: Seq<Utf8<0, 512>, 0, 256>, ovf: Bool) -> (Seq<Utf8<0, 512>, 0, 256>, Bool)
+    let sliced: Result<Utf8<0, 512>, Unit> = narrow_8192_512(chunk, lo, hi)
+    match sliced
+        Ok(u) -> append_css_url_str(urls, u, ovf)
+        Err(_) -> (urls, true)
+    end
+end
+
+pure fn append_css_url_str(urls: Seq<Utf8<0, 512>, 0, 256>, u: Utf8<0, 512>, ovf: Bool) -> (Seq<Utf8<0, 512>, 0, 256>, Bool)
+    let app: Result<Seq<Utf8<0, 512>, 0, 256>, Unit> = urls.append(u)
+    match app
+        Ok(nu) -> (nu, ovf)
+        Err(_) -> (urls, true)
+    end
+end
+
+export pure fn scan_css_chunk(chunk: Utf8<0, 8192>) -> CssScanOut
+    let n: UInt64 = chunk.byte_len()
+    repeat max_iters 8193 with i: UInt64 = 0u64, has_bad: Bool = false, urls: Seq<Utf8<0, 512>, 0, 256> = [], ovf: Bool = false
+        let prev_i: UInt64 = i
+        let prev_bad: Bool = has_bad
+        let prev_urls: Seq<Utf8<0, 512>, 0, 256> = urls
+        let prev_ovf: Bool = ovf
+        if prev_i >= n then
+            break CssScanOut { has_import_or_escape: prev_bad, urls: prev_urls, overflow: prev_ovf }
+        end
+        let b: UInt8 = chunk.byte_at(prev_i).unwrap_or(0u8)
+        let next_bad: Bool = prev_bad || b == 92u8 || (b == 64u8 && match_exact_8192(chunk, prev_i, "@import"))
+        if b == 117u8 && match_exact_8192(chunk, prev_i, "url(") then
+            let ws_end: UInt64 = skip_re2_spaces_8192(chunk, prev_i + 4u64)
+            let q: UInt8 = if ws_end < n then chunk.byte_at(ws_end).unwrap_or(0u8) else 0u8 end
+            let val_start: UInt64 = if q == 34u8 || q == 39u8 then ws_end + 1u64 else ws_end end
+            let val_end: UInt64 = scan_css_url_end(chunk, val_start)
+            if val_end > val_start then
+                let res: (Seq<Utf8<0, 512>, 0, 256>, Bool) = append_css_url(chunk, val_start, val_end, prev_urls, prev_ovf)
+                continue(val_end, next_bad, res.0, res.1)
+            else
+                continue(val_end + 1u64, next_bad, prev_urls, prev_ovf)
+            end
+        else
+            continue(prev_i + 1u64, next_bad, prev_urls, prev_ovf)
+        end
+    end
+end
+
+pure fn match_loader_tag_at(s: Utf8<0, 4096>, lt_pos: UInt64) -> Bool
+    let n: UInt64 = s.byte_len()
+    let p: UInt64 = lt_pos + 1u64
+    let tag_len: UInt64 = if match_ci_4096(s, p, "script") then
+        6u64
+    else
+        if match_ci_4096(s, p, "iframe") || match_ci_4096(s, p, "source") || match_ci_4096(s, p, "object") then
+            6u64
+        else
+            if match_ci_4096(s, p, "video") || match_ci_4096(s, p, "audio") || match_ci_4096(s, p, "embed") then
+                5u64
+            else
+                if match_ci_4096(s, p, "link") then
+                    4u64
+                else
+                    if match_ci_4096(s, p, "img") then 3u64 else 0u64 end
+                end
+            end
+        end
+    end
+    if tag_len == 0u64 then
+        false
+    else
+        let after: UInt64 = p + tag_len
+        after >= n || !is_ascii_word(s.byte_at(after).unwrap_or(0u8))
+    end
+end
+
+pure fn match_inline_event_end(s: Utf8<0, 4096>, pos: UInt64) -> Int64
+    let n: UInt64 = s.byte_len()
+    if !match_ci_4096(s, pos, "on") || pos + 3u64 > n then
+        -1i64
+    else
+        if !is_ascii_letter(s.byte_at(pos + 2u64).unwrap_or(0u8)) then
+            -1i64
+        else
+            repeat max_iters 65 with k: UInt64 = pos + 3u64
+                let prev_k: UInt64 = k
+                if prev_k >= n then
+                    break -1i64
+                end
+                let b: UInt8 = s.byte_at(prev_k).unwrap_or(0u8)
+                if b == 61u8 then
+                    break (prev_k + 1u64) as Int64
+                end
+                if !is_ascii_letter(b) then
+                    break -1i64
+                end
+                continue(prev_k + 1u64)
+            end
+        end
+    end
+end
+
+pure fn find_close_quote_4096(s: Utf8<0, 4096>, pos: UInt64) -> Int64
+    let n: UInt64 = s.byte_len()
+    repeat max_iters 4097 with k: UInt64 = pos
+        let prev_k: UInt64 = k
+        if prev_k >= n then
+            break -1i64
+        end
+        if s.byte_at(prev_k).unwrap_or(0u8) == 34u8 then
+            break prev_k as Int64
+        end
+        continue(prev_k + 1u64)
+    end
+end
+
+export pure fn html_scan_init() -> HtmlScanState
+    HtmlScanState {
+        in_loader_tag: false,
+        prev_byte: 0u8,
+        links_placeholder_count: 0i64,
+        brace_count: 0i64,
+        inline_hit: "",
+        external_hit: "",
+        ids: [],
+        refs: [],
+        overflow: false,
+    }
+end
+
+pure fn append_html_id_str(ids: Seq<Utf8<0, 256>, 0, 512>, v: Utf8<0, 256>, ovf: Bool) -> (Seq<Utf8<0, 256>, 0, 512>, Bool)
+    let app: Result<Seq<Utf8<0, 256>, 0, 512>, Unit> = ids.append(v)
+    match app
+        Ok(nids) -> (nids, ovf)
+        Err(_) -> (ids, true)
+    end
+end
+
+pure fn append_html_id(chunk: Utf8<0, 4096>, lo: UInt64, hi: UInt64, ids: Seq<Utf8<0, 256>, 0, 512>, ovf: Bool) -> (Seq<Utf8<0, 256>, 0, 512>, Bool)
+    let sl: Result<Utf8<0, 256>, Unit> = narrow_4096_256(chunk, lo, hi)
+    match sl
+        Ok(v) -> append_html_id_str(ids, v, ovf)
+        Err(_) -> (ids, true)
+    end
+end
+
+pure fn append_html_ref_str(refs: Seq<Utf8<0, 512>, 0, 512>, v: Utf8<0, 512>, ovf: Bool) -> (Seq<Utf8<0, 512>, 0, 512>, Bool)
+    let app: Result<Seq<Utf8<0, 512>, 0, 512>, Unit> = refs.append(v)
+    match app
+        Ok(nrefs) -> (nrefs, ovf)
+        Err(_) -> (refs, true)
+    end
+end
+
+pure fn append_html_ref(chunk: Utf8<0, 4096>, lo: UInt64, hi: UInt64, refs: Seq<Utf8<0, 512>, 0, 512>, ovf: Bool) -> (Seq<Utf8<0, 512>, 0, 512>, Bool)
+    let sl: Result<Utf8<0, 512>, Unit> = narrow_4096_512(chunk, lo, hi)
+    match sl
+        Ok(v) -> append_html_ref_str(refs, v, ovf)
+        Err(_) -> (refs, true)
+    end
+end
+
+export pure fn html_scan_chunk(st: HtmlScanState, chunk: Utf8<0, 4096>) -> HtmlScanState
+    let n: UInt64 = chunk.byte_len()
+    repeat max_iters 4097 with i: UInt64 = 0u64, cur: HtmlScanState = st
+        let pi: UInt64 = i
+        let p: HtmlScanState = cur
+        if pi >= n then
+            break p
+        end
+        let b: UInt8 = chunk.byte_at(pi).unwrap_or(0u8)
+        let lb: UInt8 = to_lower_ascii(b)
+        if b == 123u8 && match_exact_4096(chunk, pi, "{{") then
+            let add_link: Int64 = if match_exact_4096(chunk, pi, "{{SITE_LINKS}}\n") then 1i64 else 0i64 end
+            let next_pb: UInt8 = chunk.byte_at(pi + 1u64).unwrap_or(0u8)
+            continue(pi + 2u64, HtmlScanState { ..p, prev_byte: next_pb, links_placeholder_count: p.links_placeholder_count + add_link, brace_count: p.brace_count + 1i64 })
+        else
+            let next_ldr: Bool = if b == 62u8 then
+                false
+            else
+                if b == 60u8 && match_loader_tag_at(chunk, pi) then true else p.in_loader_tag end
+            end
+            let next_inl: Utf8<0, 256> = if !str_eq(p.inline_hit, "") then
+                p.inline_hit
+            else
+                if b == 60u8 && match_ci_4096(chunk, pi, "<script>") then
+                    "<script>"
+                else
+                    if b == 60u8 && match_ci_4096(chunk, pi, "<style") && (pi + 6u64 >= n || !is_ascii_word(chunk.byte_at(pi + 6u64).unwrap_or(0u8))) then
+                        "<style"
+                    else
+                        if is_re2_space(p.prev_byte) && lb == 115u8 && match_ci_4096(chunk, pi, "style=") then
+                            " style="
+                        else
+                            if is_re2_space(p.prev_byte) && lb == 111u8 then
+                                let ev_end: Int64 = match_inline_event_end(chunk, pi)
+                                if ev_end > (pi as Int64) then
+                                    let sl: Result<Utf8<0, 256>, Unit> = narrow_4096_256(chunk, pi, ev_end as UInt64)
+                                    match sl
+                                        Ok(v) -> v
+                                        Err(_) -> "on="
+                                    end
+                                else
+                                    ""
+                                end
+                            else
+                                ""
+                            end
+                        end
+                    end
+                end
+            end
+            let next_ext: Utf8<0, 256> = if !str_eq(p.external_hit, "") || !next_ldr || is_ascii_word(p.prev_byte) then
+                p.external_hit
+            else
+                if lb == 115u8 && (match_ci_4096(chunk, pi, "src=\"https:") || match_ci_4096(chunk, pi, "src=\"http:")) then
+                    "src=\"http"
+                else
+                    if lb == 104u8 && (match_ci_4096(chunk, pi, "href=\"https:") || match_ci_4096(chunk, pi, "href=\"http:")) then
+                        "href=\"http"
+                    else
+                        ""
+                    end
+                end
+            end
+            if is_re2_space(p.prev_byte) && b == 105u8 && match_exact_4096(chunk, pi, "id=\"") then
+                let q_end: Int64 = find_close_quote_4096(chunk, pi + 4u64)
+                if q_end > ((pi + 4u64) as Int64) then
+                    let res: (Seq<Utf8<0, 256>, 0, 512>, Bool) = append_html_id(chunk, pi + 4u64, q_end as UInt64, p.ids, p.overflow)
+                    continue(pi + 1u64, HtmlScanState { ..p, in_loader_tag: next_ldr, prev_byte: b, inline_hit: next_inl, external_hit: next_ext, ids: res.0, overflow: res.1 })
+                else
+                    continue(pi + 1u64, HtmlScanState { ..p, in_loader_tag: next_ldr, prev_byte: b, inline_hit: next_inl, external_hit: next_ext })
+                end
+            else
+                let ref_off: UInt64 = if is_re2_space(p.prev_byte) && b == 104u8 && match_exact_4096(chunk, pi, "href=\"") then
+                    6u64
+                else
+                    if is_re2_space(p.prev_byte) && b == 115u8 && match_exact_4096(chunk, pi, "src=\"") then 5u64 else 0u64 end
+                end
+                if ref_off > 0u64 then
+                    let q_end: Int64 = find_close_quote_4096(chunk, pi + ref_off)
+                    if q_end > ((pi + ref_off) as Int64) then
+                        let res: (Seq<Utf8<0, 512>, 0, 512>, Bool) = append_html_ref(chunk, pi + ref_off, q_end as UInt64, p.refs, p.overflow)
+                        continue(pi + 1u64, HtmlScanState { ..p, in_loader_tag: next_ldr, prev_byte: b, inline_hit: next_inl, external_hit: next_ext, refs: res.0, overflow: res.1 })
+                    else
+                        continue(pi + 1u64, HtmlScanState { ..p, in_loader_tag: next_ldr, prev_byte: b, inline_hit: next_inl, external_hit: next_ext })
+                    end
+                else
+                    continue(pi + 1u64, HtmlScanState { ..p, in_loader_tag: next_ldr, prev_byte: b, inline_hit: next_inl, external_hit: next_ext })
+                end
+            end
+        end
+    end
+end
+
+pure fn has_disallowed_url_byte(s: Utf8<0, 2048>) -> Bool
+    let n: UInt64 = s.byte_len()
+    repeat max_iters 2049 with i: UInt64 = 0u64
+        let prev_i: UInt64 = i
+        if prev_i >= n then
+            break false
+        end
+        let b: UInt8 = s.byte_at(prev_i).unwrap_or(0u8)
+        let bad: Bool = b <= 32u8 || b == 127u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 63u8 || b == 35u8
+        if bad then
+            break true
+        end
+        continue(prev_i + 1u64)
+    end
+end
+
+pure fn has_nonempty_https_host(s: Utf8<0, 2048>) -> Bool
+    let n: UInt64 = s.byte_len()
+    if n <= 8u64 then
+        false
+    else
+        let first: UInt8 = s.byte_at(8u64).unwrap_or(0u8)
+        first != 47u8 && first != 63u8 && first != 35u8 && first != 58u8
+    end
+end
+
+export pure fn validate_site_url(raw: Utf8<0, 2048>) -> SiteURLOut
+    if str_eq(raw, "") then
+        SiteURLOut { ok: true, normalized: "", message: "" }
+    else
+        if !str_starts_with(raw, "https://") || !has_nonempty_https_host(raw) || has_disallowed_url_byte(raw) then
+            SiteURLOut { ok: false, normalized: "", message: "-url needs a plain https address" }
+        else
+            let n: UInt64 = raw.byte_len()
+            let trimmed: Utf8<0, 2048> = if n > 0u64 && raw.byte_at(n - 1u64).unwrap_or(0u8) == 47u8 then
+                safe_slice_2048(raw, 0u64, n - 1u64)
+            else
+                raw
+            end
+            SiteURLOut { ok: true, normalized: str_concat(trimmed, "/"), message: "" }
+        end
+    end
+end
+
+export pure fn render_site_links(base: Utf8<0, 2052>, page: Utf8<0, 128>) -> Utf8<0, 8192>
+    if str_eq(base, "") then
+        ""
+    else
+        let addr: Utf8<0, 2200> = if str_eq(page, "index.html") then
+            str_concat(base, "")
+        else
+            str_concat(base, page)
+        end
+        let l1: Utf8<0, 2400> = str_concat("<link rel=\"canonical\" href=\"", str_concat(addr, "\">\n"))
+        let l2: Utf8<0, 2400> = str_concat("<meta property=\"og:url\" content=\"", str_concat(addr, "\">\n"))
+        let l3: Utf8<0, 2400> = str_concat("<meta property=\"og:image\" content=\"", str_concat(base, "favicon.png\">\n"))
+        str_concat(l1, str_concat(l2, l3))
+    end
+end
+
+export pure fn render_robots_txt(base: Utf8<0, 2052>) -> Utf8<0, 4096>
+    let head: Utf8<0, 64> = "User-agent: *\nAllow: /\n"
+    if str_eq(base, "") then
+        str_concat(head, "")
+    else
+        str_concat(head, str_concat("Sitemap: ", str_concat(base, "sitemap.xml\n")))
+    end
+end
+
+export pure fn render_sitemap_xml(base: Utf8<0, 2052>) -> Utf8<0, 8192>
+    if str_eq(base, "") then
+        ""
+    else
+        let hdr: Utf8<0, 128> = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+        let u1: Utf8<0, 2200> = str_concat("  <url><loc>", str_concat(base, "</loc></url>\n"))
+        let u2: Utf8<0, 2200> = str_concat("  <url><loc>", str_concat(base, "engineering.html</loc></url>\n"))
+        let u3: Utf8<0, 2200> = str_concat("  <url><loc>", str_concat(base, "agents.md</loc></url>\n"))
+        str_concat(hdr, str_concat(u1, str_concat(u2, str_concat(u3, "</urlset>\n"))))
+    end
+end
+
+export pure fn render_sheet_header(name: Utf8<0, 128>) -> Utf8<0, 256>
+    str_concat("/* Code generated by faricss. Sources: ", str_concat(name, ".fari. DO NOT EDIT. */\n"))
+end
+
+export pure fn is_checked_text_ext(ext: Utf8<0, 32>) -> Bool
+    str_eq(ext, ".html") || str_eq(ext, ".css") || str_eq(ext, ".js") || str_eq(ext, ".svg") || str_eq(ext, ".md")
+end
+
+pure fn is_valid_font_url(u: Utf8<0, 512>) -> Bool
+    let n: UInt64 = u.byte_len()
+    if n <= 12u64 || !str_starts_with(u, "fonts/") || !str_ends_with(u, ".woff2") then
+        false
+    else
+        let end_i: UInt64 = n - 6u64
+        repeat max_iters 513 with i: UInt64 = 6u64
+            let prev_i: UInt64 = i
+            if prev_i >= end_i then
+                break true
+            end
+            let b: UInt8 = u.byte_at(prev_i).unwrap_or(0u8)
+            let ok_ch: Bool = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+            if !ok_ch then
+                break false
+            end
+            continue(prev_i + 1u64)
+        end
+    end
+end
+
+pure fn seq_has_256(xs: Seq<Utf8<0, 256>, 0, 256>, target: Utf8<0, 512>) -> Bool
+    fold xs init false max_steps 256 |found, item|
+        if found then
+            fold_break(true)
+        else
+            if str_eq(item, target) then fold_break(true) else fold_continue(false) end
+        end
+    end
+end
+
+export pure fn check_css_policy(
+    name: Utf8<0, 128>,
+    css_has_header: Bool,
+    has_import_or_escape: Bool,
+    urls: Seq<Utf8<0, 512>, 0, 256>,
+    known_assets: Seq<Utf8<0, 256>, 0, 256>
+) -> SiteVerdict
+    if !str_eq(name, "fonts.css") && !css_has_header then
+        SiteVerdict { ok: false, code: "not_generated", message: "stylesheet was not generated from .fari; edit that and run make site-css" }
+    else
+        if has_import_or_escape then
+            SiteVerdict { ok: false, code: "import_or_escape", message: "stylesheet uses @import or an escape" }
+        else
+            let bad_url: Utf8<0, 512> = fold urls init "" max_steps 256 |bad, u|
+                if !str_eq(bad, "") then
+                    fold_break(bad)
+                else
+                    let ok_u: Bool = str_eq(name, "fonts.css") && is_valid_font_url(u) && seq_has_256(known_assets, u)
+                    if !ok_u then fold_break(u) else fold_continue("") end
+                end
+            end
+            if !str_eq(bad_url, "") then
+                SiteVerdict { ok: false, code: "invalid_url", message: bad_url }
+            else
+                SiteVerdict { ok: true, code: "ok", message: "" }
+            end
+        end
+    end
+end
+
+export pure fn check_page_policy(
+    links_placeholder_count: Int64,
+    brace_count: Int64,
+    inline_hit: Utf8<0, 256>,
+    external_hit: Utf8<0, 256>,
+    ids: Seq<Utf8<0, 256>, 0, 512>
+) -> SiteVerdict
+    if links_placeholder_count != 1i64 || brace_count != 1i64 then
+        SiteVerdict { ok: false, code: "placeholder", message: "needs exactly one {{SITE_LINKS}} line and no other placeholder" }
+    else
+        if !str_eq(inline_hit, "") then
+            SiteVerdict { ok: false, code: "inline", message: str_concat("has an inline style or script: ", inline_hit) }
+        else
+            if !str_eq(external_hit, "") then
+                SiteVerdict { ok: false, code: "external_load", message: str_concat("loads something from another site: ", external_hit) }
+            else
+                let dup_res: (Utf8<0, 256>, Set<Utf8<0, 256>, 512>) = fold ids init ("", set_new<Utf8<0, 256>, 512>()) max_steps 512 |cur, id|
+                    if !str_eq(cur.0, "") then
+                        fold_break(cur)
+                    else
+                        if cur.1.has(id) then
+                            fold_break((id, cur.1))
+                        else
+                            fold_continue(("", set_add_256_512(cur.1, id)))
+                        end
+                    end
+                end
+                if !str_eq(dup_res.0, "") then
+                    SiteVerdict { ok: false, code: "dup_id", message: dup_res.0 }
+                else
+                    SiteVerdict { ok: true, code: "ok", message: "" }
+                end
+            end
+        end
+    end
+end
+
+pure fn find_hash_byte(s: Utf8<0, 512>) -> Int64
+    let n: UInt64 = s.byte_len()
+    repeat max_iters 513 with i: UInt64 = 0u64
+        let prev_i: UInt64 = i
+        if prev_i >= n then
+            break -1i64
+        end
+        if s.byte_at(prev_i).unwrap_or(0u8) == 35u8 then
+            break prev_i as Int64
+        end
+        continue(prev_i + 1u64)
+    end
+end
+
+export pure fn check_page_links(
+    page_name: Utf8<0, 128>,
+    refs: Seq<Utf8<0, 512>, 0, 512>,
+    served_files: Seq<Utf8<0, 256>, 0, 256>,
+    page_ids: Seq<PageIDEntry, 0, 1024>
+) -> SiteVerdict
+    let id_set: Set<Utf8<0, 1025>, 1024> = fold page_ids init set_new<Utf8<0, 1025>, 1024>() max_steps 1024 |s, e|
+        let k: Utf8<0, 1025> = str_concat(e.page, str_concat("#", e.id))
+        fold_continue(set_add_1025_1024(s, k))
+    end
+    let bad: (Utf8<0, 64>, Utf8<0, 512>) = fold refs init ("ok", "") max_steps 512 |cur, ref|
+        if !str_eq(cur.0, "ok") then
+            fold_break(cur)
+        else
+            if str_starts_with(ref, "https://") then
+                fold_continue(cur)
+            else
+                let hi: Int64 = find_hash_byte(ref)
+                let path_part: Utf8<0, 512> = if hi >= 0i64 then safe_slice_512(ref, 0u64, hi as UInt64) else ref end
+                let anchor_part: Utf8<0, 512> = if hi >= 0i64 then safe_slice_512(ref, (hi + 1i64) as UInt64, ref.byte_len()) else "" end
+                if !str_eq(path_part, "") then
+                    if !str_starts_with(path_part, "./") then
+                        fold_break(("need_dot_slash", ref))
+                    else
+                        let target: Utf8<0, 512> = safe_slice_512(path_part, 2u64, path_part.byte_len())
+                        if !seq_has_256(served_files, target) then
+                            fold_break(("unserved_target", ref))
+                        else
+                            if !str_eq(anchor_part, "") then
+                                let key_ok: Bool = id_set.has(str_concat(target, str_concat("#", anchor_part)))
+                                if !key_ok then fold_break(("missing_anchor", ref)) else fold_continue(cur) end
+                            else
+                                fold_continue(cur)
+                            end
+                        end
+                    end
+                else
+                    if !str_eq(anchor_part, "") then
+                        let key_ok: Bool = id_set.has(str_concat(page_name, str_concat("#", anchor_part)))
+                        if !key_ok then fold_break(("missing_anchor", ref)) else fold_continue(cur) end
+                    else
+                        fold_continue(cur)
+                    end
+                end
+            end
+        end
+    end
+    if !str_eq(bad.0, "ok") then
+        SiteVerdict { ok: false, code: bad.0, message: bad.1 }
+    else
+        SiteVerdict { ok: true, code: "ok", message: "" }
+    end
+end
+
+export pure fn check_listing_entry(rel_path: Utf8<0, 256>, base_name: Utf8<0, 256>, is_dir: Bool, known: Seq<Utf8<0, 256>, 0, 256>) -> SiteVerdict
+    if is_dir then
+        if str_eq(rel_path, "dist") then
+            SiteVerdict { ok: true, code: "skip_dir", message: "" }
+        else
+            SiteVerdict { ok: true, code: "ok", message: "" }
+        end
+    else
+        if str_starts_with(base_name, ".") || seq_has_256(known, rel_path) then
+            SiteVerdict { ok: true, code: "ok", message: "" }
+        else
+            SiteVerdict { ok: false, code: "unlisted", message: rel_path }
+        end
+    end
+end
+
+export pure fn check_write_entry(rel_path: Utf8<0, 256>, generated: Seq<Utf8<0, 256>, 0, 256>) -> SiteVerdict
+    if str_eq(rel_path, "sitemap.xml") || seq_has_256(generated, rel_path) then
+        SiteVerdict { ok: true, code: "ok", message: "" }
+    else
+        SiteVerdict { ok: false, code: "foreign_file", message: rel_path }
+    end
+end
+
+export pure fn spec_site_url_ok(url: Utf8<0, 2048>) -> Bool
+    validate_site_url(url).ok
+end
+
+export pure fn spec_placeholder_exact_one(n: Int64) -> Bool
+    check_page_policy(n, n, "", "", []).ok == (n == 1i64)
+end
+
+export pure fn spec_site_policy_checks_ok() -> Bool
+    let u_ok: SiteURLOut = validate_site_url("https://example.com")
+    let u_bad: SiteURLOut = validate_site_url("http://example.com")
+    let u_q: SiteURLOut = validate_site_url("https://example.com/?a=1")
+    let links: Utf8<0, 8192> = render_site_links("https://example.com/", "engineering.html")
+    let rob: Utf8<0, 4096> = render_robots_txt("https://example.com/")
+    let sm: Utf8<0, 8192> = render_sitemap_xml("https://example.com/")
+    let hdr: Utf8<0, 256> = render_sheet_header("home")
+    let css_ok: SiteVerdict = check_css_policy("fonts.css", false, false, ["fonts/ibm-plex-mono-400.woff2"], ["fonts/ibm-plex-mono-400.woff2"])
+    let css_bad: SiteVerdict = check_css_policy("home.css", false, false, [], [])
+    let pg_ok: SiteVerdict = check_page_policy(1i64, 1i64, "", "", ["a", "b"])
+    let pg_dup: SiteVerdict = check_page_policy(1i64, 1i64, "", "", ["a", "a"])
+    let lnk_ok: SiteVerdict = check_page_links("index.html", ["./engineering.html#top", "#hero", "https://example.com"], ["index.html", "engineering.html"], [PageIDEntry { page: "index.html", id: "hero" }, PageIDEntry { page: "engineering.html", id: "top" }])
+    let lnk_bad: SiteVerdict = check_page_links("index.html", ["engineering.html"], ["index.html", "engineering.html"], [])
+    let lst_skip: SiteVerdict = check_listing_entry("dist", "dist", true, [])
+    let wr_bad: SiteVerdict = check_write_entry("notes.txt", ["index.html"])
+    let p_usr: Utf8<0, 4096> = find_private_path_or_ip("see /Users/alice/x", false, false)
+    let p_ip1: Utf8<0, 4096> = find_private_path_or_ip("host 192.168.1.25 ok", false, false)
+    let p_ip2: Utf8<0, 4096> = find_private_path_or_ip("net 172.16.0.1 and 10.0.0.1", false, false)
+    let p_cln: Utf8<0, 4096> = find_private_path_or_ip("café 日本語 172.32.0.1 version 2.10.0", false, false)
+    let p_b1: Utf8<0, 4096> = find_private_path_or_ip("10.0.0.1", true, false)
+    let p_b2: Utf8<0, 4096> = find_private_path_or_ip("10.0.0", false, true)
+    let cs1: CssScanOut = scan_css_chunk("@font-face { src: url(\"fonts/ibm-plex-mono-400.woff2\"); }")
+    let cs2: CssScanOut = scan_css_chunk("@import url('x.css');")
+    let hs0: HtmlScanState = html_scan_init()
+    let hs1: HtmlScanState = html_scan_chunk(hs0, "{{SITE_LINKS}}\n<p id=\"café\"><a href=\"./engineering.html#top\">x</a></p>")
+    let hs2: HtmlScanState = html_scan_chunk(hs0, "<img src=\"https://example.com/a.png\">")
+    let hs3: HtmlScanState = html_scan_chunk(hs0, "<p onclick=\"x()\">hi</p>")
+    let ok1: Bool = u_ok.ok && str_eq(u_ok.normalized, "https://example.com/") && !u_bad.ok && !u_q.ok && str_contains(links, "engineering.html") && str_contains(rob, "Sitemap:") && str_contains(sm, "agents.md") && str_contains(hdr, "home.fari")
+    let ok2: Bool = css_ok.ok && !css_bad.ok && pg_ok.ok && !pg_dup.ok && lnk_ok.ok && !lnk_bad.ok && str_eq(lst_skip.code, "skip_dir") && !wr_bad.ok && is_checked_text_ext(".html") && !is_checked_text_ext(".png")
+    let ok3: Bool = str_eq(p_usr, "/Users/") && str_eq(p_ip1, "192.168.1.25") && str_eq(p_ip2, "172.16.0.1") && str_eq(p_cln, "") && str_eq(p_b1, "") && str_eq(p_b2, "")
+    let ok4: Bool = !cs1.has_import_or_escape && !cs1.overflow && cs1.urls.len() == 1u64 && cs2.has_import_or_escape
+    let ok5: Bool = hs1.links_placeholder_count == 1i64 && hs1.brace_count == 1i64 && hs1.ids.len() == 1u64 && hs1.refs.len() == 1u64 && str_eq(hs1.inline_hit, "") && str_eq(hs1.external_hit, "") && !str_eq(hs2.external_hit, "") && !str_eq(hs3.inline_hit, "")
+    ok1 && ok2 && ok3 && ok4 && ok5
+end

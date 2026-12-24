@@ -1,0 +1,827 @@
+fari 5
+
+export application memory_builder
+
+profile
+    name "mater_memory_builder"
+    max_loop_steps 131072
+    max_alloc_bytes 33554432
+    max_call_depth 24
+end
+
+export record PageStepVerdict
+    action: Utf8<0, 32>
+    should_break: Bool
+    mark_missing: Bool
+    mark_inaccessible: Bool
+    error_msg: Utf8<0, 128>
+end
+
+export record PageRecordMeta
+    orig_idx: Int64
+    has_source_id: Bool
+    has_placement: Bool
+    has_lineage: Bool
+    has_role: Bool
+    has_effective_key: Bool
+    seq: UInt64
+    status: Utf8<0, 32>
+end
+
+export record BoundRecordAction
+    orig_idx: Int64
+    bind_source_id: Bool
+    bind_placement: Bool
+    bind_lineage: Bool
+    bind_role: Bool
+    open_key_action: Int8
+end
+
+export record PageBatchOut
+    actions: Seq<BoundRecordAction, 0, 256>
+    high_water_seq: UInt64
+end
+
+export record CandidateMeta
+    orig_idx: Int64
+    source_idx: Int64
+    group_key: Utf8<0, 64>
+    version: UInt64
+    role: Utf8<0, 32>
+    lossy: Bool
+    tie_rank: Int64
+    content_digest: Utf8<0, 64>
+    claim_ref: Utf8<0, 64>
+    supersedes: Utf8<0, 64>
+    build: Int64
+    verdict: Utf8<0, 64>
+    status: Utf8<0, 32>
+end
+
+export record PriorGroupMeta
+    group_key: Utf8<0, 64>
+    prior_idx: Int64
+    version: UInt64
+    content_digest: Utf8<0, 64>
+    status: Utf8<0, 32>
+end
+
+export record GroupConflictOut
+    is_closed_conflict: Bool
+    rep_orig_idx: Int64
+    prior_idx: Int64
+    placement_source_idxs: Seq<Int64, 0, 256>
+    digest_orig_idxs: Seq<Int64, 0, 256>
+    reason: Utf8<0, 128>
+end
+
+export record SourceAccountDelta
+    source_idx: Int64
+    indexed: Int64
+    duplicates: Int64
+    quarantined: Int64
+end
+
+export record ResolveGroupsOut
+    winner_indices: Seq<Int64, 0, 256>
+    retained_group_keys: Seq<Utf8<0, 64>, 0, 256>
+    conflicts: Seq<GroupConflictOut, 0, 256>
+    source_deltas: Seq<SourceAccountDelta, 0, 256>
+    indexed_total: Int64
+    duplicates_total: Int64
+    quarantined_total: Int64
+end
+
+export record PriorCarryFlags
+    orig_idx: Int64
+    in_manifest: Bool
+    in_retained: Bool
+    in_updated: Bool
+    deleted: Bool
+    revoked: Bool
+end
+
+export record CorrectionFlag
+    orig_idx: Int64
+    has_claim_ref: Bool
+end
+
+export record RelSpecInput
+    orig_idx: Int64
+    rel_id: Utf8<0, 64>
+    ev_id: Utf8<0, 64>
+    valid: Bool
+end
+
+export record RelGroupOut
+    rel_id: Utf8<0, 64>
+    first_spec_idx: Int64
+    ev_orig_idxs: Seq<Int64, 0, 256>
+end
+
+export record EpisodeEvInput
+    orig_idx: Int64
+    author_hash: Utf8<0, 64>
+    question_hash: Utf8<0, 64>
+    is_open: Bool
+    has_title: Bool
+    veto: Bool
+    has_veto_reason: Bool
+    build: Int64
+    has_claim_ref: Bool
+    event_sec: Int64
+    event_nsec: Int64
+    has_event_time: Bool
+end
+
+export record EpisodeFoldState
+    first_idx: Int64
+    closed: Bool
+    title_idx: Int64
+    has_veto: Bool
+    veto_reason_idx: Int64
+    latest_build: Int64
+    latest_claim_idx: Int64
+    last_ev_has: Bool
+    last_ev_sec: Int64
+    last_ev_nsec: Int64
+    last_ev_idx: Int64
+    author_set: Set<Utf8<0, 64>, 256>
+    author_idxs: Seq<Int64, 0, 256>
+    author_overflow: Bool
+    q_set: Set<Utf8<0, 64>, 256>
+    q_idxs: Seq<Int64, 0, 256>
+    q_overflow: Bool
+end
+
+export pure fn role_precedence_rank(role: Utf8<0, 32>) -> Int64
+    if str_eq(role, "primary") then
+        4i64
+    else
+        if str_eq(role, "segment") then
+            3i64
+        else
+            if str_eq(role, "replica") then
+                2i64
+            else
+                if str_eq(role, "export") then 1i64 else 0i64 end
+            end
+        end
+    end
+end
+
+export pure fn compare_manifest_entry(c_source: Int8, c_placement: Int8) -> Int8
+    if c_source != 0i8 then c_source else c_placement end
+end
+
+export pure fn resolve_effective_page_size(opts_page_size: Int64, default_page_size: Int64, entry_max_page_size: Int64) -> Int64
+    let base: Int64 = if opts_page_size <= 0i64 then default_page_size else opts_page_size end
+    if entry_max_page_size > 0i64 && entry_max_page_size < base then entry_max_page_size else base end
+end
+
+export pure fn eval_page_step(
+    has_read_err: Bool,
+    source_missing: Bool,
+    inaccessible: Bool,
+    required: Bool,
+    has_more: Bool,
+    next_offset: Int64,
+    cur_offset: Int64
+) -> PageStepVerdict
+    if has_read_err then
+        PageStepVerdict { action: "read_err", should_break: true, mark_missing: false, mark_inaccessible: true, error_msg: "source read failed" }
+    else
+        if source_missing then
+            PageStepVerdict { action: "missing", should_break: true, mark_missing: required, mark_inaccessible: false, error_msg: if required then "missing required source" else "" end }
+        else
+            if inaccessible then
+                PageStepVerdict { action: "inaccessible", should_break: true, mark_missing: false, mark_inaccessible: true, error_msg: "source inaccessible" }
+            else
+                if !has_more then
+                    PageStepVerdict { action: "done", should_break: true, mark_missing: false, mark_inaccessible: false, error_msg: "" }
+                else
+                    if next_offset <= cur_offset then
+                        PageStepVerdict { action: "non_advancing", should_break: true, mark_missing: false, mark_inaccessible: true, error_msg: "non-advancing page cursor" }
+                    else
+                        PageStepVerdict { action: "continue", should_break: false, mark_missing: false, mark_inaccessible: false, error_msg: "" }
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn cmp_str_64(a: Utf8<0, 64>, b: Utf8<0, 64>) -> Int8
+    let la: UInt64 = a.byte_len()
+    let lb: UInt64 = b.byte_len()
+    let lim: UInt64 = if la < lb then la else lb end
+    repeat max_iters 65 with i: UInt64 = 0u64
+        let prev_i: UInt64 = i
+        if prev_i >= lim then
+            if la < lb then break -1i8 end
+            if la > lb then break 1i8 end
+            break 0i8
+        end
+        let ba: UInt8 = a.byte_at(prev_i).unwrap_or(0u8)
+        let bb: UInt8 = b.byte_at(prev_i).unwrap_or(0u8)
+        if ba < bb then break -1i8 end
+        if ba > bb then break 1i8 end
+        continue(prev_i + 1u64)
+    end
+end
+
+pure fn append_bound_act(xs: Seq<BoundRecordAction, 0, 256>, x: BoundRecordAction) -> Seq<BoundRecordAction, 0, 256>
+    let r: Result<Seq<BoundRecordAction, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn append_i64_256(xs: Seq<Int64, 0, 256>, x: Int64) -> Seq<Int64, 0, 256>
+    let r: Result<Seq<Int64, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn append_str64_256(xs: Seq<Utf8<0, 64>, 0, 256>, x: Utf8<0, 64>) -> Seq<Utf8<0, 64>, 0, 256>
+    let r: Result<Seq<Utf8<0, 64>, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn set_add_64_256(s: Set<Utf8<0, 64>, 256>, x: Utf8<0, 64>) -> (Bool, Set<Utf8<0, 64>, 256>)
+    let r: Result<Set<Utf8<0, 64>, 256>, Unit> = s.add(x)
+    match r
+        Ok(v) -> (true, v)
+        Err(_) -> (false, s)
+    end
+end
+
+pure fn put_bool_i64(m: Map<Int64, Bool, 256>, k: Int64) -> Map<Int64, Bool, 256>
+    let r: Result<Map<Int64, Bool, 256>, Unit> = m.put(k, true)
+    match r
+        Ok(nv) -> nv
+        Err(_) -> m
+    end
+end
+
+pure fn append_cand(xs: Seq<CandidateMeta, 0, 256>, x: CandidateMeta) -> Seq<CandidateMeta, 0, 256>
+    let r: Result<Seq<CandidateMeta, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn append_conflict(xs: Seq<GroupConflictOut, 0, 256>, x: GroupConflictOut) -> Seq<GroupConflictOut, 0, 256>
+    let r: Result<Seq<GroupConflictOut, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn append_acct(xs: Seq<SourceAccountDelta, 0, 256>, x: SourceAccountDelta) -> Seq<SourceAccountDelta, 0, 256>
+    let r: Result<Seq<SourceAccountDelta, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn append_rel_spec(xs: Seq<RelSpecInput, 0, 256>, x: RelSpecInput) -> Seq<RelSpecInput, 0, 256>
+    let r: Result<Seq<RelSpecInput, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn append_rel_group(xs: Seq<RelGroupOut, 0, 256>, x: RelGroupOut) -> Seq<RelGroupOut, 0, 256>
+    let r: Result<Seq<RelGroupOut, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn put_prior_map(m: Map<Utf8<0, 64>, PriorGroupMeta, 256>, k: Utf8<0, 64>, v: PriorGroupMeta) -> Map<Utf8<0, 64>, PriorGroupMeta, 256>
+    let r: Result<Map<Utf8<0, 64>, PriorGroupMeta, 256>, Unit> = m.put(k, v)
+    match r
+        Ok(nv) -> nv
+        Err(_) -> m
+    end
+end
+
+pure fn put_acct_map(m: Map<Int64, SourceAccountDelta, 256>, k: Int64, v: SourceAccountDelta) -> Map<Int64, SourceAccountDelta, 256>
+    let r: Result<Map<Int64, SourceAccountDelta, 256>, Unit> = m.put(k, v)
+    match r
+        Ok(nv) -> nv
+        Err(_) -> m
+    end
+end
+
+pure fn bump_source_acct(m: Map<Int64, SourceAccountDelta, 256>, sidx: Int64, d_idx: Int64, d_dup: Int64, d_quar: Int64) -> Map<Int64, SourceAccountDelta, 256>
+    let zero: SourceAccountDelta = SourceAccountDelta { source_idx: sidx, indexed: 0i64, duplicates: 0i64, quarantined: 0i64 }
+    let cur: SourceAccountDelta = m.get(sidx).unwrap_or(zero)
+    let next: SourceAccountDelta = SourceAccountDelta {
+        source_idx: sidx,
+        indexed: cur.indexed + d_idx,
+        duplicates: cur.duplicates + d_dup,
+        quarantined: cur.quarantined + d_quar,
+    }
+    put_acct_map(m, sidx, next)
+end
+
+record PageChunkAcc
+    actions: Seq<BoundRecordAction, 0, 256>
+    hw: UInt64
+end
+
+export pure fn bind_and_track_page_chunk(
+    high_water_seq: UInt64,
+    records: Seq<PageRecordMeta, 0, 256>
+) -> PageBatchOut
+    let acc0: PageChunkAcc = PageChunkAcc { actions: [], hw: high_water_seq }
+    let res: PageChunkAcc = fold records init acc0 max_steps 256 |cur, r|
+        let next_hw: UInt64 = if r.seq > cur.hw then r.seq else cur.hw end
+        let open_act: Int8 = if str_eq(r.status, "open") then
+            if r.has_effective_key then 1i8 else 0i8 end
+        else
+            if str_eq(r.status, "closed") || str_eq(r.status, "deleted") then -1i8 else 0i8 end
+        end
+        let act: BoundRecordAction = BoundRecordAction {
+            orig_idx: r.orig_idx,
+            bind_source_id: !r.has_source_id,
+            bind_placement: !r.has_placement,
+            bind_lineage: !r.has_lineage,
+            bind_role: !r.has_role,
+            open_key_action: open_act,
+        }
+        fold_continue(PageChunkAcc { actions: append_bound_act(cur.actions, act), hw: next_hw })
+    end
+    PageBatchOut { actions: res.actions, high_water_seq: res.hw }
+end
+
+pure fn cmp_candidate_priority(a: CandidateMeta, b: CandidateMeta) -> Int8
+    let pa: Int64 = role_precedence_rank(a.role)
+    let pb: Int64 = role_precedence_rank(b.role)
+    if pa > pb then
+        -1i8
+    else
+        if pa < pb then
+            1i8
+        else
+            if !a.lossy && b.lossy then
+                -1i8
+            else
+                if a.lossy && !b.lossy then
+                    1i8
+                else
+                    if a.tie_rank < b.tie_rank then
+                        -1i8
+                    else
+                        if a.tie_rank > b.tie_rank then 1i8 else 0i8 end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn closed_version_conflict(cur_ver: UInt64, prev_ver: UInt64, cur_digest: Utf8<0, 64>, prev_digest: Utf8<0, 64>, cur_status: Utf8<0, 32>, prev_status: Utf8<0, 32>) -> Bool
+    cur_ver <= prev_ver && (!str_eq(cur_digest, prev_digest) || !str_eq(cur_status, prev_status))
+end
+
+record ResolveAcc
+    winners: Seq<Int64, 0, 256>
+    retained: Seq<Utf8<0, 64>, 0, 256>
+    conflicts: Seq<GroupConflictOut, 0, 256>
+    acct: Map<Int64, SourceAccountDelta, 256>
+    indexed_total: Int64
+    duplicates_total: Int64
+    quarantined_total: Int64
+end
+
+record TierPartitionAcc
+    auth: Seq<CandidateMeta, 0, 256>
+    lower: Seq<CandidateMeta, 0, 256>
+end
+
+record ConflictScanAcc
+    has_conflict: Bool
+    plc_seen: Map<Int64, Bool, 256>
+    plc_idxs: Seq<Int64, 0, 256>
+    dig_seen: Set<Utf8<0, 64>, 256>
+    dig_idxs: Seq<Int64, 0, 256>
+end
+
+export pure fn candidate_in_auth_tier(cand_role: Utf8<0, 32>, cand_lossy: Bool, top_role: Utf8<0, 32>, top_lossy: Bool) -> Bool
+    let top_is_auth: Bool = !str_eq(top_role, "export") && !top_lossy
+    if top_is_auth then
+        !str_eq(cand_role, "export") && !cand_lossy
+    else
+        role_precedence_rank(cand_role) == role_precedence_rank(top_role) && cand_lossy == top_lossy
+    end
+end
+
+pure fn flush_candidate_batch(
+    cur: ResolveAcc,
+    gk: Utf8<0, 64>,
+    scan_batch: Seq<CandidateMeta, 0, 256>,
+    prior_map: Map<Utf8<0, 64>, PriorGroupMeta, 256>
+) -> ResolveAcc
+    if scan_batch.len() == 0u64 then
+        cur
+    else
+        let fallback_cand: CandidateMeta = CandidateMeta {
+            orig_idx: -1i64, source_idx: -1i64, group_key: "", version: 0u64, role: "", lossy: false, tie_rank: 0i64, content_digest: "", claim_ref: "", supersedes: "", build: 0i64, verdict: "", status: "",
+        }
+        let fallback_prior: PriorGroupMeta = PriorGroupMeta {
+            group_key: "", prior_idx: -1i64, version: 0u64, content_digest: "", status: "",
+        }
+        let has_prev: Bool = prior_map.has(gk)
+        let prev: PriorGroupMeta = prior_map.get(gk).unwrap_or(fallback_prior)
+        # Check closed-record modification in exact scan order before priority sorting.
+        let closed_hit: (Bool, CandidateMeta) = if has_prev && str_eq(prev.status, "closed") then
+            fold scan_batch init (false, fallback_cand) max_steps 256 |st, c|
+                if st.0 then
+                    fold_break(st)
+                else
+                    if closed_version_conflict(c.version, prev.version, c.content_digest, prev.content_digest, c.status, prev.status) then
+                        fold_break((true, c))
+                    else
+                        fold_continue(st)
+                    end
+                end
+            end
+        else
+            (false, fallback_cand)
+        end
+        if closed_hit.0 then
+            let hit_c: CandidateMeta = closed_hit.1
+            let conf: GroupConflictOut = GroupConflictOut {
+                is_closed_conflict: true,
+                rep_orig_idx: hit_c.orig_idx,
+                prior_idx: prev.prior_idx,
+                placement_source_idxs: [hit_c.source_idx],
+                digest_orig_idxs: [hit_c.orig_idx],
+                reason: "closed record modified without version advance",
+            }
+            let acct2: Map<Int64, SourceAccountDelta, 256> = fold scan_batch init cur.acct max_steps 256 |am, c|
+                fold_continue(bump_source_acct(am, c.source_idx, 0i64, 0i64, 1i64))
+            end
+            ResolveAcc {
+                ..cur,
+                conflicts: append_conflict(cur.conflicts, conf),
+                acct: acct2,
+                quarantined_total: cur.quarantined_total + (scan_batch.len() as Int64),
+            }
+        else
+            let batch: Seq<CandidateMeta, 0, 256> = if scan_batch.len() > 1u64 then scan_batch.sort(cmp_candidate_priority) else scan_batch end
+            let top: CandidateMeta = batch.get(0u64).unwrap_or(fallback_cand)
+            let part0: TierPartitionAcc = TierPartitionAcc { auth: [], lower: [] }
+            let part: TierPartitionAcc = fold batch init part0 max_steps 256 |p, c|
+                if candidate_in_auth_tier(c.role, c.lossy, top.role, top.lossy) then
+                    fold_continue(TierPartitionAcc { auth: append_cand(p.auth, c), lower: p.lower })
+                else
+                    fold_continue(TierPartitionAcc { auth: p.auth, lower: append_cand(p.lower, c) })
+                end
+            end
+            let cscan0: ConflictScanAcc = ConflictScanAcc {
+                has_conflict: false,
+                plc_seen: map_new<Int64, Bool, 256>(),
+                plc_idxs: [],
+                dig_seen: set_new<Utf8<0, 64>, 256>(),
+                dig_idxs: [],
+            }
+            let cscan: ConflictScanAcc = fold part.auth init cscan0 max_steps 256 |cs, c|
+                let diff: Bool = !str_eq(c.content_digest, top.content_digest) || !str_eq(c.claim_ref, top.claim_ref) || !str_eq(c.supersedes, top.supersedes) || c.build != top.build || !str_eq(c.verdict, top.verdict)
+                let add_p: Bool = !cs.plc_seen.has(c.source_idx)
+                let pseen2: Map<Int64, Bool, 256> = if add_p then put_bool_i64(cs.plc_seen, c.source_idx) else cs.plc_seen end
+                let pidxs2: Seq<Int64, 0, 256> = if add_p then append_i64_256(cs.plc_idxs, c.source_idx) else cs.plc_idxs end
+                let add_d: Bool = !cs.dig_seen.has(c.content_digest)
+                let dseen2: Set<Utf8<0, 64>, 256> = if add_d then set_add_64_256(cs.dig_seen, c.content_digest).1 else cs.dig_seen end
+                let didxs2: Seq<Int64, 0, 256> = if add_d then append_i64_256(cs.dig_idxs, c.orig_idx) else cs.dig_idxs end
+                fold_continue(ConflictScanAcc {
+                    has_conflict: cs.has_conflict || diff,
+                    plc_seen: pseen2,
+                    plc_idxs: pidxs2,
+                    dig_seen: dseen2,
+                    dig_idxs: didxs2,
+                })
+            end
+            if cscan.has_conflict then
+                let conf: GroupConflictOut = GroupConflictOut {
+                    is_closed_conflict: false,
+                    rep_orig_idx: top.orig_idx,
+                    prior_idx: -1i64,
+                    placement_source_idxs: cscan.plc_idxs,
+                    digest_orig_idxs: cscan.dig_idxs,
+                    reason: "conflicting record bodies across placements",
+                }
+                let acct2: Map<Int64, SourceAccountDelta, 256> = fold batch init cur.acct max_steps 256 |am, c|
+                    fold_continue(bump_source_acct(am, c.source_idx, 0i64, 0i64, 1i64))
+                end
+                ResolveAcc {
+                    ..cur,
+                    conflicts: append_conflict(cur.conflicts, conf),
+                    acct: acct2,
+                    quarantined_total: cur.quarantined_total + (batch.len() as Int64),
+                }
+            else
+                let acct1: Map<Int64, SourceAccountDelta, 256> = bump_source_acct(cur.acct, top.source_idx, 1i64, 0i64, 0i64)
+                let auth_rest: Seq<CandidateMeta, 0, 256> = if part.auth.len() > 1u64 then part.auth.slice(1u64, part.auth.len()) else [] end
+                let acct2: Map<Int64, SourceAccountDelta, 256> = fold auth_rest init acct1 max_steps 256 |am, dup|
+                    fold_continue(bump_source_acct(am, dup.source_idx, 0i64, 1i64, 0i64))
+                end
+                let acct3: Map<Int64, SourceAccountDelta, 256> = fold part.lower init acct2 max_steps 256 |am, sub|
+                    fold_continue(bump_source_acct(am, sub.source_idx, 0i64, 1i64, 0i64))
+                end
+                let dup_cnt: Int64 = (auth_rest.len() as Int64) + (part.lower.len() as Int64)
+                ResolveAcc {
+                    winners: append_i64_256(cur.winners, top.orig_idx),
+                    retained: append_str64_256(cur.retained, gk),
+                    conflicts: cur.conflicts,
+                    acct: acct3,
+                    indexed_total: cur.indexed_total + 1i64,
+                    duplicates_total: cur.duplicates_total + dup_cnt,
+                    quarantined_total: cur.quarantined_total,
+                }
+            end
+        end
+    end
+end
+
+record GroupSweepAcc
+    active_gk: Utf8<0, 64>
+    batch: Seq<CandidateMeta, 0, 256>
+    res: ResolveAcc
+end
+
+export pure fn resolve_candidate_groups_chunk(
+    grouped_candidates: Seq<CandidateMeta, 0, 256>,
+    priors: Seq<PriorGroupMeta, 0, 256>
+) -> ResolveGroupsOut
+    let prior_map: Map<Utf8<0, 64>, PriorGroupMeta, 256> = fold priors init map_new<Utf8<0, 64>, PriorGroupMeta, 256>() max_steps 256 |m, p|
+        fold_continue(put_prior_map(m, p.group_key, p))
+    end
+    let acc0: ResolveAcc = ResolveAcc {
+        winners: [],
+        retained: [],
+        conflicts: [],
+        acct: map_new<Int64, SourceAccountDelta, 256>(),
+        indexed_total: 0i64,
+        duplicates_total: 0i64,
+        quarantined_total: 0i64,
+    }
+    let sweep0: GroupSweepAcc = GroupSweepAcc { active_gk: "", batch: [], res: acc0 }
+    let sweep: GroupSweepAcc = fold grouped_candidates init sweep0 max_steps 256 |sw, c|
+        if sw.batch.len() == 0u64 then
+            fold_continue(GroupSweepAcc { active_gk: c.group_key, batch: [c], res: sw.res })
+        else
+            if str_eq(c.group_key, sw.active_gk) then
+                fold_continue(GroupSweepAcc { active_gk: sw.active_gk, batch: append_cand(sw.batch, c), res: sw.res })
+            else
+                let flushed: ResolveAcc = flush_candidate_batch(sw.res, sw.active_gk, sw.batch, prior_map)
+                fold_continue(GroupSweepAcc { active_gk: c.group_key, batch: [c], res: flushed })
+            end
+        end
+    end
+    let res: ResolveAcc = flush_candidate_batch(sweep.res, sweep.active_gk, sweep.batch, prior_map)
+    let deltas0: Seq<SourceAccountDelta, 0, 256> = []
+    let deltas: Seq<SourceAccountDelta, 0, 256> = fold res.acct.entries() init deltas0 max_steps 256 |acc, ent|
+        fold_continue(append_acct(acc, ent.1))
+    end
+    ResolveGroupsOut {
+        winner_indices: res.winners,
+        retained_group_keys: res.retained,
+        conflicts: res.conflicts,
+        source_deltas: deltas,
+        indexed_total: res.indexed_total,
+        duplicates_total: res.duplicates_total,
+        quarantined_total: res.quarantined_total,
+    }
+end
+
+export pure fn plan_prior_groups_chunk(priors: Seq<PriorCarryFlags, 0, 256>) -> Seq<Int64, 0, 256>
+    let out0: Seq<Int64, 0, 256> = []
+    fold priors init out0 max_steps 256 |acc, p|
+        if p.in_manifest && !p.revoked && !p.deleted then
+            fold_continue(append_i64_256(acc, p.orig_idx))
+        else
+            fold_continue(acc)
+        end
+    end
+end
+
+export pure fn plan_incremental_carry_chunk(priors: Seq<PriorCarryFlags, 0, 256>) -> Seq<Int64, 0, 256>
+    let out0: Seq<Int64, 0, 256> = []
+    fold priors init out0 max_steps 256 |acc, p|
+        let keep: Bool = p.in_manifest && !p.in_retained && !p.in_updated && !p.deleted && !p.revoked
+        if keep then fold_continue(append_i64_256(acc, p.orig_idx)) else fold_continue(acc) end
+    end
+end
+
+export pure fn filter_correction_indices_chunk(items: Seq<CorrectionFlag, 0, 256>) -> Seq<Int64, 0, 256>
+    let out0: Seq<Int64, 0, 256> = []
+    fold items init out0 max_steps 256 |acc, it|
+        if it.has_claim_ref then fold_continue(append_i64_256(acc, it.orig_idx)) else fold_continue(acc) end
+    end
+end
+
+export pure fn compare_correction_order(a_build: Int64, b_build: Int64, c_claim: Int8, c_id: Int8) -> Int8
+    if a_build < b_build then
+        -1i8
+    else
+        if a_build > b_build then
+            1i8
+        else
+            if c_claim != 0i8 then c_claim else c_id end
+        end
+    end
+end
+
+pure fn cmp_rel_spec(a: RelSpecInput, b: RelSpecInput) -> Int8
+    let cr: Int8 = cmp_str_64(a.rel_id, b.rel_id)
+    if cr != 0i8 then cr else if a.orig_idx < b.orig_idx then -1i8 else if a.orig_idx > b.orig_idx then 1i8 else 0i8 end end end
+end
+
+record RelScanAcc
+    first_idx: Int64
+    ev_set: Set<Utf8<0, 64>, 256>
+    ev_idxs: Seq<Int64, 0, 256>
+end
+
+record RelSweepAcc
+    active_rk: Utf8<0, 64>
+    cur: RelScanAcc
+    out: Seq<RelGroupOut, 0, 256>
+end
+
+pure fn flush_rel_acc(out: Seq<RelGroupOut, 0, 256>, rk: Utf8<0, 64>, cur: RelScanAcc) -> Seq<RelGroupOut, 0, 256>
+    if cur.first_idx < 0i64 then
+        out
+    else
+        append_rel_group(out, RelGroupOut { rel_id: rk, first_spec_idx: cur.first_idx, ev_orig_idxs: cur.ev_idxs })
+    end
+end
+
+export pure fn plan_relationships_chunk(specs: Seq<RelSpecInput, 0, 256>) -> Seq<RelGroupOut, 0, 256>
+    let valids0: Seq<RelSpecInput, 0, 256> = []
+    let valids: Seq<RelSpecInput, 0, 256> = fold specs init valids0 max_steps 256 |acc, sp|
+        if sp.valid then fold_continue(append_rel_spec(acc, sp)) else fold_continue(acc) end
+    end
+    let sorted: Seq<RelSpecInput, 0, 256> = valids.sort(cmp_rel_spec)
+    let empty_r: RelScanAcc = RelScanAcc { first_idx: -1i64, ev_set: set_new<Utf8<0, 64>, 256>(), ev_idxs: [] }
+    let sw0: RelSweepAcc = RelSweepAcc { active_rk: "", cur: empty_r, out: [] }
+    let sw: RelSweepAcc = fold sorted init sw0 max_steps 256 |st, sp|
+        if st.cur.first_idx < 0i64 || str_eq(sp.rel_id, st.active_rk) then
+            let fi: Int64 = if st.cur.first_idx < 0i64 then sp.orig_idx else st.cur.first_idx end
+            let add_e: Bool = !st.cur.ev_set.has(sp.ev_id)
+            let eset2: Set<Utf8<0, 64>, 256> = if add_e then set_add_64_256(st.cur.ev_set, sp.ev_id).1 else st.cur.ev_set end
+            let eidxs2: Seq<Int64, 0, 256> = if add_e then append_i64_256(st.cur.ev_idxs, sp.orig_idx) else st.cur.ev_idxs end
+            fold_continue(RelSweepAcc { active_rk: sp.rel_id, cur: RelScanAcc { first_idx: fi, ev_set: eset2, ev_idxs: eidxs2 }, out: st.out })
+        else
+            let out2: Seq<RelGroupOut, 0, 256> = flush_rel_acc(st.out, st.active_rk, st.cur)
+            let eset1: Set<Utf8<0, 64>, 256> = set_add_64_256(set_new<Utf8<0, 64>, 256>(), sp.ev_id).1
+            fold_continue(RelSweepAcc {
+                active_rk: sp.rel_id,
+                cur: RelScanAcc { first_idx: sp.orig_idx, ev_set: eset1, ev_idxs: [sp.orig_idx] },
+                out: out2,
+            })
+        end
+    end
+    flush_rel_acc(sw.out, sw.active_rk, sw.cur)
+end
+
+pure fn event_time_after(a_has: Bool, a_sec: Int64, a_nsec: Int64, b_has: Bool, b_sec: Int64, b_nsec: Int64) -> Bool
+    if !a_has then
+        false
+    else
+        if !b_has then
+            true
+        else
+            if a_sec > b_sec then
+                true
+            else
+                if a_sec < b_sec then false else a_nsec > b_nsec end
+            end
+        end
+    end
+end
+
+export pure fn init_episode_fold() -> EpisodeFoldState
+    EpisodeFoldState {
+        first_idx: -1i64,
+        closed: true,
+        title_idx: -1i64,
+        has_veto: false,
+        veto_reason_idx: -1i64,
+        latest_build: 0i64,
+        latest_claim_idx: -1i64,
+        last_ev_has: false,
+        last_ev_sec: 0i64,
+        last_ev_nsec: 0i64,
+        last_ev_idx: -1i64,
+        author_set: set_new<Utf8<0, 64>, 256>(),
+        author_idxs: [],
+        author_overflow: false,
+        q_set: set_new<Utf8<0, 64>, 256>(),
+        q_idxs: [],
+        q_overflow: false,
+    }
+end
+
+export pure fn step_episode_chunk(st0: EpisodeFoldState, evs: Seq<EpisodeEvInput, 0, 256>) -> EpisodeFoldState
+    fold evs init st0 max_steps 256 |st, ev|
+        let fi: Int64 = if st.first_idx < 0i64 then ev.orig_idx else st.first_idx end
+        let closed2: Bool = if ev.is_open then false else st.closed end
+        let title2: Int64 = if ev.has_title && st.title_idx < 0i64 then ev.orig_idx else st.title_idx end
+        let veto2: Bool = st.has_veto || ev.veto
+        let vr2: Int64 = if ev.veto && ev.has_veto_reason then ev.orig_idx else st.veto_reason_idx end
+        let new_build: Bool = ev.build > st.latest_build && ev.has_claim_ref
+        let lb2: Int64 = if new_build then ev.build else st.latest_build end
+        let lc2: Int64 = if new_build then ev.orig_idx else st.latest_claim_idx end
+        let newer_ev: Bool = event_time_after(ev.has_event_time, ev.event_sec, ev.event_nsec, st.last_ev_has, st.last_ev_sec, st.last_ev_nsec)
+        let leh2: Bool = if newer_ev then true else st.last_ev_has end
+        let les2: Int64 = if newer_ev then ev.event_sec else st.last_ev_sec end
+        let len2: Int64 = if newer_ev then ev.event_nsec else st.last_ev_nsec end
+        let lei2: Int64 = if newer_ev then ev.orig_idx else st.last_ev_idx end
+        let need_a: Bool = !st.author_overflow && !st.author_set.has(ev.author_hash)
+        let a_add: (Bool, Set<Utf8<0, 64>, 256>) = if need_a then set_add_64_256(st.author_set, ev.author_hash) else (true, st.author_set) end
+        let a_ovf: Bool = st.author_overflow || (need_a && !a_add.0)
+        let a_idxs: Seq<Int64, 0, 256> = if need_a && a_add.0 then append_i64_256(st.author_idxs, ev.orig_idx) else st.author_idxs end
+        let need_q: Bool = !st.q_overflow && !str_eq(ev.question_hash, "") && !st.q_set.has(ev.question_hash)
+        let q_add: (Bool, Set<Utf8<0, 64>, 256>) = if need_q then set_add_64_256(st.q_set, ev.question_hash) else (true, st.q_set) end
+        let q_ovf: Bool = st.q_overflow || (need_q && !q_add.0)
+        let q_idxs: Seq<Int64, 0, 256> = if need_q && q_add.0 then append_i64_256(st.q_idxs, ev.orig_idx) else st.q_idxs end
+        fold_continue(EpisodeFoldState {
+            first_idx: fi,
+            closed: closed2,
+            title_idx: title2,
+            has_veto: veto2,
+            veto_reason_idx: vr2,
+            latest_build: lb2,
+            latest_claim_idx: lc2,
+            last_ev_has: leh2,
+            last_ev_sec: les2,
+            last_ev_nsec: len2,
+            last_ev_idx: lei2,
+            author_set: a_add.1,
+            author_idxs: a_idxs,
+            author_overflow: a_ovf,
+            q_set: q_add.1,
+            q_idxs: q_idxs,
+            q_overflow: q_ovf,
+        })
+    end
+end
+
+export pure fn spec_builder_pipeline_ok() -> Bool
+    let m_cmp: Int8 = compare_manifest_entry(0i8, -1i8)
+    let ps: Int64 = resolve_effective_page_size(0i64, 64i64, 16i64)
+    let stp: PageStepVerdict = eval_page_step(false, false, false, true, true, 10i64, 10i64)
+    let pb: PageBatchOut = bind_and_track_page_chunk(2u64, [
+        PageRecordMeta { orig_idx: 0i64, has_source_id: false, has_placement: false, has_lineage: false, has_role: false, has_effective_key: true, seq: 5u64, status: "open" },
+        PageRecordMeta { orig_idx: 1i64, has_source_id: true, has_placement: true, has_lineage: true, has_role: true, has_effective_key: true, seq: 3u64, status: "closed" },
+    ])
+    let c_exp: CandidateMeta = CandidateMeta { orig_idx: 1i64, source_idx: 1i64, group_key: "g1", version: 1u64, role: "export", lossy: true, tie_rank: 1i64, content_digest: "d2", claim_ref: "c1", supersedes: "", build: 1i64, verdict: "", status: "closed" }
+    let c_pri: CandidateMeta = CandidateMeta { orig_idx: 0i64, source_idx: 0i64, group_key: "g1", version: 1u64, role: "primary", lossy: false, tie_rank: 0i64, content_digest: "d1", claim_ref: "c1", supersedes: "", build: 1i64, verdict: "", status: "closed" }
+    let rg: ResolveGroupsOut = resolve_candidate_groups_chunk([c_exp, c_pri], [])
+    let rg_closed: ResolveGroupsOut = resolve_candidate_groups_chunk([c_exp, c_pri], [
+        PriorGroupMeta { group_key: "g1", prior_idx: 9i64, version: 1u64, content_digest: "d0", status: "closed" },
+    ])
+    let pflags: Seq<PriorCarryFlags, 0, 256> = [
+        PriorCarryFlags { orig_idx: 0i64, in_manifest: true, in_retained: false, in_updated: false, deleted: false, revoked: false },
+        PriorCarryFlags { orig_idx: 1i64, in_manifest: true, in_retained: true, in_updated: true, deleted: false, revoked: false },
+    ]
+    let pgroups: Seq<Int64, 0, 256> = plan_prior_groups_chunk(pflags)
+    let cf: Seq<Int64, 0, 256> = plan_incremental_carry_chunk(pflags)
+    let corr: Seq<Int64, 0, 256> = filter_correction_indices_chunk([CorrectionFlag { orig_idx: 3i64, has_claim_ref: true }, CorrectionFlag { orig_idx: 4i64, has_claim_ref: false }])
+    let rels: Seq<RelGroupOut, 0, 256> = plan_relationships_chunk([
+        RelSpecInput { orig_idx: 0i64, rel_id: "r1", ev_id: "e1", valid: true },
+        RelSpecInput { orig_idx: 1i64, rel_id: "r1", ev_id: "e1", valid: true },
+        RelSpecInput { orig_idx: 2i64, rel_id: "r1", ev_id: "e2", valid: true },
+    ])
+    let ep: EpisodeFoldState = step_episode_chunk(init_episode_fold(), [
+        EpisodeEvInput { orig_idx: 0i64, author_hash: "a1", question_hash: "q1", is_open: false, has_title: true, veto: false, has_veto_reason: false, build: 1i64, has_claim_ref: true, event_sec: 100i64, event_nsec: 0i64, has_event_time: true },
+        EpisodeEvInput { orig_idx: 1i64, author_hash: "a1", question_hash: "q1", is_open: true, has_title: false, veto: true, has_veto_reason: true, build: 2i64, has_claim_ref: true, event_sec: 200i64, event_nsec: 0i64, has_event_time: true },
+    ])
+    let ok_m: Bool = m_cmp == -1i8 && ps == 16i64 && str_eq(stp.action, "non_advancing") && role_precedence_rank("primary") == 4i64 && role_precedence_rank("export") == 1i64 && candidate_in_auth_tier("replica", false, "primary", false) && !candidate_in_auth_tier("export", true, "primary", false) && !candidate_in_auth_tier("replica", false, "export", false) && candidate_in_auth_tier("export", false, "export", false)
+    let ok_p: Bool = pb.high_water_seq == 5u64 && pb.actions.len() == 2u64
+    let ok_g: Bool = rg.indexed_total == 1i64 && rg.duplicates_total == 1i64 && rg.winner_indices.get(0u64).unwrap_or(-1i64) == 0i64
+    let ok_c: Bool = rg_closed.conflicts.len() == 1u64 && rg_closed.conflicts.get(0u64).unwrap_or(GroupConflictOut { is_closed_conflict: false, rep_orig_idx: -1i64, prior_idx: -1i64, placement_source_idxs: [], digest_orig_idxs: [], reason: "" }).rep_orig_idx == 1i64
+    let ok_d: Bool = pgroups.len() == 2u64 && cf.len() == 1u64 && corr.len() == 1u64 && compare_correction_order(1i64, 2i64, 0i8, 0i8) == -1i8 && rels.len() == 1u64 && !ep.closed && ep.has_veto && ep.author_idxs.len() == 1u64 && ep.q_idxs.len() == 1u64
+    ok_m && ok_p && ok_g && ok_c && ok_d
+end
+
+export pure fn spec_page_size_bounded(opts_ps: Int64) -> Bool
+    let got: Int64 = resolve_effective_page_size(opts_ps, 64i64, 32i64)
+    got > 0i64 && got <= 32i64
+end

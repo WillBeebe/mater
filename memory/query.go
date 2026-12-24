@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/WillBeebe/mater/memory/internal/farimemory"
+	"github.com/WillBeebe/mater/memory/internal/fariquery"
 )
 
 // StaticSource is a deterministic, in-memory PagedSource supporting mutable open rows
@@ -22,52 +23,26 @@ type StaticSource struct {
 	err         error
 	records     []SourceRecord
 	byKey       map[string]int
-	cursorMatch bool // only emit <= HighWaterSeq rows if present in cursor.OpenKeys
+	cursorMatch bool
 }
 
 // NewStaticSource creates an in-memory PagedSource pre-populated with records.
 func NewStaticSource(records ...SourceRecord) *StaticSource {
-	s := &StaticSource{
-		schema:      "static/v1",
-		boundary:    "snapshot-0",
-		byKey:       make(map[string]int),
-		cursorMatch: true,
-	}
+	s := &StaticSource{schema: "static/v1", boundary: "snapshot-0", byKey: make(map[string]int), cursorMatch: true}
 	s.AddOrUpdate(records...)
 	return s
 }
 
-// SetMissing controls whether ReadPage reports SourceMissing.
-func (s *StaticSource) SetMissing(missing bool) {
+func (s *StaticSource) SetMissing(missing bool)    { s.mu.Lock(); s.missing = missing; s.mu.Unlock() }
+func (s *StaticSource) SetInaccessible(inacc bool) { s.mu.Lock(); s.inaccess = inacc; s.mu.Unlock() }
+func (s *StaticSource) SetError(err error)         { s.mu.Lock(); s.err = err; s.mu.Unlock() }
+func (s *StaticSource) SetBoundary(boundary, sc string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.missing = missing
-}
-
-// SetInaccessible controls whether ReadPage reports Inaccessible.
-func (s *StaticSource) SetInaccessible(inaccessible bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.inaccess = inaccessible
-}
-
-// SetError injects a read error returned by ReadPage.
-func (s *StaticSource) SetError(err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.err = err
-}
-
-// SetBoundary sets the read boundary and schema metadata reported on pages.
-func (s *StaticSource) SetBoundary(boundary, schema string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.boundary = boundary
-	s.schema = schema
+	s.boundary, s.schema = boundary, sc
+	s.mu.Unlock()
 }
 
 // AddOrUpdate appends new records or replaces existing ones matching RecordKey.
-// Replacing an earlier row preserves its Seq so late-closure tests can close rows below cursor.
 func (s *StaticSource) AddOrUpdate(records ...SourceRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -84,114 +59,128 @@ func (s *StaticSource) AddOrUpdate(records ...SourceRecord) {
 	}
 }
 
-// ReadPage implements PagedSource. When priorCursor.HighWaterSeq > 0, it emits
-// both rows with Seq > HighWaterSeq and open rows below cursor listed in OpenKeys.
+// ReadPage implements PagedSource without corpus or key-length caps.
 func (s *StaticSource) ReadPage(ctx context.Context, _ SourceEntry, priorCursor PageCursor, offset int, pageSize int) (SourcePage, error) {
 	if err := ctx.Err(); err != nil {
 		return SourcePage{}, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	if s.err != nil {
+	meta, err := fariquery.TryEvalStaticReadMeta(s.err != nil, s.missing, s.inaccess, int64(pageSize), defaultPageSize)
+	if err != nil {
+		return SourcePage{}, err
+	}
+	switch meta.Status {
+	case "error":
 		return SourcePage{}, s.err
-	}
-	if s.missing {
+	case "missing":
 		return SourcePage{SourceMissing: true}, nil
-	}
-	if s.inaccess {
+	case "inaccessible":
 		return SourcePage{Inaccessible: true}, nil
 	}
-	if pageSize <= 0 {
-		pageSize = defaultPageSize
-	}
-
 	openSet := make(map[string]struct{}, len(priorCursor.OpenKeys))
 	for _, k := range priorCursor.OpenKeys {
 		openSet[k] = struct{}{}
 	}
-
 	var matched []SourceRecord
-	for _, r := range s.records {
-		rk := effectiveRecordKey(r)
-		if priorCursor.HighWaterSeq == 0 || r.Seq > priorCursor.HighWaterSeq {
-			matched = append(matched, r)
-			continue
+	for start := 0; start < len(s.records); start += fariChunkSize {
+		end := min(start+fariChunkSize, len(s.records))
+		chunk := make([]fariquery.StaticRecordMeta, end-start)
+		for i, r := range s.records[start:end] {
+			_, inOpen := openSet[effectiveRecordKey(r)]
+			chunk[i] = fariquery.StaticRecordMeta{OrigIdx: int64(start + i), Seq: r.Seq, InOpenSet: inOpen}
 		}
-		if _, isOpen := openSet[rk]; isOpen && s.cursorMatch {
-			matched = append(matched, r)
+		idxs, ferr := fariquery.TryFilterStaticRecordsChunk(chunk, priorCursor.HighWaterSeq, s.cursorMatch)
+		if ferr != nil {
+			return SourcePage{}, ferr
+		}
+		for _, idx := range idxs {
+			matched = append(matched, s.records[idx])
 		}
 	}
-
-	// Deterministic snapshot order by Seq, RecordKey.
 	sort.Slice(matched, func(i, j int) bool {
-		if matched[i].Seq != matched[j].Seq {
-			return matched[i].Seq < matched[j].Seq
-		}
-		return matched[i].RecordKey < matched[j].RecordKey
+		c, cerr := fariquery.TryCompareStaticRecord(matched[i].Seq, matched[j].Seq, cmpStr(matched[i].RecordKey, matched[j].RecordKey))
+		return cerr == nil && c < 0
 	})
-
-	if offset >= len(matched) {
-		return SourcePage{
-			ReadBoundary: s.boundary,
-			Schema:       s.schema,
-			NextOffset:   len(matched),
-			HasMore:      false,
-		}, nil
+	win, werr := fariquery.TryComputePageWindow(int64(len(matched)), int64(offset), meta.EffPageSize)
+	if werr != nil {
+		return SourcePage{}, werr
 	}
-	end := min(len(matched), offset+pageSize)
-	batch := slices.Clone(matched[offset:end])
 	return SourcePage{
-		Records:      batch,
-		NextOffset:   end,
-		HasMore:      end < len(matched),
-		ReadBoundary: s.boundary,
-		Schema:       s.schema,
+		Records: slices.Clone(matched[win.StartIdx:win.EndIdx]), NextOffset: int(win.NextOffset),
+		HasMore: win.HasMore, ReadBoundary: s.boundary, Schema: s.schema,
 	}, nil
 }
 
-func audienceScopeMatches(ev Evidence, a Audience) bool {
-	ok, err := farimemory.TryAudienceScopeMatches(farimemory.ScopeView{
-		Tenant:       ev.Tenant,
-		Subject:      ev.Subject,
-		Principal:    ev.Principal,
-		Conversation: ev.Conversation,
-		Purpose:      ev.Purpose,
-		Task:         ev.Task,
-	}, toFariAudience(a))
-	return err == nil && ok
+func labelChunks(labels []string) [][]string {
+	if len(labels) <= 128 {
+		return [][]string{fariKeys(labels)}
+	}
+	var out [][]string
+	for i := 0; i < len(labels); i += 128 {
+		out = append(out, fariKeys(labels[i:min(i+128, len(labels))]))
+	}
+	return out
 }
 
-func audienceRevoked(a Audience, revs []Revocation) bool {
-	ok, err := farimemory.TryAudienceRevoked(toFariAudience(a), toFariRevocations(revs))
-	return err != nil || ok
+func audienceRevokedChunked(a Audience, revs []Revocation) bool {
+	fa := toFariAudience(a)
+	for start := 0; start < len(revs); start += fariChunkSize {
+		if ok, err := farimemory.TryAudienceRevokedChunk(fa, toFariRevocations(revs[start:min(start+fariChunkSize, len(revs))])); err != nil || ok {
+			return true
+		}
+	}
+	return false
 }
 
 func recordMatchesRevocations(ev Evidence, revs []Revocation) bool {
 	if len(revs) == 0 {
 		return false
 	}
-	ok, err := farimemory.TryRecordMatchesRevocations(farimemory.EvidenceRevView{
-		Id:           ev.ID,
-		Tenant:       ev.Tenant,
-		Subject:      ev.Subject,
-		Principal:    ev.Principal,
-		Conversation: ev.Conversation,
-		Purpose:      ev.Purpose,
-		SourceId:     ev.SourceID,
-		RecordKey:    ev.RecordKey,
-		AccessLabels: ev.AccessLabels,
-	}, toFariRevocations(revs))
-	return err != nil || ok
+	lChunks := labelChunks(ev.AccessLabels)
+	for rStart := 0; rStart < len(revs); rStart += fariChunkSize {
+		rChunk := toFariRevocations(revs[rStart:min(rStart+fariChunkSize, len(revs))])
+		for _, lc := range lChunks {
+			if ok, err := farimemory.TryRecordMatchesRevocations(farimemory.EvidenceRevView{
+				Id: fariKey(ev.ID), Tenant: fariKey(ev.Tenant), Subject: fariKey(ev.Subject),
+				Principal: fariKey(ev.Principal), Conversation: fariKey(ev.Conversation), Purpose: fariKey(ev.Purpose),
+				SourceId: fariKey(ev.SourceID), RecordKey: fariKey(ev.RecordKey), AccessLabels: lc,
+			}, rChunk); err != nil || ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func summaryMatchesRevocation(sum DerivedSummary, r Revocation) bool {
-	ok, err := farimemory.TrySummaryMatchesRevocation(toFariSummaryView(sum), toFariRevocation(r))
+	ok, err := farimemory.TrySummaryMatchesRevocation(toFariSummaryViewForRev(sum, r), toFariRevocation(r))
 	return err != nil || ok
 }
 
+func summaryMatchesRevocationsChunked(sum DerivedSummary, revs []Revocation) bool {
+	if len(revs) == 0 {
+		return false
+	}
+	if len(sum.SourceIDs) <= 256 && len(sum.RecordKeys) <= 256 && len(sum.EvidenceIDs) <= 256 && len(sum.AccessLabels) <= 256 {
+		sv := toFariSummaryView(sum)
+		for start := 0; start < len(revs); start += fariChunkSize {
+			if ok, err := farimemory.TrySummaryMatchesRevocationsChunk(sv, toFariRevocations(revs[start:min(start+fariChunkSize, len(revs))])); err != nil || ok {
+				return true
+			}
+		}
+		return false
+	}
+	for _, r := range revs {
+		if summaryMatchesRevocation(sum, r) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateRevocation(tenant, subject string, rev Revocation) error {
-	res, err := farimemory.TryValidateRevocation(tenant, subject, toFariRevocation(rev))
+	res, err := farimemory.TryValidateRevocation(fariKey(tenant), fariKey(subject), toFariRevocation(rev))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrAudienceMismatch, err)
 	}
@@ -205,31 +194,123 @@ func validateRevocation(tenant, subject string, rev Revocation) error {
 	}
 }
 
-func filterGenerationRevocations(gen *Generation, revs []Revocation) {
-	if gen == nil || len(revs) == 0 {
-		return
+func toQueryAudience(a Audience) fariquery.AudienceInput {
+	return fariquery.AudienceInput{
+		Tenant: fariKey(a.Tenant), Subject: fariKey(a.Subject), Principal: fariKey(a.Principal),
+		Conversation: fariKey(a.Conversation), Purpose: fariKey(a.Purpose), Task: fariKey(a.Task),
 	}
-	var keptEv []Evidence
-	keptIDs := make(map[string]struct{}, len(gen.Evidence))
-	for _, ev := range gen.Evidence {
-		if recordMatchesRevocations(ev, revs) {
-			continue
-		}
-		keptEv = append(keptEv, ev)
-		keptIDs[ev.ID] = struct{}{}
-	}
-	if len(keptEv) == len(gen.Evidence) {
-		return
-	}
-	gen.Evidence = keptEv
-	gen.Corrections = buildCorrections(keptEv)
+}
 
+func toQueryRevs(revs []Revocation) []fariquery.RevocationInput {
+	if len(revs) == 0 {
+		return nil
+	}
+	out := make([]fariquery.RevocationInput, len(revs))
+	for i, r := range revs {
+		out[i] = fariquery.RevocationInput{
+			Tenant: fariKey(r.Tenant), Subject: fariKey(r.Subject), Principal: fariKey(r.Principal),
+			Conversation: fariKey(r.Conversation), Purpose: fariKey(r.Purpose), SourceId: fariKey(r.SourceID),
+			RecordKey: fariKey(r.RecordKey), EvidenceId: fariKey(r.EvidenceID), AccessLabel: fariKey(r.AccessLabel),
+		}
+	}
+	return out
+}
+
+func toQueryRevEv(origIdx int, ev Evidence, labels []string) fariquery.RevFilterEvInput {
+	return fariquery.RevFilterEvInput{
+		OrigIdx: int64(origIdx), Id: fariKey(ev.ID), Tenant: fariKey(ev.Tenant), Subject: fariKey(ev.Subject),
+		Principal: fariKey(ev.Principal), Conversation: fariKey(ev.Conversation), Purpose: fariKey(ev.Purpose),
+		SourceId: fariKey(ev.SourceID), RecordKey: fariKey(ev.RecordKey), AccessLabels: labels,
+	}
+}
+
+func filterEvIndicesByRevocations(evs []Evidence, active []int, revs []Revocation) ([]int, map[string]struct{}) {
+	qRevs, revokedIDs := toQueryRevs(revs), make(map[string]struct{})
+	for rStart := 0; rStart < len(qRevs); rStart += fariChunkSize {
+		rEnd := min(rStart+fariChunkSize, len(qRevs))
+		revChunk, rawRevChunk := qRevs[rStart:rEnd], revs[rStart:rEnd]
+		nextActive := make([]int, 0, len(active))
+		for eStart := 0; eStart < len(active); eStart += fariChunkSize {
+			var evChunk []fariquery.RevFilterEvInput
+			for _, orig := range active[eStart:min(eStart+fariChunkSize, len(active))] {
+				ev := evs[orig]
+				if len(ev.AccessLabels) > 128 {
+					if recordMatchesRevocations(ev, rawRevChunk) {
+						revokedIDs[ev.ID] = struct{}{}
+					} else {
+						nextActive = append(nextActive, orig)
+					}
+					continue
+				}
+				evChunk = append(evChunk, toQueryRevEv(orig, ev, fariKeys(ev.AccessLabels)))
+			}
+			if len(evChunk) == 0 {
+				continue
+			}
+			out, err := fariquery.TryFilterEvRevocationsChunk(evChunk, revChunk)
+			if err != nil {
+				for _, item := range evChunk {
+					orig := int(item.OrigIdx)
+					if recordMatchesRevocations(evs[orig], rawRevChunk) {
+						revokedIDs[evs[orig].ID] = struct{}{}
+					} else {
+						nextActive = append(nextActive, orig)
+					}
+				}
+				continue
+			}
+			for _, idx := range out.KeptIndices {
+				nextActive = append(nextActive, int(idx))
+			}
+			for _, idx := range out.RevokedIndices {
+				revokedIDs[evs[idx].ID] = struct{}{}
+			}
+		}
+		active = nextActive
+	}
+	return active, revokedIDs
+}
+
+func seqIndices(n int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = i
+	}
+	return out
+}
+
+func filterGenerationRevocations(gen *Generation, revs []Revocation) error {
+	if gen == nil || len(revs) == 0 {
+		return nil
+	}
+	active, revokedIDs := filterEvIndicesByRevocations(gen.Evidence, seqIndices(len(gen.Evidence)), revs)
+	if len(revokedIDs) == 0 {
+		return nil
+	}
+	keptEv := make([]Evidence, len(active))
+	for i, orig := range active {
+		keptEv[i] = gen.Evidence[orig]
+	}
+	corrs, err := buildCorrections(keptEv)
+	if err != nil {
+		return err
+	}
 	var keptRels []Relationship
 	for _, rel := range gen.Relationships {
 		var survivors []string
-		for _, eid := range rel.EvidenceIDs {
-			if _, ok := keptIDs[eid]; ok {
-				survivors = append(survivors, eid)
+		for start := 0; start < len(rel.EvidenceIDs); start += fariChunkSize {
+			end := min(start+fariChunkSize, len(rel.EvidenceIDs))
+			flags := make([]fariquery.RelEvFlag, end-start)
+			for j, eid := range rel.EvidenceIDs[start:end] {
+				_, isRev := revokedIDs[eid]
+				flags[j] = fariquery.RelEvFlag{OrigIdx: int64(start + j), Revoked: isRev}
+			}
+			idxs, rerr := fariquery.TryFilterRelEvChunk(flags)
+			if rerr != nil {
+				return rerr
+			}
+			for _, idx := range idxs {
+				survivors = append(survivors, rel.EvidenceIDs[idx])
 			}
 		}
 		if len(survivors) > 0 {
@@ -237,246 +318,228 @@ func filterGenerationRevocations(gen *Generation, revs []Revocation) {
 			keptRels = append(keptRels, rel)
 		}
 	}
-	gen.Relationships = keptRels
-	gen.Episodes = buildEpisodes(keptEv, gen.Corrections)
+	eps, err := buildEpisodes(keptEv, corrs)
+	if err != nil {
+		return err
+	}
+	gen.Evidence, gen.Corrections, gen.Relationships, gen.Episodes = keptEv, corrs, keptRels, eps
 	gen.Report.CorpusSize = len(keptEv)
+	return nil
 }
 
-func matchReceipt(rec Receipt, a Audience, headClaim string) bool {
-	ok, err := farimemory.TryMatchReceipt(farimemory.ReceiptInput{
-		ReceiptRef: rec.Ref,
-		ReceiptFor: rec.For,
-		Task:       rec.Task,
-		Purpose:    rec.Purpose,
-	}, toFariAudience(a), headClaim)
-	return err == nil && ok
+func attributedExcerptFrom(ev Evidence) AttributedExcerpt {
+	return AttributedExcerpt{
+		EvidenceID: ev.ID, RecordKey: ev.RecordKey, Author: ev.Author, Attribution: ev.Attribution,
+		Body: ev.Body, Build: ev.Build, ClaimRef: ev.ClaimRef, Veto: ev.Veto, VetoReason: ev.VetoReason,
+	}
 }
 
-func synthesizeFirstWake(
-	gen Generation,
-	ledger Ledger,
-	hasLedger bool,
-	a Audience,
-	revs []Revocation,
-	opts FirstWakeOptions,
-) (FirstWakeReading, error) {
-	lres, lerr := farimemory.TryValidateLedger(hasLedger, ledger.Checkpoint, ledger.Acceptance.Ref, ledger.Review.Ref)
-	if lerr != nil {
-		return FirstWakeReading{}, fmt.Errorf("%w: %v", ErrInvalidLedger, lerr)
+func formatVetoMsg(ev Evidence) string {
+	if ev.VetoReason != "" {
+		return ev.VetoReason
 	}
-	if !lres.Ok {
-		if lres.Code == "receipt_collision" {
-			return FirstWakeReading{}, fmt.Errorf("%w: delivery receipt cannot count as review", ErrInvalidReceipt)
-		}
-		return FirstWakeReading{}, fmt.Errorf("%w: missing live ledger checkpoint", ErrInvalidLedger)
-	}
-	if audienceRevoked(a, revs) {
-		return FirstWakeReading{}, ErrRevoked
-	}
+	return fmt.Sprintf("veto by %s (%s): %s", ev.Author, ev.RecordKey, ev.Body)
+}
 
-	var scoped []Evidence
-	for _, ev := range gen.Evidence {
-		if audienceScopeMatches(ev, a) && !recordMatchesRevocations(ev, revs) {
-			scoped = append(scoped, ev)
-		}
+func collectWakeIdx(dst *[]int, xs []int64) {
+	for _, idx := range xs {
+		*dst = append(*dst, int(idx))
 	}
+}
 
-	// Separate claims into ordered correction chain if present; verify linear chain without forks/gaps/cycles.
-	var claimNodes []Evidence
-	var nonClaimExcerpts []AttributedExcerpt
-	var disagreement []AttributedExcerpt
-	var vetoes []string
-	var openQuestions []string
-	vetoSet := make(map[string]struct{})
-	qSet := make(map[string]struct{})
+func collectUniqueSorted(xs []int, overflow bool, evs []Evidence, get func(Evidence) string) []string {
+	if len(xs) == 0 {
+		return nil
+	}
+	out := make([]string, len(xs))
+	for i, idx := range xs {
+		out[i] = get(evs[idx])
+	}
+	sort.Strings(out)
+	if overflow {
+		out = slices.Compact(out)
+	}
+	return out
+}
 
-	for _, ev := range scoped {
-		if ev.Veto {
-			vmsg := ev.VetoReason
-			if vmsg == "" {
-				vmsg = fmt.Sprintf("veto by %s (%s): %s", ev.Author, ev.RecordKey, ev.Body)
-			}
-			if _, ok := vetoSet[vmsg]; !ok {
-				vetoSet[vmsg] = struct{}{}
-				vetoes = append(vetoes, vmsg)
-			}
+func synthesizeFirstWake(gen Generation, ledger Ledger, hasLedger bool, a Audience, revs []Revocation, opts FirstWakeOptions) (FirstWakeReading, error) {
+	hdr, err := fariquery.TryCheckWakeHeader(hasLedger, fariKey(ledger.Checkpoint), fariKey(ledger.Acceptance.Ref), fariKey(ledger.Review.Ref))
+	if err != nil {
+		return FirstWakeReading{}, fmt.Errorf("%w: %v", ErrIncompleteHistory, err)
+	}
+	if !hdr.Ok {
+		if hdr.ErrorKind == "receipt_collision" {
+			return FirstWakeReading{}, fmt.Errorf("%w: %s", ErrInvalidReceipt, hdr.ErrorMsg)
 		}
-		if ev.OpenQuestion != "" {
-			if _, ok := qSet[ev.OpenQuestion]; !ok {
-				qSet[ev.OpenQuestion] = struct{}{}
-				openQuestions = append(openQuestions, ev.OpenQuestion)
-			}
-		}
-		ex := AttributedExcerpt{
-			EvidenceID:  ev.ID,
-			RecordKey:   ev.RecordKey,
-			Author:      ev.Author,
-			Attribution: ev.Attribution,
-			Body:        ev.Body,
-			Build:       ev.Build,
-			ClaimRef:    ev.ClaimRef,
-			Veto:        ev.Veto,
-			VetoReason:  ev.VetoReason,
-		}
-		if ev.ClaimRef != "" {
-			claimNodes = append(claimNodes, ev)
-		} else {
-			if ev.Verdict == "disputed" || ev.Verdict == "disagree" {
-				disagreement = append(disagreement, ex)
-			} else {
-				nonClaimExcerpts = append(nonClaimExcerpts, ex)
-			}
+		return FirstWakeReading{}, fmt.Errorf("%w: %s", ErrInvalidLedger, hdr.ErrorMsg)
+	}
+	qAud, qRevs := toQueryAudience(a), toQueryRevs(revs)
+	for rStart := 0; rStart < len(qRevs); rStart += fariChunkSize {
+		if revoked, rerr := fariquery.TryWakeAudienceRevokedChunk(qAud, qRevs[rStart:min(rStart+fariChunkSize, len(qRevs))]); rerr != nil || revoked {
+			return FirstWakeReading{}, ErrRevoked
 		}
 	}
-
-	sort.Slice(claimNodes, func(i, j int) bool {
-		if claimNodes[i].Build != claimNodes[j].Build {
-			return claimNodes[i].Build < claimNodes[j].Build
-		}
-		if claimNodes[i].Seq != claimNodes[j].Seq {
-			return claimNodes[i].Seq < claimNodes[j].Seq
-		}
-		return claimNodes[i].ClaimRef < claimNodes[j].ClaimRef
-	})
-
-	var headClaim Evidence
-	var corrections []Correction
-	if len(claimNodes) > 0 {
-		inputs := make([]farimemory.ClaimNodeInput, len(claimNodes))
-		for i, node := range claimNodes {
-			inputs[i] = farimemory.ClaimNodeInput{
-				ClaimRef:   node.ClaimRef,
-				Supersedes: node.Supersedes,
-				Author:     node.Author,
-				Build:      int64(node.Build),
+	active, inlineRevs := seqIndices(len(gen.Evidence)), qRevs
+	if len(qRevs) > fariChunkSize {
+		active, _ = filterEvIndicesByRevocations(gen.Evidence, active, revs)
+		inlineRevs = nil
+	}
+	dedup, err := fariquery.TryInitWakeDedup()
+	if err != nil {
+		return FirstWakeReading{}, fmt.Errorf("%w: %v", ErrIncompleteHistory, err)
+	}
+	var claimIdxs, disIdxs, exIdxs, vetoIdxs, qIdxs []int
+	for start := 0; start < len(active); start += fariChunkSize {
+		var chunk []fariquery.WakeEvClassifyInput
+		for _, orig := range active[start:min(start+fariChunkSize, len(active))] {
+			ev, labels := gen.Evidence[orig], fariKeys(gen.Evidence[orig].AccessLabels)
+			if len(ev.AccessLabels) > 128 {
+				if len(inlineRevs) > 0 && recordMatchesRevocations(ev, revs) {
+					continue
+				}
+				labels = nil
 			}
+			vHash := ""
+			if ev.Veto {
+				vHash = fariKey(formatVetoMsg(ev))
+			}
+			chunk = append(chunk, fariquery.WakeEvClassifyInput{
+				Ev: toQueryRevEv(orig, ev, labels), Task: fariKey(ev.Task), HasClaimRef: ev.ClaimRef != "",
+				Verdict: clampEnum(ev.Verdict), Veto: ev.Veto, VetoMsgHash: vHash, QuestionHash: fariKey(ev.OpenQuestion),
+			})
 		}
-		cv, cerr := farimemory.TryValidateCorrectionChain(inputs)
+		if len(chunk) == 0 {
+			continue
+		}
+		out, cerr := fariquery.TryClassifyWakeChunk(chunk, qAud, inlineRevs, dedup)
 		if cerr != nil {
 			return FirstWakeReading{}, fmt.Errorf("%w: %v", ErrIncompleteHistory, cerr)
 		}
-		if !cv.Ok {
-			return FirstWakeReading{}, fmt.Errorf("%w: %s", ErrIncompleteHistory, cv.Message)
+		dedup = out.Dedup
+		collectWakeIdx(&claimIdxs, out.ClaimIndices)
+		collectWakeIdx(&disIdxs, out.DisagreementIndices)
+		collectWakeIdx(&exIdxs, out.ExcerptIndices)
+		collectWakeIdx(&vetoIdxs, out.VetoIndices)
+		collectWakeIdx(&qIdxs, out.QuestionIndices)
+	}
+
+	sort.Slice(claimIdxs, func(i, j int) bool {
+		aEv, bEv := gen.Evidence[claimIdxs[i]], gen.Evidence[claimIdxs[j]]
+		c, cerr := fariquery.TryCompareClaimNodeOrder(int64(aEv.Build), int64(bEv.Build), aEv.Seq, bEv.Seq, cmpStr(aEv.ClaimRef, bEv.ClaimRef))
+		return cerr == nil && c < 0
+	})
+	var headClaim Evidence
+	var corrections []Correction
+	if len(claimIdxs) > 0 {
+		seenClaims, prevClaimH := make(map[string]struct{}, len(claimIdxs)), ""
+		for start := 0; start < len(claimIdxs); start += fariChunkSize {
+			end := min(start+fariChunkSize, len(claimIdxs))
+			steps := make([]fariquery.ClaimChainStepInput, end-start)
+			for i, idx := range claimIdxs[start:end] {
+				node := gen.Evidence[idx]
+				_, dup := seenClaims[node.ClaimRef]
+				steps[i] = fariquery.ClaimChainStepInput{
+					ClaimRef: fariKey(node.ClaimRef), Supersedes: fariKey(node.Supersedes),
+					HasAuthor: node.Author != "", Build: int64(node.Build), DupSeen: dup,
+				}
+			}
+			cc, cerr := fariquery.TryValidateClaimChainChunk(prevClaimH, steps)
+			if cerr != nil {
+				return FirstWakeReading{}, fmt.Errorf("%w: %v", ErrIncompleteHistory, cerr)
+			}
+			if !cc.Ok {
+				return FirstWakeReading{}, fmt.Errorf("%w: %s", ErrIncompleteHistory, cc.ErrorMsg)
+			}
+			prevClaimH = cc.LastClaim
+			for _, idx := range claimIdxs[start:end] {
+				seenClaims[gen.Evidence[idx].ClaimRef] = struct{}{}
+			}
 		}
-		headClaim = claimNodes[len(claimNodes)-1]
-		for _, node := range claimNodes {
-			if node.Supersedes != "" || len(claimNodes) > 1 {
+		headClaim = gen.Evidence[claimIdxs[len(claimIdxs)-1]]
+		for _, idx := range claimIdxs {
+			node := gen.Evidence[idx]
+			if node.Supersedes != "" || len(claimIdxs) > 1 {
 				corrections = append(corrections, Correction{
-					ID:           tupleDigest("corr/v1", node.ID, node.ClaimRef, node.Supersedes),
-					Tenant:       node.Tenant,
-					Subject:      node.Subject,
-					Principal:    node.Principal,
-					Conversation: node.Conversation,
-					Purpose:      node.Purpose,
-					Task:         node.Task,
-					ClaimRef:     node.ClaimRef,
-					Supersedes:   node.Supersedes,
-					Grounds:      node.CorrectionGround,
-					Author:       node.Author,
-					Attribution:  node.Attribution,
-					Build:        node.Build,
-					EvidenceID:   node.ID,
-					RecordedAt:   node.EventTime,
+					ID: tupleDigest("corr/v1", node.ID, node.ClaimRef, node.Supersedes), Tenant: node.Tenant, Subject: node.Subject,
+					Principal: node.Principal, Conversation: node.Conversation, Purpose: node.Purpose, Task: node.Task,
+					ClaimRef: node.ClaimRef, Supersedes: node.Supersedes, Grounds: node.CorrectionGround,
+					Author: node.Author, Attribution: node.Attribution, Build: node.Build, EvidenceID: node.ID, RecordedAt: node.EventTime,
 				})
 			}
 		}
 	}
 
-	sort.Strings(vetoes)
-	sort.Strings(openQuestions)
+	vetoes := collectUniqueSorted(vetoIdxs, dedup.VetoOverflow, gen.Evidence, formatVetoMsg)
+	openQuestions := collectUniqueSorted(qIdxs, dedup.QOverflow, gen.Evidence, func(ev Evidence) string { return ev.OpenQuestion })
 
-	reading := FirstWakeReading{
-		Audience:          a,
-		GenerationID:      gen.ID,
-		Pin:               gen.Pin,
-		PolicyRevision:    gen.PolicyRevision,
-		Checkpoint:        ledger.Checkpoint,
-		OpenDuty:          ledger.OpenDuty,
-		OpenDuties:        slices.Clone(ledger.OpenDuties),
-		Holds:             slices.Clone(ledger.Holds),
-		PendingOperations: slices.Clone(ledger.PendingOperations),
-		Build:             headClaim.Build,
-		Claim:             headClaim.ClaimRef,
-		Author:            headClaim.Author,
-		Supersedes:        headClaim.Supersedes,
-		Corrections:       corrections,
-		Vetoes:            vetoes,
-		Acceptance:        "unknown",
-		Review:            "unknown",
+	disagreement := make([]AttributedExcerpt, len(disIdxs))
+	for i, idx := range disIdxs {
+		disagreement[i] = attributedExcerptFrom(gen.Evidence[idx])
 	}
-
-	if matchReceipt(ledger.Acceptance, a, headClaim.ClaimRef) {
-		reading.Acceptance = "confirmed"
+	nonClaimExcerpts := make([]AttributedExcerpt, len(exIdxs))
+	for i, idx := range exIdxs {
+		nonClaimExcerpts[i] = attributedExcerptFrom(gen.Evidence[idx])
+	}
+	rcOut, rerr := fariquery.TryEvalWakeReceipts(
+		fariquery.ReceiptInput{ReceiptRef: fariKey(ledger.Acceptance.Ref), ReceiptFor: fariKey(ledger.Acceptance.For), Task: fariKey(ledger.Acceptance.Task), Purpose: fariKey(ledger.Acceptance.Purpose)},
+		fariquery.ReceiptInput{ReceiptRef: fariKey(ledger.Review.Ref), ReceiptFor: fariKey(ledger.Review.For), Task: fariKey(ledger.Review.Task), Purpose: fariKey(ledger.Review.Purpose)},
+		qAud, fariKey(headClaim.ClaimRef),
+	)
+	if rerr != nil {
+		return FirstWakeReading{}, fmt.Errorf("%w: %v", ErrIncompleteHistory, rerr)
+	}
+	reading := FirstWakeReading{
+		Audience: a, GenerationID: gen.ID, Pin: gen.Pin, PolicyRevision: gen.PolicyRevision,
+		Checkpoint: ledger.Checkpoint, OpenDuty: ledger.OpenDuty, OpenDuties: slices.Clone(ledger.OpenDuties),
+		Holds: slices.Clone(ledger.Holds), PendingOperations: slices.Clone(ledger.PendingOperations),
+		Build: headClaim.Build, Claim: headClaim.ClaimRef, Author: headClaim.Author, Supersedes: headClaim.Supersedes,
+		Corrections: corrections, Vetoes: vetoes, Acceptance: rcOut.AcceptanceStatus, Review: rcOut.ReviewStatus,
+	}
+	if rcOut.AcceptanceStatus == "confirmed" {
 		reading.AcceptanceRef = ledger.Acceptance.Ref
 	}
-	if matchReceipt(ledger.Review, a, headClaim.ClaimRef) {
-		reading.Review = "verified"
+	if rcOut.ReviewStatus == "verified" {
 		reading.ReviewRef = ledger.Review.Ref
 	}
-
-	// Mandatory core cannot be clipped to meet budget (live duties, holds, pending ops, vetoes, corrections).
 	coreSize := measureReadingBytes(reading)
-	if opts.MaxBytes > 0 && coreSize > opts.MaxBytes {
-		return FirstWakeReading{}, fmt.Errorf("%w: mandatory wake items (%d bytes) exceed limit (%d bytes)", ErrBudgetExceeded, coreSize, opts.MaxBytes)
+	if fit, ferr := fariquery.TryCheckWakeFit(int64(coreSize), int64(opts.MaxBytes), int64(len(corrections)), int64(opts.MaxItems)); ferr != nil || !fit {
+		return FirstWakeReading{}, fmt.Errorf("%w: mandatory wake items (%d bytes / %d items) exceed limit (%d / %d)", ErrBudgetExceeded, coreSize, len(corrections), opts.MaxBytes, opts.MaxItems)
 	}
-	if opts.MaxItems > 0 && len(corrections) > opts.MaxItems {
-		return FirstWakeReading{}, fmt.Errorf("%w: mandatory corrections (%d) exceed item limit (%d)", ErrBudgetExceeded, len(corrections), opts.MaxItems)
-	}
-
-	itemCount := len(corrections)
 	fits := func(cand FirstWakeReading) bool {
-		if opts.MaxItems > 0 && itemCount+len(cand.Excerpts)+len(cand.Disagreement)+len(cand.OpenQuestions) > opts.MaxItems {
-			return false
-		}
-		if opts.MaxBytes > 0 {
-			return measureReadingBytes(cand) <= opts.MaxBytes
-		}
-		return true
+		n := len(corrections) + len(cand.Excerpts) + len(cand.Disagreement) + len(cand.OpenQuestions)
+		ok, ferr := fariquery.TryCheckWakeFit(int64(measureReadingBytes(cand)), int64(opts.MaxBytes), int64(n), int64(opts.MaxItems))
+		return ferr == nil && ok
 	}
-
-	// Check whether all optional context fits intact without setting TruncatedOptional.
 	allCand := reading
-	allCand.Disagreement = slices.Clone(disagreement)
-	allCand.Excerpts = slices.Clone(nonClaimExcerpts)
-	allCand.OpenQuestions = slices.Clone(openQuestions)
+	allCand.Disagreement, allCand.Excerpts, allCand.OpenQuestions = slices.Clone(disagreement), slices.Clone(nonClaimExcerpts), slices.Clone(openQuestions)
 	if fits(allCand) {
 		allCand.ByteSize = measureReadingBytes(allCand)
 		return allCand, nil
 	}
-
-	// At least one optional item must be omitted, so reserve TruncatedOptional: true before greedy fitting.
 	reading.TruncatedOptional = true
-	if opts.MaxBytes > 0 {
-		if truncCoreSize := measureReadingBytes(reading); truncCoreSize > opts.MaxBytes {
-			return FirstWakeReading{}, fmt.Errorf("%w: mandatory wake items (%d bytes) exceed limit (%d bytes)", ErrBudgetExceeded, truncCoreSize, opts.MaxBytes)
-		}
+	if fit, ferr := fariquery.TryCheckWakeFit(int64(measureReadingBytes(reading)), int64(opts.MaxBytes), 0, 0); ferr != nil || !fit {
+		return FirstWakeReading{}, fmt.Errorf("%w: mandatory wake items exceed byte limit %d", ErrBudgetExceeded, opts.MaxBytes)
 	}
-
-	// Append optional context in priority order: attributed disagreement, excerpts, open questions.
 	for _, ex := range disagreement {
-		cand := reading
-		cand.Disagreement = append(slices.Clone(reading.Disagreement), ex)
-		if fits(cand) {
-			reading = cand
+		reading.Disagreement = append(reading.Disagreement, ex)
+		if !fits(reading) {
+			reading.Disagreement = reading.Disagreement[:len(reading.Disagreement)-1]
 		}
 	}
 	for _, ex := range nonClaimExcerpts {
-		cand := reading
-		cand.Excerpts = append(slices.Clone(reading.Excerpts), ex)
-		if fits(cand) {
-			reading = cand
+		reading.Excerpts = append(reading.Excerpts, ex)
+		if !fits(reading) {
+			reading.Excerpts = reading.Excerpts[:len(reading.Excerpts)-1]
 		}
 	}
 	for _, q := range openQuestions {
-		cand := reading
-		cand.OpenQuestions = append(slices.Clone(reading.OpenQuestions), q)
-		if fits(cand) {
-			reading = cand
+		reading.OpenQuestions = append(reading.OpenQuestions, q)
+		if !fits(reading) {
+			reading.OpenQuestions = reading.OpenQuestions[:len(reading.OpenQuestions)-1]
 		}
 	}
-
 	reading.ByteSize = measureReadingBytes(reading)
-	if opts.MaxBytes > 0 && reading.ByteSize > opts.MaxBytes {
+	if fit, ferr := fariquery.TryCheckWakeFit(int64(reading.ByteSize), int64(opts.MaxBytes), 0, 0); ferr != nil || !fit {
 		return FirstWakeReading{}, fmt.Errorf("%w: wake payload (%d bytes) exceeds limit (%d bytes)", ErrBudgetExceeded, reading.ByteSize, opts.MaxBytes)
 	}
 	return reading, nil
@@ -485,13 +548,12 @@ func synthesizeFirstWake(
 func measureReadingBytes(r FirstWakeReading) int {
 	r.ByteSize = 0
 	b, _ := json.Marshal(r)
-	size := len(b)
-	for {
+	for size := len(b); ; {
 		r.ByteSize = size
-		b2, _ := json.Marshal(r)
-		if len(b2) == size {
+		if b2, _ := json.Marshal(r); len(b2) == size {
 			return size
+		} else {
+			size = len(b2)
 		}
-		size = len(b2)
 	}
 }

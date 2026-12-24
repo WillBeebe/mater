@@ -4,8 +4,8 @@ export application policy_boundary
 
 profile
     name "mater_policy_boundary"
-    max_loop_steps 65536
-    max_alloc_bytes 8388608
+    max_loop_steps 131072
+    max_alloc_bytes 33554432
     max_call_depth 24
 end
 
@@ -92,8 +92,10 @@ export record BudgetLedgerState
     total: Int64
     held: Int64
     spent: Int64
+    max_settled: Int64
     holds: Map<Utf8<0, 512>, Int64, 4096>
     settled: Map<Utf8<0, 512>, Int64, 4096>
+    settled_order: Seq<Utf8<0, 512>, 0, 4096>
 end
 
 export record BudgetOutcome
@@ -668,33 +670,69 @@ export pure fn validate_fence(expected: FenceInput, actual: FenceInput) -> Polic
     end
 end
 
+pure fn seq_append_4096(xs: Seq<Utf8<0, 512>, 0, 4096>, x: Utf8<0, 512>) -> (Bool, Seq<Utf8<0, 512>, 0, 4096>)
+    let r: Result<Seq<Utf8<0, 512>, 0, 4096>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> (true, v)
+        Err(_) -> (false, xs)
+    end
+end
+
+pure fn set_add_4096(s: Set<Utf8<0, 512>, 4096>, x: Utf8<0, 512>) -> (Bool, Set<Utf8<0, 512>, 4096>)
+    let r: Result<Set<Utf8<0, 512>, 4096>, Unit> = s.add(x)
+    match r
+        Ok(v) -> (true, v)
+        Err(_) -> (false, s)
+    end
+end
+
 pure fn empty_budget_state() -> BudgetLedgerState
     BudgetLedgerState {
         total: 0i64,
         held: 0i64,
         spent: 0i64,
+        max_settled: 4096i64,
         holds: map_new<Utf8<0, 512>, Int64, 4096>(),
         settled: map_new<Utf8<0, 512>, Int64, 4096>(),
+        settled_order: [],
     }
 end
 
-export pure fn budget_ledger_new(total: Int64) -> BudgetOutcome
-    if total < 0i64 then
-        BudgetOutcome { ok: false, code: "invalid_budget", state: empty_budget_state(), detail_i64: total }
+export pure fn budget_ledger_effective_max(st: BudgetLedgerState) -> Int64
+    if st.max_settled < 1i64 || st.max_settled > 4096i64 then
+        4096i64
     else
-        BudgetOutcome {
-            ok: true,
-            code: "ok",
-            state: BudgetLedgerState {
-                total: total,
-                held: 0i64,
-                spent: 0i64,
-                holds: map_new<Utf8<0, 512>, Int64, 4096>(),
-                settled: map_new<Utf8<0, 512>, Int64, 4096>(),
-            },
-            detail_i64: 0i64,
-        }
+        st.max_settled
     end
+end
+
+export pure fn budget_ledger_new_bounded(total: Int64, max_settled: Int64) -> BudgetOutcome
+    if max_settled < 1i64 || max_settled > 4096i64 then
+        BudgetOutcome { ok: false, code: "bad_max_settled", state: empty_budget_state(), detail_i64: max_settled }
+    else
+        if total < 0i64 then
+            BudgetOutcome { ok: false, code: "negative_total", state: empty_budget_state(), detail_i64: total }
+        else
+            BudgetOutcome {
+                ok: true,
+                code: "ok",
+                state: BudgetLedgerState {
+                    total: total,
+                    held: 0i64,
+                    spent: 0i64,
+                    max_settled: max_settled,
+                    holds: map_new<Utf8<0, 512>, Int64, 4096>(),
+                    settled: map_new<Utf8<0, 512>, Int64, 4096>(),
+                    settled_order: [],
+                },
+                detail_i64: 0i64,
+            }
+        end
+    end
+end
+
+pure fn budget_ledger_new(total: Int64) -> BudgetOutcome
+    budget_ledger_new_bounded(total, 4096i64)
 end
 
 export pure fn budget_ledger_available(st: BudgetLedgerState) -> Int64
@@ -732,6 +770,34 @@ export pure fn budget_ledger_reserve(st: BudgetLedgerState, op_id: Utf8<0, 512>,
     end
 end
 
+pure fn evict_oldest_settled(
+    settled: Map<Utf8<0, 512>, Int64, 4096>,
+    order: Seq<Utf8<0, 512>, 0, 4096>,
+    evict_count: UInt64
+) -> (Map<Utf8<0, 512>, Int64, 4096>, Seq<Utf8<0, 512>, 0, 4096>)
+    repeat max_iters 4097 with remaining: UInt64 = evict_count, s_map: Map<Utf8<0, 512>, Int64, 4096> = settled, ord: Seq<Utf8<0, 512>, 0, 4096> = order
+        let prev_rem: UInt64 = remaining
+        let prev_map: Map<Utf8<0, 512>, Int64, 4096> = s_map
+        let prev_ord: Seq<Utf8<0, 512>, 0, 4096> = ord
+        if prev_rem == 0u64 || prev_map.len() == 0u64 then
+            break (prev_map, prev_ord)
+        end
+        if prev_ord.len() > 0u64 then
+            let head_id: Utf8<0, 512> = prev_ord.get(0u64).unwrap_or("")
+            let next_ord: Seq<Utf8<0, 512>, 0, 4096> = prev_ord.slice(1u64, prev_ord.len())
+            if prev_map.has(head_id) then
+                continue(prev_rem - 1u64, prev_map.delete(head_id), next_ord)
+            else
+                continue(prev_rem, prev_map, next_ord)
+            end
+        else
+            let keys: Seq<Utf8<0, 512>, 0, 4096> = prev_map.keys()
+            let drop_id: Utf8<0, 512> = keys.get(0u64).unwrap_or("")
+            continue(prev_rem - 1u64, prev_map.delete(drop_id), prev_ord)
+        end
+    end
+end
+
 export pure fn budget_ledger_settle(st: BudgetLedgerState, op_id: Utf8<0, 512>, actual_cost: Int64) -> BudgetOutcome
     if str_eq(str_trim(op_id), "") || actual_cost < 0i64 then
         BudgetOutcome { ok: false, code: "invalid_budget", state: st, detail_i64: actual_cost }
@@ -743,18 +809,145 @@ export pure fn budget_ledger_settle(st: BudgetLedgerState, op_id: Utf8<0, 512>, 
             if actual_cost > reserved then
                 BudgetOutcome { ok: false, code: "overrun", state: st, detail_i64: reserved }
             else
-                let sr: (Bool, Map<Utf8<0, 512>, Int64, 4096>) = map_put_4096(st.settled, op_id, actual_cost)
-                if !sr.0 then
+                let eff_max: Int64 = budget_ledger_effective_max(st)
+                let cur_settled: Int64 = st.settled.len() as Int64
+                let evicted: (Map<Utf8<0, 512>, Int64, 4096>, Seq<Utf8<0, 512>, 0, 4096>) = if cur_settled >= eff_max then
+                    evict_oldest_settled(st.settled, st.settled_order, (cur_settled - eff_max + 1i64) as UInt64)
+                else
+                    (st.settled, st.settled_order)
+                end
+                let sr: (Bool, Map<Utf8<0, 512>, Int64, 4096>) = map_put_4096(evicted.0, op_id, actual_cost)
+                let ar: (Bool, Seq<Utf8<0, 512>, 0, 4096>) = seq_append_4096(evicted.1, op_id)
+                if !sr.0 || !ar.0 then
                     BudgetOutcome { ok: false, code: "capacity_exceeded", state: st, detail_i64: reserved }
                 else
                     let next_st: BudgetLedgerState = BudgetLedgerState {
                         ..st,
                         held: st.held - reserved,
                         spent: st.spent + actual_cost,
+                        max_settled: eff_max,
                         holds: st.holds.delete(op_id),
                         settled: sr.1,
+                        settled_order: ar.1,
                     }
                     BudgetOutcome { ok: true, code: "ok", state: next_st, detail_i64: reserved }
+                end
+            end
+        end
+    end
+end
+
+export pure fn budget_ledger_restore(
+    total: Int64,
+    held: Int64,
+    spent: Int64,
+    max_settled_ops: Int64,
+    holds_len: Int64,
+    settled_len: Int64,
+    order_len: Int64,
+    holds: Map<Utf8<0, 512>, Int64, 4096>,
+    settled: Map<Utf8<0, 512>, Int64, 4096>,
+    raw_order: Seq<Utf8<0, 512>, 0, 4096>
+) -> BudgetOutcome
+    if total < 0i64 || spent < 0i64 || held < 0i64 then
+        BudgetOutcome { ok: false, code: "negative_totals", state: empty_budget_state(), detail_i64: total }
+    else
+        if spent > total || held > (total - spent) then
+            BudgetOutcome { ok: false, code: "conservation", state: empty_budget_state(), detail_i64: total }
+        else
+            if max_settled_ops < 0i64 || max_settled_ops > 4096i64 then
+                BudgetOutcome { ok: false, code: "bad_max_settled", state: empty_budget_state(), detail_i64: max_settled_ops }
+            else
+                let eff_max: Int64 = if max_settled_ops == 0i64 then 4096i64 else max_settled_ops end
+                if holds_len > 4096i64 then
+                    BudgetOutcome { ok: false, code: "holds_limit", state: empty_budget_state(), detail_i64: holds_len }
+                else
+                    if settled_len > eff_max then
+                        BudgetOutcome { ok: false, code: "settled_limit", state: empty_budget_state(), detail_i64: eff_max }
+                    else
+                        if order_len > settled_len then
+                            BudgetOutcome { ok: false, code: "order_limit", state: empty_budget_state(), detail_i64: order_len }
+                        else
+                            let hold_check: (Bool, Int64) = fold holds.entries() init (true, 0i64) max_steps 4097 |cur, ent|
+                                if !cur.0 then
+                                    fold_break(cur)
+                                else
+                                    if str_eq(str_trim(ent.0), "") || ent.1 <= 0i64 || ent.1 > (held - cur.1) then
+                                        fold_break((false, cur.1))
+                                    else
+                                        fold_continue((true, cur.1 + ent.1))
+                                    end
+                                end
+                            end
+                            if !hold_check.0 then
+                                BudgetOutcome { ok: false, code: "bad_hold_entry", state: empty_budget_state(), detail_i64: hold_check.1 }
+                            else
+                                if hold_check.1 != held then
+                                    BudgetOutcome { ok: false, code: "holds_sum_mismatch", state: empty_budget_state(), detail_i64: hold_check.1 }
+                                else
+                                    let settled_check: (Utf8<0, 32>, Int64) = fold settled.entries() init ("ok", 0i64) max_steps 4097 |cur, ent|
+                                        if !str_eq(cur.0, "ok") then
+                                            fold_break(cur)
+                                        else
+                                            if holds.has(ent.0) then
+                                                fold_break(("exists_held", cur.1))
+                                            else
+                                                if str_eq(str_trim(ent.0), "") || ent.1 < 0i64 || ent.1 > (spent - cur.1) then
+                                                    fold_break(("bad_settled_entry", cur.1))
+                                                else
+                                                    fold_continue(("ok", cur.1 + ent.1))
+                                                end
+                                            end
+                                        end
+                                    end
+                                    if !str_eq(settled_check.0, "ok") then
+                                        BudgetOutcome { ok: false, code: settled_check.0, state: empty_budget_state(), detail_i64: settled_check.1 }
+                                    else
+                                        let init_seen: Set<Utf8<0, 512>, 4096> = set_new<Utf8<0, 512>, 4096>()
+                                        let init_ord: Seq<Utf8<0, 512>, 0, 4096> = []
+                                        let ord_res: (Bool, Set<Utf8<0, 512>, 4096>, Seq<Utf8<0, 512>, 0, 4096>) = fold raw_order init (true, init_seen, init_ord) max_steps 4097 |cur, op_id|
+                                            if !cur.0 then
+                                                fold_break(cur)
+                                            else
+                                                if !settled.has(op_id) || cur.1.has(op_id) then
+                                                    fold_break((false, cur.1, cur.2))
+                                                else
+                                                    let sr: (Bool, Set<Utf8<0, 512>, 4096>) = set_add_4096(cur.1, op_id)
+                                                    let ar: (Bool, Seq<Utf8<0, 512>, 0, 4096>) = seq_append_4096(cur.2, op_id)
+                                                    if !sr.0 || !ar.0 then
+                                                        fold_break((false, cur.1, cur.2))
+                                                    else
+                                                        fold_continue((true, sr.1, ar.1))
+                                                    end
+                                                end
+                                            end
+                                        end
+                                        if !ord_res.0 then
+                                            BudgetOutcome { ok: false, code: "bad_order_entry", state: empty_budget_state(), detail_i64: 0i64 }
+                                        else
+                                            let full_ord: Seq<Utf8<0, 512>, 0, 4096> = fold settled.keys() init ord_res.2 max_steps 4097 |acc, k|
+                                                if ord_res.1.has(k) then
+                                                    fold_continue(acc)
+                                                else
+                                                    fold_continue(seq_append_4096(acc, k).1)
+                                                end
+                                            end
+                                            let next_st: BudgetLedgerState = BudgetLedgerState {
+                                                total: total,
+                                                held: held,
+                                                spent: spent,
+                                                max_settled: eff_max,
+                                                holds: holds,
+                                                settled: settled,
+                                                settled_order: full_ord,
+                                            }
+                                            BudgetOutcome { ok: true, code: "ok", state: next_st, detail_i64: budget_ledger_available(next_st) }
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -857,6 +1050,38 @@ export pure fn spec_purpose_is(actual_purpose: Utf8<0, 512>, actual_proof: Utf8<
     let exp: PurposeInput = PurposeInput { scope: s, purpose: "review", input_digest: "d1", proof_digest: "p1" }
     let act: PurposeInput = PurposeInput { scope: s, purpose: actual_purpose, input_digest: "d1", proof_digest: actual_proof }
     str_eq(verify_purpose(exp, act).code, want_code)
+end
+
+export pure fn spec_budget_eviction_and_restore_ok() -> Bool
+    let b0: BudgetOutcome = budget_ledger_new_bounded(1000i64, 2i64)
+    let r1: BudgetOutcome = budget_ledger_reserve(b0.state, "z-1", 10i64)
+    let s1: BudgetOutcome = budget_ledger_settle(r1.state, "z-1", 7i64)
+    let r2: BudgetOutcome = budget_ledger_reserve(s1.state, "a-2", 10i64)
+    let s2: BudgetOutcome = budget_ledger_settle(r2.state, "a-2", 7i64)
+    let r3: BudgetOutcome = budget_ledger_reserve(s2.state, "m-3", 10i64)
+    let bad_s3: BudgetOutcome = budget_ledger_settle(r3.state, "m-3", 11i64)
+    let s3: BudgetOutcome = budget_ledger_settle(r3.state, "m-3", 5i64)
+    let rst: BudgetOutcome = budget_ledger_restore(
+        s3.state.total,
+        s3.state.held,
+        s3.state.spent,
+        s3.state.max_settled,
+        s3.state.holds.len() as Int64,
+        s3.state.settled.len() as Int64,
+        s3.state.settled_order.len() as Int64,
+        s3.state.holds,
+        s3.state.settled,
+        s3.state.settled_order,
+    )
+    let head: Utf8<0, 512> = rst.state.settled_order.get(0u64).unwrap_or("")
+    b0.ok && !bad_s3.ok && s3.ok && rst.ok && s3.state.spent == 19i64 && s3.state.settled.len() == 2u64 && str_eq(head, "a-2")
+end
+
+export pure fn spec_restore_rejects_overlap() -> Bool
+    let holds: Map<Utf8<0, 512>, Int64, 4096> = map_put_4096(map_new<Utf8<0, 512>, Int64, 4096>(), "op-1", 5i64).1
+    let settled: Map<Utf8<0, 512>, Int64, 4096> = map_put_4096(map_new<Utf8<0, 512>, Int64, 4096>(), "op-1", 5i64).1
+    let rst: BudgetOutcome = budget_ledger_restore(100i64, 5i64, 5i64, 4i64, 1i64, 1i64, 1i64, holds, settled, ["op-1"])
+    !rst.ok && str_eq(rst.code, "exists_held")
 end
 
 export pure fn spec_manifest_is(neg_cost: Bool, dup_spec: Bool, want_code: Utf8<0, 64>) -> Bool

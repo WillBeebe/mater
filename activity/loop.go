@@ -7,6 +7,8 @@ import (
 	"errors"
 	"sync/atomic"
 	"time"
+
+	"github.com/WillBeebe/mater/activity/internal/fariactivity"
 )
 
 // Cause distinguishes prompt handling from periodic reconciliation.
@@ -52,7 +54,7 @@ func (l *Loop) Signal() {
 // timeout and error policy. It must honor ctx and read all pending work or
 // signal again for the next batch. The periodic pass recovers missed signals.
 func (l *Loop) Run(ctx context.Context, every time.Duration, handle func(context.Context, Cause)) error {
-	if l == nil || l.pending == nil || every <= 0 || handle == nil {
+	if ok, err := fariactivity.TryValidateLoopConfig(l != nil && l.pending != nil, int64(every), handle != nil); err != nil || !ok {
 		return errors.New("activity: invalid loop configuration")
 	}
 	if !l.running.CompareAndSwap(false, true) {
@@ -81,7 +83,7 @@ func (l *Loop) Run(ctx context.Context, every time.Duration, handle func(context
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if cause == Reconcile && l.clock != nil {
+		if rearm, err := fariactivity.TryShouldRearmCustomClock(uint8(cause), l.clock != nil); err == nil && rearm {
 			// Arm before the pass so a slow handler can leave one tick pending.
 			tick = l.clock.After(every)
 		}

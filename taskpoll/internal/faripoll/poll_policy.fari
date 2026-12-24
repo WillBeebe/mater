@@ -1,0 +1,111 @@
+fari 5
+
+export application poll_policy
+
+profile
+    name "mater_poll_policy"
+    max_loop_steps 16384
+    max_alloc_bytes 4194304
+    max_call_depth 16
+end
+
+export record ObserveActions
+    set_start: Bool
+    set_last_active: Bool
+    set_last_progress: Bool
+end
+
+pure fn is_printable_ascii(s: Utf8<0, 4096>) -> Bool
+    let n: UInt64 = s.byte_len()
+    repeat max_iters 4097 with i: UInt64 = 0u64
+        let prev_i: UInt64 = i
+        if prev_i >= n then
+            break true
+        end
+        let b: UInt8 = s.byte_at(prev_i).unwrap_or(0u8)
+        if b < 32u8 || b > 126u8 then
+            break false
+        end
+        continue(prev_i + 1u64)
+    end
+end
+
+export pure fn normalize_first_token_at(tok: Utf8<0, 4096>) -> Utf8<0, 4096>
+    if str_eq(tok, "") then
+        ""
+    else
+        if tok.byte_len() <= 2048u64 && is_printable_ascii(tok) then
+            tok
+        else
+            "nonempty"
+        end
+    end
+end
+
+export pure fn limit_cap_ns(is_live: Bool, silent_max_ns: Int64, live_max_ns: Int64) -> Int64
+    if is_live then live_max_ns else silent_max_ns end
+end
+
+export pure fn observe_clock_actions(start_is_zero: Bool, active_advanced: Bool, is_live: Bool) -> ObserveActions
+    ObserveActions {
+        set_start: start_is_zero,
+        set_last_active: active_advanced,
+        set_last_progress: start_is_zero || active_advanced || is_live,
+    }
+end
+
+export pure fn clock_timed_out(
+    start_set: Bool,
+    now_before_start: Bool,
+    last_progress_set: Bool,
+    elapsed_start_ns: Int64,
+    elapsed_progress_ns: Int64,
+    is_live: Bool,
+    silent_max_ns: Int64,
+    live_max_ns: Int64
+) -> Bool
+    if !start_set || now_before_start then
+        false
+    else
+        if elapsed_start_ns >= live_max_ns then
+            true
+        else
+            if is_live then
+                false
+            else
+                let elapsed_since_ns: Int64 = if !last_progress_set then elapsed_start_ns else elapsed_progress_ns end
+                elapsed_since_ns >= silent_max_ns
+            end
+        end
+    end
+end
+
+export pure fn spec_ascii_ok(s: Utf8<0, 4096>) -> Bool
+    is_printable_ascii(s)
+end
+
+export pure fn spec_cap_matches(is_live: Bool) -> Bool
+    let got: Int64 = limit_cap_ns(is_live, 10i64, 50i64)
+    if is_live then got == 50i64 else got == 10i64 end
+end
+
+export pure fn spec_clock_timeout_lifecycle() -> Bool
+    let a0: ObserveActions = observe_clock_actions(true, false, false)
+    let a1: ObserveActions = observe_clock_actions(false, true, false)
+    let a2: ObserveActions = observe_clock_actions(false, false, true)
+    let a3: ObserveActions = observe_clock_actions(false, false, false)
+    let to_before: Bool = clock_timed_out(true, false, true, 5000000000i64, 5000000000i64, false, 10000000000i64, 20000000000i64)
+    let to_silent: Bool = clock_timed_out(true, false, true, 11000000000i64, 11000000000i64, false, 10000000000i64, 20000000000i64)
+    let to_live_ok: Bool = clock_timed_out(true, false, true, 11000000000i64, 11000000000i64, true, 10000000000i64, 20000000000i64)
+    let to_hard: Bool = clock_timed_out(true, false, true, 20000000000i64, 1000000000i64, true, 10000000000i64, 20000000000i64)
+    let back: Bool = clock_timed_out(true, true, true, -1000000000i64, -1000000000i64, false, 10000000000i64, 20000000000i64)
+    let ok_obs: Bool = a0.set_start && a0.set_last_progress && !a0.set_last_active && !a1.set_start && a1.set_last_active && a1.set_last_progress && !a2.set_start && !a2.set_last_active && a2.set_last_progress && !a3.set_start && !a3.set_last_active && !a3.set_last_progress
+    ok_obs && !to_before && to_silent && !to_live_ok && to_hard && !back
+end
+
+export pure fn spec_elapsed_timeout_matches(sec_delta: Int64) -> Bool
+    let elapsed_ns: Int64 = sec_delta * 1000000000i64
+    let got: Bool = clock_timed_out(true, sec_delta < 0i64, true, elapsed_ns, elapsed_ns, false, 5000000000i64, 10000000000i64)
+    let want: Bool = sec_delta >= 5i64
+    got == want
+end

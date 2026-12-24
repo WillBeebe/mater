@@ -37,4 +37,6 @@ scenario policy_boundary_checks
     assert manifest_ok spec_manifest_is(false, false, "ok") == true
     assert manifest_neg_cost spec_manifest_is(true, false, "neg_specialist_cost") == true
     assert manifest_dup spec_manifest_is(false, true, "dup_specialist") == true
+    assert budget_evict_restore spec_budget_eviction_and_restore_ok() == true
+    assert restore_overlap spec_restore_rejects_overlap() == true
 end

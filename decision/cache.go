@@ -10,6 +10,8 @@ import (
 	"errors"
 	"strconv"
 	"time"
+
+	"github.com/WillBeebe/mater/decision/internal/faridecision"
 )
 
 // Version hashes the JSON array of ordered evidence fields. Preserve the
@@ -60,27 +62,33 @@ func Cached[D any](ctx context.Context, store Store[D], req Request[D]) (D, erro
 	if err != nil {
 		return got, err
 	}
-	if hit {
+	var delivered D
+	var ok bool
+	if !hit {
+		delivered, ok, err = store.DeliveredDecision(req.Scope, req.Version)
+		if err != nil {
+			return got, err
+		}
+	}
+	out, ferr := faridecision.TryEvalLookup(hit, ok, faridecision.DecisionRequestCheck{
+		HasComplete: req.Complete != nil, HasValidate: req.Validate != nil, HasNew: req.New != nil,
+		TtlNs: int64(req.TTL), HasNow: !req.Now.IsZero(),
+	})
+	if ferr != nil || out.Action == "incomplete" {
+		if ferr != nil {
+			return got, ferr
+		}
+		return got, errors.New("decision: incomplete request")
+	}
+	if out.NotifyHit {
 		if req.Hit != nil {
-			req.Hit(false)
+			req.Hit(out.HitDelivered)
+		}
+		if out.HitDelivered {
+			return delivered, nil
 		}
 		return got, nil
 	}
-	delivered, ok, err := store.DeliveredDecision(req.Scope, req.Version)
-	if err != nil {
-		return got, err
-	}
-	if ok {
-		if req.Hit != nil {
-			req.Hit(true)
-		}
-		return delivered, nil
-	}
-
-	if req.Complete == nil || req.Validate == nil || req.New == nil || req.TTL <= 0 || req.Now.IsZero() {
-		return got, errors.New("decision: incomplete request")
-	}
-
 	subject := "attempt:" + req.Scope
 	epoch, err := store.EvidenceEpoch(subject, req.Version)
 	if err != nil {
@@ -90,7 +98,11 @@ func Cached[D any](ctx context.Context, store Store[D], req Request[D]) (D, erro
 		return req.Complete(ctx, Version(req.Scope, req.Version, strconv.FormatInt(attempt, 10)))
 	}
 	body, err := complete(epoch)
-	if err != nil && req.Retired != nil && req.Retired(err) {
+	cStep, cerr := faridecision.TryEvalCompleteStep(err != nil, err != nil && req.Retired != nil && req.Retired(err))
+	if cerr != nil {
+		return got, cerr
+	}
+	if cStep.Action == "retry_retired" && cStep.AdvanceEpoch {
 		if retryErr := store.RetryDecisionAttempt(subject); retryErr != nil {
 			return got, retryErr
 		}
@@ -106,11 +118,18 @@ func Cached[D any](ctx context.Context, store Store[D], req Request[D]) (D, erro
 	if err != nil {
 		return got, err
 	}
-	if err := req.Validate(body); err != nil {
-		if retryErr := store.RetryDecisionAttempt(subject); retryErr != nil {
-			return got, retryErr
+	vErr := req.Validate(body)
+	vStep, verr := faridecision.TryEvalValidateStep(vErr == nil)
+	if verr != nil || !vStep.ShouldSave {
+		if verr != nil {
+			return got, verr
 		}
-		return got, err
+		if vStep.AdvanceEpoch {
+			if retryErr := store.RetryDecisionAttempt(subject); retryErr != nil {
+				return got, retryErr
+			}
+		}
+		return got, vErr
 	}
 	if err := store.SaveDecision(req.Scope, req.Version, body, req.Now.Add(req.TTL)); err != nil {
 		return got, err

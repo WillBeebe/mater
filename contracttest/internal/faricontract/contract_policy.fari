@@ -1,0 +1,1022 @@
+fari 5
+
+export application contract_policy
+
+profile
+    name "mater_contract_policy"
+    max_loop_steps 131072
+    max_alloc_bytes 16777216
+    max_call_depth 24
+end
+
+export record ContractVerdict
+    ok: Bool
+    code: Utf8<0, 64>
+    message: Utf8<0, 256>
+end
+
+export record RecoveryCell
+    name: Utf8<0, 16>
+    lookup: Utf8<0, 32>
+    gate_current: Bool
+    durable_dedup: Bool
+    want: Utf8<0, 32>
+end
+
+export record CompatVector
+    name: Utf8<0, 64>
+    is_nil: Bool
+    parts: Seq<Utf8<0, 64>, 0, 8>
+    want_digest: Utf8<0, 128>
+end
+
+export record O09Case
+    name: Utf8<0, 32>
+    wrong_owner: Bool
+    oversize: Bool
+    has_read_err: Bool
+end
+
+export record M04RecordSpec
+    record_key: Utf8<0, 32>
+    logical_id: Utf8<0, 32>
+    seq: UInt64
+    body: Utf8<0, 64>
+    author: Utf8<0, 32>
+    fixture: Bool
+    offset_sec: Int64
+end
+
+export record M05EvItem
+    record_key: Utf8<0, 64>
+    status: Utf8<0, 32>
+    body: Utf8<0, 128>
+end
+
+export record RefQueueState
+    active: Bool
+    epoch: UInt64
+    inbox: Seq<Int64, 0, 2048>
+    outbox: Seq<Int64, 0, 2048>
+    reads: Int64
+    attempts: Int64
+    releases: Int64
+end
+
+export record QueueRecoverOut
+    ok: Bool
+    epoch: UInt64
+    state: RefQueueState
+end
+
+export record QueueNextOut
+    state: RefQueueState
+    cursor: Int64
+    batch: Seq<Int64, 0, 512>
+    guard_epoch: UInt64
+    bytes: Int64
+    has_work: Bool
+end
+
+export record QueueCommitOut
+    state: RefQueueState
+    status: UInt8
+    more: Bool
+    emit_lose_err: Bool
+end
+
+export record QueueReleaseOut
+    ok: Bool
+    state: RefQueueState
+end
+
+pure fn ok_cv() -> ContractVerdict
+    ContractVerdict { ok: true, code: "ok", message: "" }
+end
+
+pure fn err_cv(code: Utf8<0, 64>, msg: Utf8<0, 256>) -> ContractVerdict
+    ContractVerdict { ok: false, code: code, message: msg }
+end
+
+pure fn append_i64_2048(xs: Seq<Int64, 0, 2048>, x: Int64) -> Seq<Int64, 0, 2048>
+    let r: Result<Seq<Int64, 0, 2048>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn append_i64_512(xs: Seq<Int64, 0, 512>, x: Int64) -> Seq<Int64, 0, 512>
+    let r: Result<Seq<Int64, 0, 512>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn append_i64_256(xs: Seq<Int64, 0, 256>, x: Int64) -> Seq<Int64, 0, 256>
+    let r: Result<Seq<Int64, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn safe_slice_128(s: Utf8<0, 128>, lo: UInt64, hi: UInt64) -> Utf8<0, 128>
+    let r: Result<Utf8<0, 128>, Unit> = s.byte_slice(lo, hi)
+    match r
+        Ok(v) -> v
+        Err(_) -> ""
+    end
+end
+
+pure fn digit_char(d: Int64) -> Utf8<0, 2>
+    let digits: Utf8<0, 16> = "0123456789"
+    if d < 0i64 || d > 9i64 then
+        "0"
+    else
+        let r: Result<Utf8<0, 2>, Unit> = digits.byte_slice(d as UInt64, (d + 1i64) as UInt64)
+        match r
+            Ok(v) -> v
+            Err(_) -> "0"
+        end
+    end
+end
+
+pure fn fmt_pad4(v: Int64) -> Utf8<0, 8>
+    let c: Int64 = if v < 0i64 then 0i64 else if v > 9999i64 then 9999i64 else v end end
+    let d3: Utf8<0, 2> = digit_char(c / 1000i64)
+    let d2: Utf8<0, 2> = digit_char((c / 100i64) % 10i64)
+    let d1: Utf8<0, 2> = digit_char((c / 10i64) % 10i64)
+    let d0: Utf8<0, 2> = digit_char(c % 10i64)
+    str_concat(d3, str_concat(d2, str_concat(d1, d0)))
+end
+
+pure fn lower_ascii_letter(b: UInt8) -> Utf8<0, 2>
+    let letters: Utf8<0, 32> = "abcdefghijklmnopqrstuvwxyz"
+    if b < 65u8 || b > 90u8 then
+        ""
+    else
+        let idx: UInt64 = (b - 65u8) as UInt64
+        let r: Result<Utf8<0, 2>, Unit> = letters.byte_slice(idx, idx + 1u64)
+        match r
+            Ok(v) -> v
+            Err(_) -> ""
+        end
+    end
+end
+
+pure fn is_ascii_ws(b: UInt8) -> Bool
+    b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 || b == 32u8
+end
+
+pure fn trim_ascii_128(s: Utf8<0, 128>) -> Utf8<0, 128>
+    let n: UInt64 = s.byte_len()
+    let lo: UInt64 = repeat max_iters 129 with i: UInt64 = 0u64
+        let pi: UInt64 = i
+        if pi >= n || !is_ascii_ws(s.byte_at(pi).unwrap_or(0u8)) then
+            break pi
+        end
+        continue(pi + 1u64)
+    end
+    let hi: UInt64 = repeat max_iters 129 with j: UInt64 = n
+        let pj: UInt64 = j
+        if pj <= lo || !is_ascii_ws(s.byte_at(pj - 1u64).unwrap_or(0u8)) then
+            break pj
+        end
+        continue(pj - 1u64)
+    end
+    safe_slice_128(s, lo, hi)
+end
+
+pure fn lower_ascii_runs_128(s: Utf8<0, 128>) -> Utf8<0, 128>
+    let n: UInt64 = s.byte_len()
+    let done: (Utf8<0, 128>, UInt64) = repeat max_iters 129 with i: UInt64 = 0u64, seg: UInt64 = 0u64, acc: Utf8<0, 128> = ""
+        let pi: UInt64 = i
+        let pseg: UInt64 = seg
+        let pacc: Utf8<0, 128> = acc
+        if pi >= n then
+            break (pacc, pseg)
+        end
+        let b: UInt8 = s.byte_at(pi).unwrap_or(0u8)
+        if b >= 65u8 && b <= 90u8 then
+            let prefix: Utf8<0, 128> = safe_slice_128(s, pseg, pi)
+            let joined: Utf8<0, 260> = str_concat(pacc, str_concat(prefix, lower_ascii_letter(b)))
+            let r: Result<Utf8<0, 128>, Unit> = joined.byte_slice(0u64, joined.byte_len())
+            let next_acc: Utf8<0, 128> = match r
+                Ok(v) -> v
+                Err(_) -> pacc
+            end
+            continue(pi + 1u64, pi + 1u64, next_acc)
+        else
+            continue(pi + 1u64, pseg, pacc)
+        end
+    end
+    if done.1 == 0u64 then
+        s
+    else
+        let tail: Utf8<0, 128> = safe_slice_128(s, done.1, n)
+        let joined: Utf8<0, 260> = str_concat(done.0, tail)
+        let r: Result<Utf8<0, 128>, Unit> = joined.byte_slice(0u64, joined.byte_len())
+        match r
+            Ok(v) -> v
+            Err(_) -> s
+        end
+    end
+end
+
+export pure fn queue_init() -> RefQueueState
+    RefQueueState {
+        active: false,
+        epoch: 0u64,
+        inbox: [],
+        outbox: [],
+        reads: 0i64,
+        attempts: 0i64,
+        releases: 0i64,
+    }
+end
+
+export pure fn queue_enqueue(st: RefQueueState, items: Seq<Int64, 0, 512>) -> RefQueueState
+    let next_in: Seq<Int64, 0, 2048> = fold items init st.inbox max_steps 512 |acc, v|
+        fold_continue(append_i64_2048(acc, v))
+    end
+    RefQueueState { ..st, inbox: next_in }
+end
+
+export pure fn queue_recover(st: RefQueueState) -> QueueRecoverOut
+    if st.active then
+        QueueRecoverOut { ok: false, epoch: 0u64, state: st }
+    else
+        let next_epoch: UInt64 = st.epoch + 1u64
+        let next_st: RefQueueState = RefQueueState { ..st, active: true, epoch: next_epoch }
+        QueueRecoverOut { ok: true, epoch: next_epoch, state: next_st }
+    end
+end
+
+export pure fn queue_next(
+    st: RefQueueState,
+    owner_epoch: UInt64,
+    max_items: Int64,
+    max_bytes: Int64,
+    wrong_owner: Bool,
+    oversize: Bool
+) -> QueueNextOut
+    let cursor: Int64 = st.outbox.len() as Int64
+    let in_len: Int64 = st.inbox.len() as Int64
+    let raw_end: Int64 = if max_items > 0i64 then cursor + max_items else cursor end
+    let end_i: Int64 = if raw_end > in_len then in_len else raw_end end
+    let lim_end: Int64 = if (end_i - cursor) > 512i64 then cursor + 512i64 else end_i end
+    let batch0: Seq<Int64, 0, 512> = []
+    let batch: Seq<Int64, 0, 512> = if cursor < lim_end then
+        let sliced: Seq<Int64, 0, 2048> = st.inbox.slice(cursor as UInt64, lim_end as UInt64)
+        fold sliced init batch0 max_steps 512 |acc, v|
+            fold_continue(append_i64_512(acc, v))
+        end
+    else
+        batch0
+    end
+    let guard_ep: UInt64 = if wrong_owner then owner_epoch + 1u64 else owner_epoch end
+    let n_batch: Int64 = batch.len() as Int64
+    let raw_bytes: Int64 = n_batch * 8i64
+    let eff_bytes: Int64 = if oversize then max_bytes + 1i64 else raw_bytes end
+    let next_st: RefQueueState = RefQueueState { ..st, reads: st.reads + 1i64 }
+    QueueNextOut {
+        state: next_st,
+        cursor: cursor,
+        batch: batch,
+        guard_epoch: guard_ep,
+        bytes: eff_bytes,
+        has_work: n_batch > 0i64,
+    }
+end
+
+export pure fn queue_commit(
+    st: RefQueueState,
+    owner_matches: Bool,
+    guard_rev: UInt64,
+    proposal: Seq<Int64, 0, 512>,
+    stale: Bool,
+    lose_reply: Bool
+) -> QueueCommitOut
+    let bumped: RefQueueState = RefQueueState { ..st, attempts: st.attempts + 1i64 }
+    let out_len: UInt64 = st.outbox.len()
+    if stale || !owner_matches || !st.active || guard_rev != out_len then
+        QueueCommitOut { state: bumped, status: 3u8, more: false, emit_lose_err: false }
+    else
+        let next_out: Seq<Int64, 0, 2048> = fold proposal init st.outbox max_steps 512 |acc, v|
+            fold_continue(append_i64_2048(acc, v))
+        end
+        let next_st: RefQueueState = RefQueueState { ..bumped, outbox: next_out }
+        if lose_reply then
+            QueueCommitOut { state: next_st, status: 0u8, more: false, emit_lose_err: true }
+        else
+            QueueCommitOut {
+                state: next_st,
+                status: 1u8,
+                more: next_out.len() < st.inbox.len(),
+                emit_lose_err: false,
+            }
+        end
+    end
+end
+
+export pure fn queue_release(st: RefQueueState, owner_matches: Bool, ctx_canceled: Bool) -> QueueReleaseOut
+    if !owner_matches || ctx_canceled then
+        QueueReleaseOut { ok: false, state: st }
+    else
+        let next_st: RefQueueState = RefQueueState { ..st, active: false, releases: st.releases + 1i64 }
+        QueueReleaseOut { ok: true, state: next_st }
+    end
+end
+
+pure fn recovery_row_name(idx: Int64) -> Utf8<0, 16>
+    let names: Seq<Utf8<0, 16>, 20, 20> = [
+        "R01", "R02", "R03", "R04",
+        "R05", "R06", "R07", "R08",
+        "R09", "R10", "R11", "R12",
+        "R13", "R14", "R15", "R16",
+        "R17", "R18", "R19", "R20"
+    ]
+    if idx >= 0i64 && idx < 20i64 then names.get(idx as UInt64).unwrap_or("R00") else "R00" end
+end
+
+pure fn recovery_row_lookup(row: Int64) -> Utf8<0, 32>
+    if row == 0i64 then
+        "applied"
+    else
+        if row == 1i64 then
+            "rejected"
+        else
+            if row == 2i64 then
+                "pending"
+            else
+                if row == 3i64 then "proven_absent" else "uncertain" end
+            end
+        end
+    end
+end
+
+pure fn recovery_expected(row: Int64, gate_current: Bool, durable_dedup: Bool) -> Utf8<0, 32>
+    if row == 0i64 then
+        "record_applied"
+    else
+        if row == 1i64 then
+            "record_rejected"
+        else
+            if row == 2i64 then
+                "observe"
+            else
+                if row == 3i64 then
+                    if gate_current then "retry_same" else "hold" end
+                else
+                    if gate_current && durable_dedup then "retry_same" else "hold" end
+                end
+            end
+        end
+    end
+end
+
+export pure fn recovery_matrix_case(idx: Int64) -> RecoveryCell
+    let clamped: Int64 = if idx < 0i64 then 0i64 else if idx > 19i64 then 19i64 else idx end end
+    let row: Int64 = clamped / 4i64
+    let col: Int64 = clamped % 4i64
+    let gate_cur: Bool = col >= 2i64
+    let dedup: Bool = (col % 2i64) == 1i64
+    RecoveryCell {
+        name: recovery_row_name(clamped),
+        lookup: recovery_row_lookup(row),
+        gate_current: gate_cur,
+        durable_dedup: dedup,
+        want: recovery_expected(row, gate_cur, dedup),
+    }
+end
+
+export pure fn verify_recovery_cell(idx: Int64, got: Utf8<0, 64>) -> ContractVerdict
+    let cell: RecoveryCell = recovery_matrix_case(idx)
+    if str_eq(got, cell.want) then
+        ok_cv()
+    else
+        err_cv("recovery_mismatch", cell.want)
+    end
+end
+
+export pure fn compat_vector_case(idx: Int64) -> CompatVector
+    if idx == 0i64 then
+        CompatVector {
+            name: "C01_NilSlice",
+            is_nil: true,
+            parts: [],
+            want_digest: "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        }
+    else
+        if idx == 1i64 then
+            CompatVector {
+                name: "C02_EmptySlice",
+                is_nil: false,
+                parts: [],
+                want_digest: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            }
+        else
+            CompatVector {
+                name: "C03_JSONEscaping",
+                is_nil: false,
+                parts: ["x", "<t>&"],
+                want_digest: "457214b5e9b2c8fa2cc24f943199d41a044eb55b11e48e7bc27c3313f90cd4ae",
+            }
+        end
+    end
+end
+
+export pure fn verify_compat_digest(idx: Int64, got: Utf8<0, 128>) -> ContractVerdict
+    let vec: CompatVector = compat_vector_case(idx)
+    if str_eq(got, vec.want_digest) then
+        ok_cv()
+    else
+        err_cv("digest_mismatch", vec.want_digest)
+    end
+end
+
+pure fn expected_batch_decisions(total_items: Int64, max_items: Int64) -> Int64
+    if total_items <= 0i64 || max_items <= 0i64 then
+        0i64
+    else
+        (total_items + max_items - 1i64) / max_items
+    end
+end
+
+export pure fn verify_p01_outcome(passes: Int64, state_stopped: Bool) -> ContractVerdict
+    if passes != 2i64 then
+        err_cv("passes_mismatch", "P01 expected 2 passes")
+    else
+        if !state_stopped then
+            err_cv("state_mismatch", "P01 expected stopped state")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_p02_abstention(
+    a_pin: Utf8<0, 64>,
+    a_val: Utf8<0, 64>,
+    a_unavail: Bool,
+    a_ok: Bool,
+    d_pin: Utf8<0, 64>,
+    d_val_eq_answer_a: Bool,
+    d_unavail: Bool,
+    d_ok: Bool,
+    revoked_ok: Bool
+) -> ContractVerdict
+    if !a_ok || !str_eq(a_pin, "pin-a") || !str_eq(a_val, "answer-a") || a_unavail then
+        err_cv("initial_pin_bad", "P02 initial pin-a publication failed")
+    else
+        if !d_ok || !str_eq(d_pin, "pin-damaged") || !d_unavail || d_val_eq_answer_a then
+            err_cv("damaged_abstention_bad", "P02 damaged pin did not abstain cleanly")
+        else
+            if revoked_ok then
+                err_cv("revocation_retained", "P02 retained view after synchronous revocation")
+            else
+                ok_cv()
+            end
+        end
+    end
+end
+
+export pure fn verify_p03_reconcile(
+    idle_computes: Int64,
+    pin: Utf8<0, 64>,
+    val: Utf8<0, 64>,
+    unavail: Bool,
+    ok: Bool,
+    final_computes: Int64
+) -> ContractVerdict
+    if idle_computes != 0i64 then
+        err_cv("idle_compute", "P03 idle computes must be 0")
+    else
+        if !ok || !str_eq(pin, "pin-silent") || !str_eq(val, "answer-silent") || unavail then
+            err_cv("silent_reconcile_bad", "P03 silent pin reconciliation failed")
+        else
+            if final_computes != 1i64 then
+                err_cv("compute_count_bad", "P03 expected exactly 1 compute after silent approval")
+            else
+                ok_cv()
+            end
+        end
+    end
+end
+
+export pure fn p04_expected_sequence(n: Int64) -> Seq<Int64, 0, 256>
+    let lim: Int64 = if n < 0i64 then 0i64 else if n > 256i64 then 256i64 else n end end
+    repeat max_iters 257 with i: Int64 = 0i64, acc: Seq<Int64, 0, 256> = []
+        let pi: Int64 = i
+        let pacc: Seq<Int64, 0, 256> = acc
+        if pi >= lim then
+            break pacc
+        end
+        continue(pi + 1i64, append_i64_256(pacc, pi))
+    end
+end
+
+export pure fn verify_p04_flush(outbox_len: Int64, want_len: Int64, items_equal: Bool, decisions: Int64, max_items: Int64) -> ContractVerdict
+    if outbox_len != want_len || !items_equal then
+        err_cv("outbox_mismatch", "P04 outbox mismatch")
+    else
+        let want_dec: Int64 = expected_batch_decisions(want_len, max_items)
+        if decisions != want_dec then
+            err_cv("decisions_mismatch", "P04 decision batch count mismatch")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_o01_replay_verdicts(
+    key_ok: Bool,
+    key_has_digest: Bool,
+    v_new: Utf8<0, 32>,
+    v_same: Utf8<0, 32>,
+    v_conflict: Utf8<0, 32>,
+    v_blank: Utf8<0, 32>
+) -> ContractVerdict
+    if !key_ok || !key_has_digest then
+        err_cv("key_invalid", "O01 valid RequestKey failed")
+    else
+        if !str_eq(v_new, "new") || !str_eq(v_same, "identical") || !str_eq(v_conflict, "conflict") || !str_eq(v_blank, "conflict") then
+            err_cv("replay_mismatch", "O01 replay verdict mismatch")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_o02_decision_keys(
+    dk_ok: Bool,
+    d1: Utf8<0, 128>,
+    d2: Utf8<0, 128>,
+    op1: Utf8<0, 128>,
+    op2: Utf8<0, 128>,
+    empty_dec: Utf8<0, 128>,
+    empty_slot: Utf8<0, 128>
+) -> ContractVerdict
+    if !dk_ok || str_eq(d1, "") || !str_eq(d1, d2) then
+        err_cv("decision_key_bad", "O02 DecisionKey failed or varied with transient owner epoch/revision")
+    else
+        if str_eq(op1, "") || str_eq(op2, "") || str_eq(op1, op2) then
+            err_cv("op_id_bad", "O02 OperationID empty or collided across slots")
+        else
+            if !str_eq(empty_dec, "") || !str_eq(empty_slot, "") then
+                err_cv("fail_closed_bad", "O02 empty decision or slot did not fail closed")
+            else
+                ok_cv()
+            end
+        end
+    end
+end
+
+export pure fn verify_o03_tuple_digests(
+    a: Utf8<0, 128>,
+    b: Utf8<0, 128>,
+    c: Utf8<0, 128>,
+    empty0: Utf8<0, 128>,
+    empty1: Utf8<0, 128>
+) -> ContractVerdict
+    if str_eq(a, b) || str_eq(a, c) || str_eq(empty0, empty1) then
+        err_cv("tuple_collision", "O03 TupleDigest collision across delimiter, tag, or arity")
+    else
+        ok_cv()
+    end
+end
+
+export pure fn verify_o04_fence_outcomes(
+    match_ok: Bool,
+    zero_invalid: Bool,
+    stale_epoch: Bool,
+    stale_rev: Bool,
+    stale_gen: Bool
+) -> ContractVerdict
+    if !match_ok then
+        err_cv("match_failed", "O04 matching fence failed")
+    else
+        if !zero_invalid then
+            err_cv("zero_epoch_accepted", "O04 zero epoch did not return ErrInvalidFence")
+        else
+            if !stale_epoch || !stale_rev || !stale_gen then
+                err_cv("stale_accepted", "O04 stale fence did not return ErrStaleFence")
+            else
+                ok_cv()
+            end
+        end
+    end
+end
+
+export pure fn verify_o05_ledger(total: Int64, held: Int64, spent: Int64, avail: Int64, want_total: Int64, want_held: Int64, want_spent: Int64) -> ContractVerdict
+    let conserved: Bool = (held + spent + avail) == total
+    if !conserved || total != want_total || held != want_held || spent != want_spent || avail != (want_total - want_held - want_spent) then
+        err_cv("conservation_violated", "O05 budget conservation violated")
+    else
+        ok_cv()
+    end
+end
+
+export pure fn verify_o06_ambiguous_commit(attempts: Int64, active: Bool, releases: Int64) -> ContractVerdict
+    if attempts != 1i64 || active || releases != 1i64 then
+        err_cv("ambiguous_commit", "O06 ambiguous commit retried or unreleased")
+    else
+        ok_cv()
+    end
+end
+
+export pure fn verify_o06_recovery(epoch: UInt64, decisions: Int64, outbox_ok: Bool) -> ContractVerdict
+    if epoch != 2u64 || decisions != 1i64 || !outbox_ok then
+        err_cv("recovery_mismatch", "O06 replayed or wrong epoch")
+    else
+        ok_cv()
+    end
+end
+
+export pure fn verify_o07_stale_backoff(attempts_at_pause: Int64, outbox_len_at_pause: Int64, final_outbox_ok: Bool) -> ContractVerdict
+    if attempts_at_pause != 2i64 || outbox_len_at_pause != 0i64 then
+        err_cv("backoff_broken", "O07 stale retry backoff broken")
+    else
+        if !final_outbox_ok then
+            err_cv("recovery_failed", "O07 failed to flush after contention cleared")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_o08_drain(active: Bool, releases: Int64, state_stopped: Bool) -> ContractVerdict
+    if active || releases != 1i64 || !state_stopped then
+        err_cv("drain_state_bad", "O08 post-drain state invalid")
+    else
+        ok_cv()
+    end
+end
+
+export pure fn o09_bad_snapshot_case(idx: Int64) -> O09Case
+    if idx == 0i64 then
+        O09Case { name: "wrong_owner", wrong_owner: true, oversize: false, has_read_err: false }
+    else
+        if idx == 1i64 then
+            O09Case { name: "oversize_bytes", wrong_owner: false, oversize: true, has_read_err: false }
+        else
+            O09Case { name: "read_error", wrong_owner: false, oversize: false, has_read_err: true }
+        end
+    end
+end
+
+export pure fn verify_o09_fail_closed(has_err: Bool, decisions: Int64, active: Bool) -> ContractVerdict
+    if !has_err || decisions != 0i64 || active then
+        err_cv("bad_snapshot_accepted", "O09 bad snapshot did not fail closed")
+    else
+        ok_cv()
+    end
+end
+
+export pure fn normalize_o10_family(raw: Utf8<0, 128>) -> Utf8<0, 128>
+    let lowered: Utf8<0, 128> = lower_ascii_runs_128(trim_ascii_128(raw))
+    if str_starts_with(lowered, "fam-a/") then
+        "family-a"
+    else
+        lowered
+    end
+end
+
+export pure fn verify_o10_witness_purpose(
+    distinct_ok: Bool,
+    same_rejected: Bool,
+    empty_rejected: Bool,
+    norm_same_rejected: Bool,
+    norm_distinct_ok: Bool,
+    proof_ok: Bool,
+    wrong_purpose_rejected: Bool,
+    empty_purpose_rejected: Bool
+) -> ContractVerdict
+    if !distinct_ok || !same_rejected || !empty_rejected || !norm_same_rejected || !norm_distinct_ok then
+        err_cv("witness_sep_bad", "O10 witness separation policy check failed")
+    else
+        if !proof_ok || !wrong_purpose_rejected || !empty_purpose_rejected then
+            err_cv("purpose_proof_bad", "O10 purpose proof check failed")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_o11_window_gate(
+    zero_retained: Bool,
+    zero_incomplete: Bool,
+    preview_retained: Bool,
+    preview_incomplete: Bool,
+    final_retained: Bool,
+    final_ok: Bool
+) -> ContractVerdict
+    if zero_retained || !zero_incomplete then
+        err_cv("zero_gate_open", "O11 zero-value WindowGate did not fail closed")
+    else
+        if preview_retained || !preview_incomplete then
+            err_cv("preview_authorized", "O11 preview-only track authorized WindowGate")
+        else
+            if !final_retained || !final_ok then
+                err_cv("final_failed", "O11 finalized WindowGate failed apply or lost raw retention")
+            else
+                ok_cv()
+            end
+        end
+    end
+end
+
+pure fn seq_eq_32(xs: Seq<Utf8<0, 32>, 0, 8>, a: Utf8<0, 32>, b: Utf8<0, 32>, want_len: UInt64) -> Bool
+    if xs.len() != want_len then
+        false
+    else
+        if want_len == 1u64 then
+            str_eq(xs.get(0u64).unwrap_or(""), a)
+        else
+            if want_len == 2u64 then
+                str_eq(xs.get(0u64).unwrap_or(""), a) && str_eq(xs.get(1u64).unwrap_or(""), b)
+            else
+                false
+            end
+        end
+    end
+end
+
+export pure fn verify_o12_checkpoint_manifest(
+    ok_err_nil: Bool,
+    ok_disp: Utf8<0, 32>,
+    not_app_err: Bool,
+    not_app_disp: Utf8<0, 32>,
+    div_err: Bool,
+    div_disp: Utf8<0, 32>,
+    inv_disp: Utf8<0, 32>,
+    manifest_ok: Bool,
+    bad_manifest_err: Bool,
+    widened: Seq<Utf8<0, 32>, 0, 8>,
+    narrowed: Seq<Utf8<0, 32>, 0, 8>
+) -> ContractVerdict
+    let cp_ok: Bool = ok_err_nil && str_eq(ok_disp, "repair_checkpoint") && not_app_err && str_eq(not_app_disp, "retry_extension") && div_err && str_eq(div_disp, "hold_diverged") && str_eq(inv_disp, "quarantine_invalid")
+    if !cp_ok then
+        err_cv("checkpoint_bad", "O12 checkpoint repair classification mismatch")
+    else
+        if !manifest_ok || !bad_manifest_err then
+            err_cv("manifest_bad", "O12 profile manifest validation failed")
+        else
+            if !seq_eq_32(widened, "propose", "read", 2u64) || !seq_eq_32(narrowed, "read", "", 1u64) then
+                err_cv("narrow_grant_bad", "O12 monotone grant narrowing violated")
+            else
+                ok_cv()
+            end
+        end
+    end
+end
+
+export pure fn m04_record_plan(idx: Int64) -> M04RecordSpec
+    if idx >= 0i64 && idx < 520i64 then
+        let pad: Utf8<0, 8> = fmt_pad4(idx)
+        M04RecordSpec {
+            record_key: str_concat("rk-", pad),
+            logical_id: str_concat("log-", pad),
+            seq: (idx + 1i64) as UInt64,
+            body: str_concat("entry-", pad),
+            author: "editor",
+            fixture: false,
+            offset_sec: idx,
+        }
+    else
+        if idx >= 520i64 && idx < 530i64 then
+            let sub: Int64 = idx - 520i64
+            let d: Utf8<0, 2> = digit_char(sub)
+            M04RecordSpec {
+                record_key: str_concat("fix-", d),
+                logical_id: str_concat("fix-", d),
+                seq: (521i64 + sub) as UInt64,
+                body: "fixture",
+                author: "editor",
+                fixture: true,
+                offset_sec: 0i64,
+            }
+        else
+            let sub: Int64 = if idx >= 530i64 && idx < 540i64 then idx - 530i64 else 0i64 end
+            let d: Utf8<0, 2> = digit_char(sub)
+            M04RecordSpec {
+                record_key: str_concat("bad-", d),
+                logical_id: str_concat("bad-", d),
+                seq: (531i64 + sub) as UInt64,
+                body: "missing author",
+                author: "",
+                fixture: false,
+                offset_sec: 0i64,
+            }
+        end
+    end
+end
+
+export pure fn verify_m01_identity(tenant: Utf8<0, 64>, subject: Utf8<0, 64>, wrong_err_ok: Bool) -> ContractVerdict
+    if !str_eq(tenant, "demo") || !str_eq(subject, "observer") then
+        err_cv("identity_mismatch", "M01 store identity mismatch")
+    else
+        if !wrong_err_ok then
+            err_cv("wrong_tenant_accepted", "M01 wrong tenant manifest was not rejected")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_m02_missing_inaccessible(missing_err_ok: Bool, active_after_missing: Bool, inacc_err_ok: Bool) -> ContractVerdict
+    if !missing_err_ok || active_after_missing then
+        err_cv("missing_source_bad", "M02 missing required source not blocked")
+    else
+        if !inacc_err_ok then
+            err_cv("inaccessible_bad", "M02 inaccessible source not blocked")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_m03_conflict(conflict_err_ok: Bool, conflict_count: Int64, active_after_conflict: Bool) -> ContractVerdict
+    if !conflict_err_ok || conflict_count <= 0i64 || active_after_conflict then
+        err_cv("conflict_not_blocked", "M03 conflicting generation not blocked")
+    else
+        ok_cv()
+    end
+end
+
+export pure fn verify_m04_accounting(
+    total: Int64,
+    indexed: Int64,
+    excluded: Int64,
+    duplicates: Int64,
+    quarantined: Int64,
+    balanced: Bool,
+    digest1: Utf8<0, 128>,
+    digest2: Utf8<0, 128>
+) -> ContractVerdict
+    let counts_ok: Bool = total == 540i64 && balanced && indexed == 520i64 && excluded == 10i64 && duplicates == 0i64 && quarantined == 10i64
+    if !counts_ok then
+        err_cv("accounting_mismatch", "M04 accounting mismatch")
+    else
+        if str_eq(digest1, "") || !str_eq(digest1, digest2) then
+            err_cv("digest_mismatch", "M04 digest mismatch across rebuild page sizes")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_m05_late_closure(evs: Seq<M05EvItem, 0, 64>) -> ContractVerdict
+    let found: Bool = fold evs init false max_steps 64 |seen, item|
+        if seen then
+            fold_break(true)
+        else
+            let hit: Bool = str_eq(item.record_key, "rk-early") && str_eq(item.status, "closed") && str_eq(item.body, "finalized below cursor")
+            if hit then fold_break(true) else fold_continue(false) end
+        end
+    end
+    if found then ok_cv() else err_cv("late_closure_missed", "M05 late closure below cursor was missed") end
+end
+
+export pure fn verify_m06_local_precedence(ev_count: Int64, first_body: Utf8<0, 128>, want_body: Utf8<0, 128>, first_role: Utf8<0, 32>) -> ContractVerdict
+    if ev_count != 1i64 || !str_eq(first_body, want_body) || !str_eq(first_role, "primary") then
+        err_cv("precedence_violated", "M06 local primary precedence over lossy export failed")
+    else
+        ok_cv()
+    end
+end
+
+export pure fn verify_m07_attribution_relationships(ev_count: Int64, rel_count: Int64, grants_authority: Bool) -> ContractVerdict
+    if ev_count != 3i64 then
+        err_cv("attribution_count", "M07 expected 3 distinct attributed records")
+    else
+        if rel_count != 1i64 || grants_authority then
+            err_cv("rel_authority", "M07 relationship must be historical-only")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_m08_audience_isolation(ev_count: Int64, first_body: Utf8<0, 128>, wrong_pin_err_ok: Bool) -> ContractVerdict
+    if ev_count != 1i64 || !str_eq(first_body, "private-a") then
+        err_cv("isolation_leak", "M08 audience isolation leak")
+    else
+        if !wrong_pin_err_ok then
+            err_cv("wrong_pin_accepted", "M08 wrong pin was not rejected")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_m09_wake_reading(
+    build: Int64,
+    want_build: Int64,
+    open_duty: Utf8<0, 128>,
+    want_duty: Utf8<0, 128>,
+    acc: Utf8<0, 64>,
+    want_acc: Utf8<0, 64>,
+    acc_ref: Utf8<0, 128>,
+    want_acc_ref: Utf8<0, 128>,
+    rev: Utf8<0, 64>,
+    want_rev: Utf8<0, 64>
+) -> ContractVerdict
+    let ok_all: Bool = build == want_build && str_eq(open_duty, want_duty) && str_eq(acc, want_acc) && str_eq(acc_ref, want_acc_ref) && str_eq(rev, want_rev)
+    if ok_all then ok_cv() else err_cv("wake_mismatch", "M09 wake reading mismatch") end
+end
+
+export pure fn verify_m10_mandatory_veto(budget_err_ok: Bool) -> ContractVerdict
+    if budget_err_ok then ok_cv() else err_cv("veto_clipped", "M10 tiny budget clipped mandatory veto") end
+end
+
+export pure fn verify_m11_immediate_revocation(before_ok: Bool, after_ev_count: Int64, after_sum_ok: Bool) -> ContractVerdict
+    if !before_ok then
+        err_cv("summary_missing_before", "M11 derived summary missing before revoke")
+    else
+        if after_ev_count != 0i64 || after_sum_ok then
+            err_cv("revoked_survived", "M11 excerpt or summary survived revocation")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_m12_advisory_forecasts(observed_err_ok: Bool, ev_count: Int64, fc_count: Int64, first_pred: Utf8<0, 32>) -> ContractVerdict
+    if !observed_err_ok then
+        err_cv("observed_accepted", "M12 observed forecast was accepted")
+    else
+        if ev_count != 0i64 || fc_count != 1i64 || !str_eq(first_pred, "C") then
+            err_cv("forecast_mismatch", "M12 forecast isolation or query mismatch")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_m13_rollback(
+    has_active: Bool,
+    active_id: Utf8<0, 128>,
+    g1_id: Utf8<0, 128>,
+    g2_id: Utf8<0, 128>,
+    has_ledger: Bool,
+    ledger_cp: Utf8<0, 128>,
+    ledger_duty: Utf8<0, 128>
+) -> ContractVerdict
+    if !has_active || !str_eq(active_id, g1_id) || str_eq(active_id, g2_id) then
+        err_cv("active_mismatch", "M13 active generation mismatch after rollback")
+    else
+        if !has_ledger || !str_eq(ledger_cp, "live-cp-9") || !str_eq(ledger_duty, "duty-9") then
+            err_cv("ledger_corrupted", "M13 rollback corrupted live ledger")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn verify_m13_reopened(ra_ok: Bool, ra_id: Utf8<0, 128>, g1_id: Utf8<0, 128>, rl_ok: Bool, rl_cp: Utf8<0, 128>) -> ContractVerdict
+    if !ra_ok || !str_eq(ra_id, g1_id) then
+        err_cv("reopen_active_bad", "M13 reopened active generation mismatch")
+    else
+        if !rl_ok || !str_eq(rl_cp, "live-cp-9") then
+            err_cv("reopen_ledger_bad", "M13 reopened ledger mismatch")
+        else
+            ok_cv()
+        end
+    end
+end
+
+export pure fn spec_recovery_cell_valid(idx: Int64) -> Bool
+    let c: RecoveryCell = recovery_matrix_case(idx)
+    verify_recovery_cell(idx, c.want).ok
+end
+
+export pure fn spec_contract_policy_ok() -> Bool
+    let q0: RefQueueState = queue_init()
+    let q1: RefQueueState = queue_enqueue(q0, [10i64, 20i64, 30i64])
+    let r1: QueueRecoverOut = queue_recover(q1)
+    let n1: QueueNextOut = queue_next(r1.state, r1.epoch, 2i64, 64i64, false, false)
+    let c1: QueueCommitOut = queue_commit(n1.state, true, n1.cursor as UInt64, n1.batch, false, false)
+    let rel1: QueueReleaseOut = queue_release(c1.state, true, false)
+    let r20: RecoveryCell = recovery_matrix_case(19i64)
+    let cv0: CompatVector = compat_vector_case(0i64)
+    let cv2: CompatVector = compat_vector_case(2i64)
+    let p1: Bool = verify_p01_outcome(2i64, true).ok && verify_p02_abstention("pin-a", "answer-a", false, true, "pin-damaged", false, true, true, false).ok && verify_p03_reconcile(0i64, "pin-silent", "answer-silent", false, true, 1i64).ok
+    let p4seq: Seq<Int64, 0, 256> = p04_expected_sequence(100i64)
+    let p4: Bool = p4seq.len() == 100u64 && p4seq.get(99u64).unwrap_or(-1i64) == 99i64 && verify_p04_flush(100i64, 100i64, true, 7i64, 16i64).ok
+    let ops1: Bool = verify_o01_replay_verdicts(true, true, "new", "identical", "conflict", "conflict").ok && verify_o02_decision_keys(true, "d", "d", "op1", "op2", "", "").ok && verify_o03_tuple_digests("a", "b", "c", "e0", "e1").ok && verify_o04_fence_outcomes(true, true, true, true, true).ok
+    let ops2: Bool = verify_o05_ledger(100i64, 0i64, 25i64, 75i64, 100i64, 0i64, 25i64).ok && verify_o06_ambiguous_commit(1i64, false, 1i64).ok && verify_o06_recovery(2u64, 1i64, true).ok && verify_o07_stale_backoff(2i64, 0i64, true).ok && verify_o08_drain(false, 1i64, true).ok
+    let o9c: O09Case = o09_bad_snapshot_case(1i64)
+    let ops3: Bool = o9c.oversize && verify_o09_fail_closed(true, 0i64, false).ok && str_eq(normalize_o10_family(" Fam-A/Pro "), "family-a") && str_eq(normalize_o10_family(" Café "), "café") && verify_o10_witness_purpose(true, true, true, true, true, true, true, true).ok && verify_o11_window_gate(false, true, false, true, true, true).ok && verify_o12_checkpoint_manifest(true, "repair_checkpoint", true, "retry_extension", true, "hold_diverged", "quarantine_invalid", true, true, ["propose", "read"], ["read"]).ok
+    let s0: M04RecordSpec = m04_record_plan(0i64)
+    let s525: M04RecordSpec = m04_record_plan(525i64)
+    let s535: M04RecordSpec = m04_record_plan(535i64)
+    let mem1: Bool = str_eq(s0.record_key, "rk-0000") && s525.fixture && str_eq(s535.author, "") && verify_m01_identity("demo", "observer", true).ok && verify_m02_missing_inaccessible(true, false, true).ok && verify_m03_conflict(true, 1i64, false).ok && verify_m04_accounting(540i64, 520i64, 10i64, 0i64, 10i64, true, "d1", "d1").ok
+    let mem2: Bool = verify_m05_late_closure([M05EvItem { record_key: "rk-early", status: "closed", body: "finalized below cursor" }]).ok && verify_m06_local_precedence(1i64, "b", "b", "primary").ok && verify_m07_attribution_relationships(3i64, 1i64, false).ok && verify_m08_audience_isolation(1i64, "private-a", true).ok
+    let mem3: Bool = verify_m09_wake_reading(18i64, 18i64, "review-1", "review-1", "confirmed", "confirmed", "ack-18", "ack-18", "unknown", "unknown").ok && verify_m10_mandatory_veto(true).ok && verify_m11_immediate_revocation(true, 0i64, false).ok && verify_m12_advisory_forecasts(true, 0i64, 1i64, "C").ok && verify_m13_rollback(true, "g1", "g1", "g2", true, "live-cp-9", "duty-9").ok && verify_m13_reopened(true, "g1", "g1", true, "live-cp-9").ok
+    let q_ok: Bool = r1.ok && r1.epoch == 1u64 && n1.has_work && n1.batch.len() == 2u64 && c1.status == 1u8 && c1.more && rel1.ok && !rel1.state.active
+    let tbl_ok: Bool = str_eq(r20.name, "R20") && str_eq(r20.want, "retry_same") && cv0.is_nil && verify_compat_digest(2i64, cv2.want_digest).ok
+    q_ok && tbl_ok && p1 && p4 && ops1 && ops2 && ops3 && mem1 && mem2 && mem3
+end

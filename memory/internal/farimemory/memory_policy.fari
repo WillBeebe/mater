@@ -12,237 +12,123 @@ end
 export record MemoryVerdict
     ok: Bool
     code: Utf8<0, 64>
-    message: Utf8<0, 512>
-    detail: Utf8<0, 1025>
+    message: Utf8<0, 256>
+    bad_idx: Int64
 end
 
 export record AudienceInput
-    tenant: Utf8<0, 512>
-    subject: Utf8<0, 512>
-    principal: Utf8<0, 512>
-    conversation: Utf8<0, 512>
-    purpose: Utf8<0, 512>
-    task: Utf8<0, 512>
+    tenant: Utf8<0, 64>
+    subject: Utf8<0, 64>
+    principal: Utf8<0, 64>
+    conversation: Utf8<0, 64>
+    purpose: Utf8<0, 64>
+    task: Utf8<0, 64>
 end
 
 export record SourceEntryInput
-    source_id: Utf8<0, 512>
-    placement: Utf8<0, 512>
-    lineage: Utf8<0, 512>
-    role: Utf8<0, 64>
-    writer: Utf8<0, 512>
-end
-
-export record ManifestInput
-    manifest_id: Utf8<0, 512>
-    tenant: Utf8<0, 512>
-    subject: Utf8<0, 512>
-    policy_revision: Utf8<0, 512>
-    sources: Seq<SourceEntryInput, 0, 256>
-end
-
-export record ScopeView
-    tenant: Utf8<0, 512>
-    subject: Utf8<0, 512>
-    principal: Utf8<0, 512>
-    conversation: Utf8<0, 512>
-    purpose: Utf8<0, 512>
-    task: Utf8<0, 512>
+    orig_idx: Int64
+    source_id: Utf8<0, 64>
+    placement: Utf8<0, 64>
+    source_key: Utf8<0, 64>
+    lineage: Utf8<0, 64>
+    role: Utf8<0, 32>
+    writer: Utf8<0, 64>
+    dup_in_prior: Bool
 end
 
 export record RevocationInput
-    tenant: Utf8<0, 512>
-    subject: Utf8<0, 512>
-    principal: Utf8<0, 512>
-    conversation: Utf8<0, 512>
-    purpose: Utf8<0, 512>
-    source_id: Utf8<0, 512>
-    record_key: Utf8<0, 512>
-    evidence_id: Utf8<0, 512>
-    access_label: Utf8<0, 512>
+    tenant: Utf8<0, 64>
+    subject: Utf8<0, 64>
+    principal: Utf8<0, 64>
+    conversation: Utf8<0, 64>
+    purpose: Utf8<0, 64>
+    source_id: Utf8<0, 64>
+    record_key: Utf8<0, 64>
+    evidence_id: Utf8<0, 64>
+    access_label: Utf8<0, 64>
 end
 
 export record EvidenceRevView
-    id: Utf8<0, 512>
-    tenant: Utf8<0, 512>
-    subject: Utf8<0, 512>
-    principal: Utf8<0, 512>
-    conversation: Utf8<0, 512>
-    purpose: Utf8<0, 512>
-    source_id: Utf8<0, 512>
-    record_key: Utf8<0, 512>
-    access_labels: Seq<Utf8<0, 512>, 0, 128>
+    id: Utf8<0, 64>
+    tenant: Utf8<0, 64>
+    subject: Utf8<0, 64>
+    principal: Utf8<0, 64>
+    conversation: Utf8<0, 64>
+    purpose: Utf8<0, 64>
+    source_id: Utf8<0, 64>
+    record_key: Utf8<0, 64>
+    access_labels: Seq<Utf8<0, 64>, 0, 128>
 end
 
 export record SummaryRevView
     audience: AudienceInput
-    source_ids: Seq<Utf8<0, 512>, 0, 256>
-    record_keys: Seq<Utf8<0, 512>, 0, 256>
-    evidence_ids: Seq<Utf8<0, 512>, 0, 256>
-    access_labels: Seq<Utf8<0, 512>, 0, 256>
+    source_ids: Seq<Utf8<0, 64>, 0, 256>
+    record_keys: Seq<Utf8<0, 64>, 0, 256>
+    evidence_ids: Seq<Utf8<0, 64>, 0, 256>
+    access_labels: Seq<Utf8<0, 64>, 0, 256>
 end
 
-export record ReceiptInput
-    receipt_ref: Utf8<0, 512>
-    receipt_for: Utf8<0, 512>
-    task: Utf8<0, 512>
-    purpose: Utf8<0, 512>
+export record PrimaryConflictGroup
+    lineage: Utf8<0, 64>
+    member_indices: Seq<Int64, 0, 256>
+    reason: Utf8<0, 128>
 end
 
-export record ClaimNodeInput
-    claim_ref: Utf8<0, 512>
-    supersedes: Utf8<0, 512>
-    author: Utf8<0, 512>
-    build: Int64
-end
-
-export record RecordClassifyInput
-    tenant: Utf8<0, 512>
-    subject: Utf8<0, 512>
-    role: Utf8<0, 64>
-    record_key: Utf8<0, 512>
-    principal: Utf8<0, 512>
-    conversation: Utf8<0, 512>
-    author: Utf8<0, 512>
-    attribution: Utf8<0, 64>
-    status: Utf8<0, 64>
-    claim_ref: Utf8<0, 512>
-    supersedes: Utf8<0, 512>
-    content_digest: Utf8<0, 512>
+export record ScannedRecordInput
+    orig_idx: Int64
+    source_idx: Int64
+    tenant: Utf8<0, 64>
+    subject: Utf8<0, 64>
+    role: Utf8<0, 32>
+    has_record_key: Bool
+    has_principal: Bool
+    has_conversation: Bool
+    has_author: Bool
+    attribution: Utf8<0, 32>
+    status: Utf8<0, 32>
+    claim_ref: Utf8<0, 64>
+    supersedes: Utf8<0, 64>
+    content_digest: Utf8<0, 64>
+    computed_digest: Utf8<0, 64>
     fixture: Bool
     has_credentials: Bool
     raw_tool_output: Bool
     private_reasoning: Bool
 end
 
-export record CandidateRankInput
-    role: Utf8<0, 64>
-    lossy: Bool
-    source_id: Utf8<0, 512>
-    placement: Utf8<0, 512>
-    record_key: Utf8<0, 512>
-    content_digest: Utf8<0, 512>
+export record ScannedConflictOut
+    orig_idx: Int64
+    reason: Utf8<0, 128>
+    has_digests: Bool
 end
 
-export record EvidenceSortInput
-    principal: Utf8<0, 512>
-    conversation: Utf8<0, 512>
-    purpose: Utf8<0, 512>
-    task: Utf8<0, 512>
-    seq: UInt64
-    event_sec: Int64
-    event_nsec: Int64
-    record_key: Utf8<0, 512>
-    author: Utf8<0, 512>
-    attribution: Utf8<0, 64>
-    id: Utf8<0, 512>
+export record ScannedSourceDelta
+    source_idx: Int64
+    excluded: Int64
+    quarantined: Int64
 end
 
-export record CandidateTierInput
-    content_digest: Utf8<0, 512>
-    claim_ref: Utf8<0, 512>
-    supersedes: Utf8<0, 512>
-    build: Int64
-    verdict: Utf8<0, 64>
+export record ScannedBatchOut
+    accepted_indices: Seq<Int64, 0, 256>
+    deleted_indices: Seq<Int64, 0, 256>
+    conflicts: Seq<ScannedConflictOut, 0, 256>
+    source_deltas: Seq<ScannedSourceDelta, 0, 256>
+    excluded_total: Int64
+    quarantined_total: Int64
 end
 
-export record LineageConflictOut
-    lineage: Utf8<0, 512>
-    logical_id: Utf8<0, 1025>
-    placements: Seq<Utf8<0, 1025>, 0, 256>
-    reason: Utf8<0, 256>
+export record GenerationOutcomeOut
+    status: Utf8<0, 32>
+    err_kind: Utf8<0, 32>
+    set_activated_at: Bool
 end
 
 pure fn ok_v() -> MemoryVerdict
-    MemoryVerdict { ok: true, code: "ok", message: "", detail: "" }
+    MemoryVerdict { ok: true, code: "ok", message: "", bad_idx: -1i64 }
 end
 
-pure fn err_v(code: Utf8<0, 64>, msg: Utf8<0, 512>, detail: Utf8<0, 1025>) -> MemoryVerdict
-    MemoryVerdict { ok: false, code: code, message: msg, detail: detail }
-end
-
-pure fn set_add_1025_256(s: Set<Utf8<0, 1025>, 256>, x: Utf8<0, 1025>) -> (Bool, Set<Utf8<0, 1025>, 256>)
-    let r: Result<Set<Utf8<0, 1025>, 256>, Unit> = s.add(x)
-    match r
-        Ok(v) -> (true, v)
-        Err(_) -> (false, s)
-    end
-end
-
-pure fn set_add_2048(s: Set<Utf8<0, 512>, 2048>, x: Utf8<0, 512>) -> (Bool, Set<Utf8<0, 512>, 2048>)
-    let r: Result<Set<Utf8<0, 512>, 2048>, Unit> = s.add(x)
-    match r
-        Ok(v) -> (true, v)
-        Err(_) -> (false, s)
-    end
-end
-
-pure fn seq_append_str_1025(xs: Seq<Utf8<0, 1025>, 0, 256>, x: Utf8<0, 1025>) -> Seq<Utf8<0, 1025>, 0, 256>
-    let r: Result<Seq<Utf8<0, 1025>, 0, 256>, Unit> = xs.append(x)
-    match r
-        Ok(v) -> v
-        Err(_) -> xs
-    end
-end
-
-pure fn seq_append_str_256(xs: Seq<Utf8<0, 512>, 0, 256>, x: Utf8<0, 512>) -> Seq<Utf8<0, 512>, 0, 256>
-    let r: Result<Seq<Utf8<0, 512>, 0, 256>, Unit> = xs.append(x)
-    match r
-        Ok(v) -> v
-        Err(_) -> xs
-    end
-end
-
-pure fn seq_append_lc_256(xs: Seq<LineageConflictOut, 0, 256>, x: LineageConflictOut) -> Seq<LineageConflictOut, 0, 256>
-    let r: Result<Seq<LineageConflictOut, 0, 256>, Unit> = xs.append(x)
-    match r
-        Ok(v) -> v
-        Err(_) -> xs
-    end
-end
-
-pure fn map_put_placements(m: Map<Utf8<0, 512>, Seq<Utf8<0, 1025>, 0, 256>, 256>, k: Utf8<0, 512>, v: Seq<Utf8<0, 1025>, 0, 256>) -> Map<Utf8<0, 512>, Seq<Utf8<0, 1025>, 0, 256>, 256>
-    let r: Result<Map<Utf8<0, 512>, Seq<Utf8<0, 1025>, 0, 256>, 256>, Unit> = m.put(k, v)
-    match r
-        Ok(nv) -> nv
-        Err(_) -> m
-    end
-end
-
-pure fn cmp_str_1025(a: Utf8<0, 1025>, b: Utf8<0, 1025>) -> Int8
-    let la: UInt64 = a.byte_len()
-    let lb: UInt64 = b.byte_len()
-    let lim: UInt64 = if la < lb then la else lb end
-    repeat max_iters 1026 with i: UInt64 = 0u64
-        if i >= lim then
-            if la < lb then break -1i8 end
-            if la > lb then break 1i8 end
-            break 0i8
-        end
-        let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
-        let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
-        if ba < bb then break -1i8 end
-        if ba > bb then break 1i8 end
-        continue(i + 1u64)
-    end
-end
-
-pure fn cmp_str_512(a: Utf8<0, 512>, b: Utf8<0, 512>) -> Int8
-    let la: UInt64 = a.byte_len()
-    let lb: UInt64 = b.byte_len()
-    let lim: UInt64 = if la < lb then la else lb end
-    repeat max_iters 513 with i: UInt64 = 0u64
-        if i >= lim then
-            if la < lb then break -1i8 end
-            if la > lb then break 1i8 end
-            break 0i8
-        end
-        let ba: UInt8 = a.byte_at(i).unwrap_or(0u8)
-        let bb: UInt8 = b.byte_at(i).unwrap_or(0u8)
-        if ba < bb then break -1i8 end
-        if ba > bb then break 1i8 end
-        continue(i + 1u64)
-    end
+pure fn err_v(code: Utf8<0, 64>, msg: Utf8<0, 256>, bad_idx: Int64) -> MemoryVerdict
+    MemoryVerdict { ok: false, code: code, message: msg, bad_idx: bad_idx }
 end
 
 pure fn cmp_u64(a: UInt64, b: UInt64) -> Int8
@@ -253,23 +139,98 @@ pure fn cmp_i64(a: Int64, b: Int64) -> Int8
     if a < b then -1i8 else if a > b then 1i8 else 0i8 end end
 end
 
-pure fn seq_contains_str_128(xs: Seq<Utf8<0, 512>, 0, 128>, target: Utf8<0, 512>) -> Bool
-    fold xs init false max_steps 128 |found, item|
-        if found then
-            fold_break(true)
-        else
-            if str_eq(item, target) then fold_break(true) else fold_continue(false) end
+pure fn cmp_str_64(a: Utf8<0, 64>, b: Utf8<0, 64>) -> Int8
+    let la: UInt64 = a.byte_len()
+    let lb: UInt64 = b.byte_len()
+    let lim: UInt64 = if la < lb then la else lb end
+    repeat max_iters 65 with i: UInt64 = 0u64
+        let prev_i: UInt64 = i
+        if prev_i >= lim then
+            if la < lb then break -1i8 end
+            if la > lb then break 1i8 end
+            break 0i8
         end
+        let ba: UInt8 = a.byte_at(prev_i).unwrap_or(0u8)
+        let bb: UInt8 = b.byte_at(prev_i).unwrap_or(0u8)
+        if ba < bb then break -1i8 end
+        if ba > bb then break 1i8 end
+        continue(prev_i + 1u64)
     end
 end
 
-pure fn seq_contains_str_256(xs: Seq<Utf8<0, 512>, 0, 256>, target: Utf8<0, 512>) -> Bool
+pure fn set_add_64_256(s: Set<Utf8<0, 64>, 256>, x: Utf8<0, 64>) -> Set<Utf8<0, 64>, 256>
+    let r: Result<Set<Utf8<0, 64>, 256>, Unit> = s.add(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> s
+    end
+end
+
+pure fn seq_append_64_256(xs: Seq<Utf8<0, 64>, 0, 256>, x: Utf8<0, 64>) -> Seq<Utf8<0, 64>, 0, 256>
+    let r: Result<Seq<Utf8<0, 64>, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn seq_append_i64_256(xs: Seq<Int64, 0, 256>, x: Int64) -> Seq<Int64, 0, 256>
+    let r: Result<Seq<Int64, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn seq_append_pc_256(xs: Seq<PrimaryConflictGroup, 0, 256>, x: PrimaryConflictGroup) -> Seq<PrimaryConflictGroup, 0, 256>
+    let r: Result<Seq<PrimaryConflictGroup, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn seq_append_sc_256(xs: Seq<ScannedConflictOut, 0, 256>, x: ScannedConflictOut) -> Seq<ScannedConflictOut, 0, 256>
+    let r: Result<Seq<ScannedConflictOut, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn seq_append_sd_256(xs: Seq<ScannedSourceDelta, 0, 256>, x: ScannedSourceDelta) -> Seq<ScannedSourceDelta, 0, 256>
+    let r: Result<Seq<ScannedSourceDelta, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn map_put_idxs(m: Map<Utf8<0, 64>, Seq<Int64, 0, 256>, 256>, k: Utf8<0, 64>, v: Seq<Int64, 0, 256>) -> Map<Utf8<0, 64>, Seq<Int64, 0, 256>, 256>
+    let r: Result<Map<Utf8<0, 64>, Seq<Int64, 0, 256>, 256>, Unit> = m.put(k, v)
+    match r
+        Ok(nv) -> nv
+        Err(_) -> m
+    end
+end
+
+pure fn map_put_sd(m: Map<Int64, (Int64, Int64), 256>, k: Int64, v: (Int64, Int64)) -> Map<Int64, (Int64, Int64), 256>
+    let r: Result<Map<Int64, (Int64, Int64), 256>, Unit> = m.put(k, v)
+    match r
+        Ok(nv) -> nv
+        Err(_) -> m
+    end
+end
+
+pure fn seq_contains_64_128(xs: Seq<Utf8<0, 64>, 0, 128>, target: Utf8<0, 64>) -> Bool
+    fold xs init false max_steps 128 |found, item|
+        if found then fold_break(true) else if str_eq(item, target) then fold_break(true) else fold_continue(false) end end
+    end
+end
+
+pure fn seq_contains_64_256(xs: Seq<Utf8<0, 64>, 0, 256>, target: Utf8<0, 64>) -> Bool
     fold xs init false max_steps 256 |found, item|
-        if found then
-            fold_break(true)
-        else
-            if str_eq(item, target) then fold_break(true) else fold_continue(false) end
-        end
+        if found then fold_break(true) else if str_eq(item, target) then fold_break(true) else fold_continue(false) end end
     end
 end
 
@@ -288,11 +249,7 @@ export pure fn source_role_precedence(role: Utf8<0, 64>) -> Int64
             if str_eq(role, "replica") then
                 2i64
             else
-                if str_eq(role, "export") then
-                    1i64
-                else
-                    0i64
-                end
+                if str_eq(role, "export") then 1i64 else 0i64 end
             end
         end
     end
@@ -307,59 +264,55 @@ export pure fn validate_audience(a: AudienceInput) -> Bool
     core && !str_eq(a.conversation, "") && !str_eq(a.purpose, "")
 end
 
-export pure fn validate_manifest(m: ManifestInput) -> MemoryVerdict
-    let header_ok: Bool = !str_eq(m.manifest_id, "") && !str_eq(m.tenant, "") && !str_eq(m.subject, "") && !str_eq(m.policy_revision, "")
+export pure fn validate_manifest_header(
+    manifest_id: Utf8<0, 64>,
+    tenant: Utf8<0, 64>,
+    subject: Utf8<0, 64>,
+    policy_revision: Utf8<0, 64>,
+    source_count: Int64
+) -> MemoryVerdict
+    let header_ok: Bool = !str_eq(manifest_id, "") && !str_eq(tenant, "") && !str_eq(subject, "") && !str_eq(policy_revision, "")
     if !header_ok then
-        err_v("missing_header", "manifestId, tenant, subject, and policyRevision are required", "")
+        err_v("missing_header", "manifestId, tenant, subject, and policyRevision are required", -1i64)
     else
-        if m.sources.len() == 0u64 then
-            err_v("no_sources", "manifest must declare at least one source", "")
+        if source_count <= 0i64 then
+            err_v("no_sources", "manifest must declare at least one source", -1i64)
         else
-            let seen_init: Set<Utf8<0, 1025>, 256> = set_new<Utf8<0, 1025>, 256>()
-            let res: (MemoryVerdict, Set<Utf8<0, 1025>, 256>) = fold m.sources init (ok_v(), seen_init) max_steps 256 |cur, s|
-                if !cur.0.ok then
-                    fold_break(cur)
+            ok_v()
+        end
+    end
+end
+
+export pure fn validate_manifest_entries_chunk(entries: Seq<SourceEntryInput, 0, 256>) -> MemoryVerdict
+    let seen0: Set<Utf8<0, 64>, 256> = set_new<Utf8<0, 64>, 256>()
+    let res: (MemoryVerdict, Set<Utf8<0, 64>, 256>) = fold entries init (ok_v(), seen0) max_steps 256 |cur, s|
+        if !cur.0.ok then
+            fold_break(cur)
+        else
+            let fields_ok: Bool = !str_eq(s.source_id, "") && !str_eq(s.placement, "") && !str_eq(s.lineage, "") && source_role_valid(s.role)
+            if !fields_ok then
+                fold_break((err_v("invalid_entry", "invalid source entry", s.orig_idx), cur.1))
+            else
+                if !str_eq(s.role, "unresolved") && str_eq(s.writer, "") then
+                    fold_break((err_v("missing_writer", "source missing verified writer", s.orig_idx), cur.1))
                 else
-                    let fields_ok: Bool = !str_eq(s.source_id, "") && !str_eq(s.placement, "") && !str_eq(s.lineage, "") && source_role_valid(s.role)
-                    if !fields_ok then
-                        fold_break((err_v("invalid_entry", "invalid source entry", s.source_id), cur.1))
+                    if s.dup_in_prior || cur.1.has(s.source_key) then
+                        fold_break((err_v("duplicate_source", "duplicate source placement", s.orig_idx), cur.1))
                     else
-                        if !str_eq(s.role, "unresolved") && str_eq(s.writer, "") then
-                            fold_break((err_v("missing_writer", "source missing verified writer", s.source_id), cur.1))
-                        else
-                            let k: Utf8<0, 1025> = str_concat(s.source_id, str_concat("@", s.placement))
-                            if cur.1.has(k) then
-                                fold_break((err_v("duplicate_source", "duplicate source placement", k), cur.1))
-                            else
-                                fold_continue((ok_v(), set_add_1025_256(cur.1, k).1))
-                            end
-                        end
+                        fold_continue((ok_v(), set_add_64_256(cur.1, s.source_key)))
                     end
                 end
             end
-            res.0
         end
     end
+    res.0
 end
 
 export pure fn accounting_balanced(total: Int64, indexed: Int64, excluded: Int64, duplicates: Int64, quarantined: Int64) -> Bool
     (indexed + excluded + duplicates + quarantined) == total
 end
 
-export pure fn audience_scope_matches(ev: ScopeView, a: AudienceInput) -> Bool
-    let base: Bool = str_eq(ev.tenant, a.tenant) && str_eq(ev.subject, a.subject) && str_eq(ev.principal, a.principal) && str_eq(ev.conversation, a.conversation)
-    let purp: Bool = str_eq(ev.purpose, "") || str_eq(ev.purpose, a.purpose)
-    let task_ok: Bool = str_eq(a.task, "") || str_eq(ev.task, "") || str_eq(ev.task, a.task)
-    base && purp && task_ok
-end
-
-export pure fn relationship_scope_matches(rel: ScopeView, a: AudienceInput) -> Bool
-    let base: Bool = str_eq(rel.tenant, a.tenant) && str_eq(rel.subject, a.subject) && str_eq(rel.principal, a.principal) && str_eq(rel.conversation, a.conversation)
-    let purp: Bool = str_eq(rel.purpose, "") || str_eq(rel.purpose, a.purpose)
-    base && purp
-end
-
-export pure fn audience_matches_revocation(a: AudienceInput, r: RevocationInput) -> Bool
+pure fn audience_matches_revocation(a: AudienceInput, r: RevocationInput) -> Bool
     let id_ok: Bool = str_eq(r.tenant, a.tenant) && str_eq(r.subject, a.subject)
     let p_ok: Bool = str_eq(r.principal, "") || str_eq(r.principal, a.principal)
     let c_ok: Bool = str_eq(r.conversation, "") || str_eq(r.conversation, a.conversation)
@@ -368,8 +321,8 @@ export pure fn audience_matches_revocation(a: AudienceInput, r: RevocationInput)
     id_ok && p_ok && c_ok && purp_ok && broad
 end
 
-export pure fn audience_revoked(a: AudienceInput, revs: Seq<RevocationInput, 0, 512>) -> Bool
-    fold revs init false max_steps 512 |revoked, r|
+export pure fn audience_revoked_chunk(a: AudienceInput, revs: Seq<RevocationInput, 0, 256>) -> Bool
+    fold revs init false max_steps 256 |revoked, r|
         if revoked then
             fold_break(true)
         else
@@ -378,7 +331,7 @@ export pure fn audience_revoked(a: AudienceInput, revs: Seq<RevocationInput, 0, 
     end
 end
 
-export pure fn scope_prefix_matches_revocation(tenant: Utf8<0, 512>, subject: Utf8<0, 512>, principal: Utf8<0, 512>, conversation: Utf8<0, 512>, purpose: Utf8<0, 512>, r: RevocationInput) -> Bool
+pure fn scope_prefix_matches_revocation(tenant: Utf8<0, 64>, subject: Utf8<0, 64>, principal: Utf8<0, 64>, conversation: Utf8<0, 64>, purpose: Utf8<0, 64>, r: RevocationInput) -> Bool
     let id_ok: Bool = str_eq(r.tenant, tenant) && str_eq(r.subject, subject)
     let p_ok: Bool = str_eq(r.principal, "") || str_eq(r.principal, principal)
     let c_ok: Bool = str_eq(r.conversation, "") || str_eq(r.conversation, conversation)
@@ -386,20 +339,20 @@ export pure fn scope_prefix_matches_revocation(tenant: Utf8<0, 512>, subject: Ut
     id_ok && p_ok && c_ok && purp_ok
 end
 
-export pure fn record_matches_revocation(ev: EvidenceRevView, r: RevocationInput) -> Bool
+pure fn record_matches_revocation(ev: EvidenceRevView, r: RevocationInput) -> Bool
     if !scope_prefix_matches_revocation(ev.tenant, ev.subject, ev.principal, ev.conversation, ev.purpose, r) then
         false
     else
         let s_ok: Bool = str_eq(r.source_id, "") || str_eq(r.source_id, ev.source_id)
         let k_ok: Bool = str_eq(r.record_key, "") || str_eq(r.record_key, ev.record_key)
         let e_ok: Bool = str_eq(r.evidence_id, "") || str_eq(r.evidence_id, ev.id)
-        let l_ok: Bool = str_eq(r.access_label, "") || seq_contains_str_128(ev.access_labels, r.access_label)
+        let l_ok: Bool = str_eq(r.access_label, "") || seq_contains_64_128(ev.access_labels, r.access_label)
         s_ok && k_ok && e_ok && l_ok
     end
 end
 
-export pure fn record_matches_revocations(ev: EvidenceRevView, revs: Seq<RevocationInput, 0, 512>) -> Bool
-    fold revs init false max_steps 512 |matched, r|
+export pure fn record_matches_revocations(ev: EvidenceRevView, revs: Seq<RevocationInput, 0, 256>) -> Bool
+    fold revs init false max_steps 256 |matched, r|
         if matched then
             fold_break(true)
         else
@@ -416,17 +369,17 @@ export pure fn summary_matches_revocation(sum: SummaryRevView, r: RevocationInpu
         if broad then
             true
         else
-            let s_ok: Bool = str_eq(r.source_id, "") || seq_contains_str_256(sum.source_ids, r.source_id)
-            let k_ok: Bool = str_eq(r.record_key, "") || seq_contains_str_256(sum.record_keys, r.record_key)
-            let e_ok: Bool = str_eq(r.evidence_id, "") || seq_contains_str_256(sum.evidence_ids, r.evidence_id)
-            let l_ok: Bool = str_eq(r.access_label, "") || seq_contains_str_256(sum.access_labels, r.access_label)
+            let s_ok: Bool = str_eq(r.source_id, "") || seq_contains_64_256(sum.source_ids, r.source_id)
+            let k_ok: Bool = str_eq(r.record_key, "") || seq_contains_64_256(sum.record_keys, r.record_key)
+            let e_ok: Bool = str_eq(r.evidence_id, "") || seq_contains_64_256(sum.evidence_ids, r.evidence_id)
+            let l_ok: Bool = str_eq(r.access_label, "") || seq_contains_64_256(sum.access_labels, r.access_label)
             s_ok && k_ok && e_ok && l_ok
         end
     end
 end
 
-export pure fn summary_matches_revocations(sum: SummaryRevView, revs: Seq<RevocationInput, 0, 512>) -> Bool
-    fold revs init false max_steps 512 |matched, r|
+export pure fn summary_matches_revocations_chunk(sum: SummaryRevView, revs: Seq<RevocationInput, 0, 256>) -> Bool
+    fold revs init false max_steps 256 |matched, r|
         if matched then
             fold_break(true)
         else
@@ -435,88 +388,57 @@ export pure fn summary_matches_revocations(sum: SummaryRevView, revs: Seq<Revoca
     end
 end
 
-export pure fn validate_revocation(tenant: Utf8<0, 512>, subject: Utf8<0, 512>, rev: RevocationInput) -> MemoryVerdict
+export pure fn validate_revocation(tenant: Utf8<0, 64>, subject: Utf8<0, 64>, rev: RevocationInput) -> MemoryVerdict
     if !str_eq(rev.tenant, tenant) || !str_eq(rev.subject, subject) then
-        err_v("identity_mismatch", "revocation identity mismatch", "")
+        err_v("identity_mismatch", "revocation identity mismatch", -1i64)
     else
         let empty_item: Bool = str_eq(rev.source_id, "") && str_eq(rev.record_key, "") && str_eq(rev.evidence_id, "")
         let empty_scope: Bool = str_eq(rev.principal, "") && str_eq(rev.conversation, "") && str_eq(rev.purpose, "") && str_eq(rev.access_label, "")
         if empty_item && empty_scope then
-            err_v("empty_selector", "empty revocation selector", "")
+            err_v("empty_selector", "empty revocation selector", -1i64)
         else
             ok_v()
         end
     end
 end
 
-export pure fn match_receipt(rec: ReceiptInput, a: AudienceInput, head_claim: Utf8<0, 512>) -> Bool
-    let base: Bool = !str_eq(rec.receipt_ref, "") && !str_eq(head_claim, "") && str_eq(rec.receipt_for, head_claim)
-    let task_ok: Bool = str_eq(rec.task, "") || str_eq(a.task, "") || str_eq(rec.task, a.task)
-    let purp_ok: Bool = str_eq(rec.purpose, "") || str_eq(rec.purpose, a.purpose)
-    base && task_ok && purp_ok
-end
-
-export pure fn validate_ledger(has_ledger: Bool, cp: Utf8<0, 512>, acc_ref: Utf8<0, 512>, rev_ref: Utf8<0, 512>) -> MemoryVerdict
+export pure fn validate_ledger(has_ledger: Bool, cp: Utf8<0, 64>, acc_ref: Utf8<0, 64>, rev_ref: Utf8<0, 64>) -> MemoryVerdict
     if !has_ledger || str_eq(cp, "") then
-        err_v("missing_checkpoint", "missing live ledger checkpoint", "")
+        err_v("missing_checkpoint", "missing live ledger checkpoint", -1i64)
     else
         if !str_eq(acc_ref, "") && str_eq(acc_ref, rev_ref) then
-            err_v("receipt_collision", "delivery receipt cannot match review receipt", "")
+            err_v("receipt_collision", "delivery receipt cannot match review receipt", -1i64)
         else
             ok_v()
         end
     end
-end
-
-export pure fn validate_correction_chain(nodes: Seq<ClaimNodeInput, 0, 2048>) -> MemoryVerdict
-    let seen_init: Set<Utf8<0, 512>, 2048> = set_new<Utf8<0, 512>, 2048>()
-    let res: (MemoryVerdict, Utf8<0, 512>, Set<Utf8<0, 512>, 2048>) = fold nodes init (ok_v(), "", seen_init) max_steps 2048 |cur, node|
-        if !cur.0.ok then
-            fold_break(cur)
-        else
-            if str_eq(node.claim_ref, "") || str_eq(node.author, "") || node.build < 1i64 then
-                fold_break((err_v("missing_fields", "claim missing ref, author, or build", ""), cur.1, cur.2))
-            else
-                if cur.2.has(node.claim_ref) then
-                    fold_break((err_v("duplicate_claim", "duplicate claim", node.claim_ref), cur.1, cur.2))
-                else
-                    if !str_eq(node.supersedes, cur.1) then
-                        fold_break((err_v("chain_gap", cur.1, node.supersedes), cur.1, cur.2))
-                    else
-                        fold_continue((ok_v(), node.claim_ref, set_add_2048(cur.2, node.claim_ref).1))
-                    end
-                end
-            end
-        end
-    end
-    res.0
 end
 
 export pure fn check_activate_generation(
     found: Bool,
-    status: Utf8<0, 64>,
+    status: Utf8<0, 32>,
     conflicts: Int64,
     missing_sources: Int64,
-    gen_policy: Utf8<0, 512>,
-    expected_policy: Utf8<0, 512>,
+    gen_policy: Utf8<0, 64>,
+    expected_policy: Utf8<0, 64>,
     gen_epoch: UInt64,
     rev_epoch: UInt64
 ) -> MemoryVerdict
     if !found then
-        err_v("not_found", "generation not found", "")
+        err_v("not_found", "generation not found", -1i64)
     else
         if conflicts > 0i64 then
-            err_v("conflict", "conflicts block activation", "")
+            err_v("conflict", "conflicts block activation", -1i64)
         else
             let bad_status: Bool = str_eq(status, "failed") || str_eq(status, "blocked") || str_eq(status, "revoked")
             if missing_sources > 0i64 || bad_status then
-                err_v("not_ready", "generation is not validated", status)
+                err_v("not_ready", "generation is not validated", -1i64)
             else
                 if !str_eq(expected_policy, "") && !str_eq(gen_policy, expected_policy) then
-                    err_v("policy_mismatch", gen_policy, expected_policy)
+                    err_v("policy_mismatch", "policy revision mismatch", -1i64)
                 else
                     if gen_epoch != rev_epoch then
-                        err_v("revoked_epoch", "generation built before latest revocation", "")
+                        err_v("revoked_epoch", "generation built before latest revocation", -1i64)
                     else
                         ok_v()
                     end
@@ -528,22 +450,22 @@ end
 
 export pure fn check_rollback_generation(
     found: Bool,
-    gen_tenant: Utf8<0, 512>,
-    gen_subject: Utf8<0, 512>,
-    store_tenant: Utf8<0, 512>,
-    store_subject: Utf8<0, 512>,
-    status: Utf8<0, 64>,
+    gen_tenant: Utf8<0, 64>,
+    gen_subject: Utf8<0, 64>,
+    store_tenant: Utf8<0, 64>,
+    store_subject: Utf8<0, 64>,
+    status: Utf8<0, 32>,
     conflicts: Int64
 ) -> MemoryVerdict
     if !found then
-        err_v("not_found", "generation not found", "")
+        err_v("not_found", "generation not found", -1i64)
     else
         if !str_eq(gen_tenant, store_tenant) || !str_eq(gen_subject, store_subject) then
-            err_v("identity_mismatch", "tenant or subject mismatch", "")
+            err_v("identity_mismatch", "tenant or subject mismatch", -1i64)
         else
             let bad_status: Bool = str_eq(status, "blocked") || str_eq(status, "failed") || str_eq(status, "revoked")
             if conflicts > 0i64 || bad_status then
-                err_v("not_ready", "cannot restore unauthorized or failed generation", "")
+                err_v("not_ready", "cannot restore unauthorized or failed generation", -1i64)
             else
                 ok_v()
             end
@@ -553,27 +475,27 @@ end
 
 export pure fn check_active_and_pin(
     a: AudienceInput,
-    store_tenant: Utf8<0, 512>,
-    store_subject: Utf8<0, 512>,
-    pin: Utf8<0, 512>,
-    revs: Seq<RevocationInput, 0, 512>,
+    store_tenant: Utf8<0, 64>,
+    store_subject: Utf8<0, 64>,
+    pin: Utf8<0, 64>,
+    aud_revoked: Bool,
     has_active: Bool,
-    active_pin: Utf8<0, 512>
+    active_pin: Utf8<0, 64>
 ) -> MemoryVerdict
     if !validate_audience(a) then
-        err_v("audience_invalid", "empty audience field", "")
+        err_v("audience_invalid", "empty audience field", -1i64)
     else
         if !str_eq(a.tenant, store_tenant) || !str_eq(a.subject, store_subject) then
-            err_v("identity_mismatch", "tenant or subject mismatch", "")
+            err_v("identity_mismatch", "tenant or subject mismatch", -1i64)
         else
-            if str_eq(pin, "") || audience_revoked(a, revs) then
-                err_v("revoked", "access or source revoked", "")
+            if str_eq(pin, "") || aud_revoked then
+                err_v("revoked", "access or source revoked", -1i64)
             else
                 if !has_active then
-                    err_v("no_active", "no active generation", "")
+                    err_v("no_active", "no active generation", -1i64)
                 else
                     if !str_eq(pin, active_pin) then
-                        err_v("pin_mismatch", "pin mismatch", "")
+                        err_v("pin_mismatch", "pin mismatch", -1i64)
                     else
                         ok_v()
                     end
@@ -584,22 +506,21 @@ export pure fn check_active_and_pin(
 end
 
 export pure fn check_put_derived_summary(
-    sum_key: Utf8<0, 512>,
+    sum_key: Utf8<0, 64>,
     a: AudienceInput,
-    store_tenant: Utf8<0, 512>,
-    store_subject: Utf8<0, 512>,
-    pin: Utf8<0, 512>,
-    sum_view: SummaryRevView,
-    revs: Seq<RevocationInput, 0, 512>
+    store_tenant: Utf8<0, 64>,
+    store_subject: Utf8<0, 64>,
+    pin: Utf8<0, 64>,
+    sum_revoked: Bool
 ) -> MemoryVerdict
     if str_eq(sum_key, "") || !validate_audience(a) then
-        err_v("audience_invalid", "summary key or audience invalid", "")
+        err_v("audience_invalid", "summary key or audience invalid", -1i64)
     else
         if !str_eq(a.tenant, store_tenant) || !str_eq(a.subject, store_subject) then
-            err_v("identity_mismatch", "tenant or subject mismatch", "")
+            err_v("identity_mismatch", "tenant or subject mismatch", -1i64)
         else
-            if str_eq(pin, "") || summary_matches_revocations(sum_view, revs) then
-                err_v("revoked", "revoked summary", "")
+            if str_eq(pin, "") || sum_revoked then
+                err_v("revoked", "revoked summary", -1i64)
             else
                 ok_v()
             end
@@ -609,31 +530,31 @@ end
 
 export pure fn check_get_derived_summary(
     a: AudienceInput,
-    store_tenant: Utf8<0, 512>,
-    store_subject: Utf8<0, 512>,
-    pin: Utf8<0, 512>,
-    revs: Seq<RevocationInput, 0, 512>,
+    store_tenant: Utf8<0, 64>,
+    store_subject: Utf8<0, 64>,
+    pin: Utf8<0, 64>,
+    aud_revoked: Bool,
     found: Bool,
-    sum_pin: Utf8<0, 512>,
-    sum_view: SummaryRevView
+    sum_pin: Utf8<0, 64>,
+    sum_revoked: Bool
 ) -> MemoryVerdict
     if !validate_audience(a) then
-        err_v("audience_invalid", "empty audience field", "")
+        err_v("audience_invalid", "empty audience field", -1i64)
     else
         if !str_eq(a.tenant, store_tenant) || !str_eq(a.subject, store_subject) then
-            err_v("identity_mismatch", "tenant or subject mismatch", "")
+            err_v("identity_mismatch", "tenant or subject mismatch", -1i64)
         else
-            if str_eq(pin, "") || audience_revoked(a, revs) then
-                err_v("revoked", "revoked audience or empty pin", "")
+            if str_eq(pin, "") || aud_revoked then
+                err_v("revoked", "revoked audience or empty pin", -1i64)
             else
                 if !found then
-                    err_v("miss", "summary not cached", "")
+                    err_v("miss", "summary not cached", -1i64)
                 else
                     if !str_eq(sum_pin, pin) then
-                        err_v("pin_mismatch", "pin mismatch", "")
+                        err_v("pin_mismatch", "pin mismatch", -1i64)
                     else
-                        if summary_matches_revocations(sum_view, revs) then
-                            err_v("revoked", "summary revoked", "")
+                        if sum_revoked then
+                            err_v("revoked", "summary revoked", -1i64)
                         else
                             ok_v()
                         end
@@ -645,22 +566,22 @@ export pure fn check_get_derived_summary(
 end
 
 export pure fn validate_forecast(
-    id: Utf8<0, 512>,
-    tenant: Utf8<0, 512>,
-    subject: Utf8<0, 512>,
-    domain: Utf8<0, 512>,
+    id: Utf8<0, 64>,
+    tenant: Utf8<0, 64>,
+    subject: Utf8<0, 64>,
+    domain: Utf8<0, 64>,
     observed: Bool,
-    store_tenant: Utf8<0, 512>,
-    store_subject: Utf8<0, 512>
+    store_tenant: Utf8<0, 64>,
+    store_subject: Utf8<0, 64>
 ) -> MemoryVerdict
     if str_eq(id, "") || str_eq(tenant, "") || str_eq(subject, "") || str_eq(domain, "") then
-        err_v("invalid_forecast", "id, tenant, subject, and domain are required", "")
+        err_v("invalid_forecast", "id, tenant, subject, and domain are required", -1i64)
     else
         if observed then
-            err_v("observed_forbidden", "advisory forecast cannot enter observed evidence stream", "")
+            err_v("observed_forbidden", "advisory forecast cannot enter observed evidence stream", -1i64)
         else
             if !str_eq(tenant, store_tenant) || !str_eq(subject, store_subject) then
-                err_v("identity_mismatch", "tenant or subject mismatch", "")
+                err_v("identity_mismatch", "tenant or subject mismatch", -1i64)
             else
                 ok_v()
             end
@@ -668,54 +589,52 @@ export pure fn validate_forecast(
     end
 end
 
-export pure fn check_primary_writer_conflicts(entries: Seq<SourceEntryInput, 0, 256>) -> Seq<LineageConflictOut, 0, 256>
-    let init_map: Map<Utf8<0, 512>, Seq<Utf8<0, 1025>, 0, 256>, 256> = map_new<Utf8<0, 512>, Seq<Utf8<0, 1025>, 0, 256>, 256>()
-    let init_keys: Seq<Utf8<0, 512>, 0, 256> = []
-    let grouped: (Map<Utf8<0, 512>, Seq<Utf8<0, 1025>, 0, 256>, 256>, Seq<Utf8<0, 512>, 0, 256>) = fold entries init (init_map, init_keys) max_steps 256 |cur, e|
+export pure fn check_primary_writer_conflicts_chunk(entries: Seq<SourceEntryInput, 0, 256>) -> Seq<PrimaryConflictGroup, 0, 256>
+    let init_map: Map<Utf8<0, 64>, Seq<Int64, 0, 256>, 256> = map_new<Utf8<0, 64>, Seq<Int64, 0, 256>, 256>()
+    let init_keys: Seq<Utf8<0, 64>, 0, 256> = []
+    let grouped: (Map<Utf8<0, 64>, Seq<Int64, 0, 256>, 256>, Seq<Utf8<0, 64>, 0, 256>) = fold entries init (init_map, init_keys) max_steps 256 |cur, e|
         if !str_eq(e.role, "primary") then
             fold_continue(cur)
         else
-            let skey: Utf8<0, 1025> = str_concat(e.source_id, str_concat("@", e.placement))
-            let empty_pls: Seq<Utf8<0, 1025>, 0, 256> = []
-            let prev: Seq<Utf8<0, 1025>, 0, 256> = cur.0.get(e.lineage).unwrap_or(empty_pls)
-            let next_list: Seq<Utf8<0, 1025>, 0, 256> = seq_append_str_1025(prev, skey)
-            let next_keys: Seq<Utf8<0, 512>, 0, 256> = if cur.0.has(e.lineage) then cur.1 else seq_append_str_256(cur.1, e.lineage) end
-            fold_continue((map_put_placements(cur.0, e.lineage, next_list), next_keys))
+            let empty_idxs: Seq<Int64, 0, 256> = []
+            let prev: Seq<Int64, 0, 256> = cur.0.get(e.lineage).unwrap_or(empty_idxs)
+            let next_list: Seq<Int64, 0, 256> = seq_append_i64_256(prev, e.orig_idx)
+            let next_keys: Seq<Utf8<0, 64>, 0, 256> = if cur.0.has(e.lineage) then cur.1 else seq_append_64_256(cur.1, e.lineage) end
+            fold_continue((map_put_idxs(cur.0, e.lineage, next_list), next_keys))
         end
     end
-    let sorted_lineages: Seq<Utf8<0, 512>, 0, 256> = grouped.1.sort(cmp_str_512)
-    let out_init: Seq<LineageConflictOut, 0, 256> = []
-    fold sorted_lineages init out_init max_steps 256 |acc, lin|
-        let empty_pls: Seq<Utf8<0, 1025>, 0, 256> = []
-        let pls: Seq<Utf8<0, 1025>, 0, 256> = grouped.0.get(lin).unwrap_or(empty_pls)
-        if pls.len() > 1u64 then
-            let c: LineageConflictOut = LineageConflictOut {
+    let sorted_lineages: Seq<Utf8<0, 64>, 0, 256> = grouped.1.sort(cmp_str_64)
+    let out0: Seq<PrimaryConflictGroup, 0, 256> = []
+    fold sorted_lineages init out0 max_steps 256 |acc, lin|
+        let empty_idxs: Seq<Int64, 0, 256> = []
+        let members: Seq<Int64, 0, 256> = grouped.0.get(lin).unwrap_or(empty_idxs)
+        if members.len() > 1u64 then
+            let c: PrimaryConflictGroup = PrimaryConflictGroup {
                 lineage: lin,
-                logical_id: str_concat("lineage:", lin),
-                placements: pls.sort(cmp_str_1025),
+                member_indices: members,
                 reason: "multiple primary writers declared for lineage",
             }
-            fold_continue(seq_append_lc_256(acc, c))
+            fold_continue(seq_append_pc_256(acc, c))
         else
             fold_continue(acc)
         end
     end
 end
 
-export pure fn classify_source_record(rec: RecordClassifyInput, store_tenant: Utf8<0, 512>, store_subject: Utf8<0, 512>, computed_digest: Utf8<0, 512>) -> Utf8<0, 64>
+pure fn classify_source_record(rec: ScannedRecordInput, store_tenant: Utf8<0, 64>, store_subject: Utf8<0, 64>) -> Utf8<0, 32>
     let excl: Bool = rec.fixture || rec.has_credentials || rec.raw_tool_output || rec.private_reasoning || str_eq(rec.status, "deleted")
     if excl then
         "exclude"
     else
         let bad_scope_role: Bool = !str_eq(rec.tenant, store_tenant) || !str_eq(rec.subject, store_subject) || str_eq(rec.role, "unresolved") || !source_role_valid(rec.role)
-        let missing_prov: Bool = str_eq(rec.record_key, "") || str_eq(rec.principal, "") || str_eq(rec.conversation, "") || str_eq(rec.author, "") || !attribution_valid(rec.attribution)
+        let missing_prov: Bool = !rec.has_record_key || !rec.has_principal || !rec.has_conversation || !rec.has_author || !attribution_valid(rec.attribution)
         if bad_scope_role || missing_prov then
             "quarantine"
         else
             if !str_eq(rec.claim_ref, "") && str_eq(rec.supersedes, rec.claim_ref) then
                 "quarantine_cycle"
             else
-                if !str_eq(rec.content_digest, "") && !str_eq(rec.content_digest, computed_digest) then
+                if !str_eq(rec.content_digest, "") && !str_eq(rec.content_digest, rec.computed_digest) then
                     "quarantine_digest"
                 else
                     "accept"
@@ -725,75 +644,122 @@ export pure fn classify_source_record(rec: RecordClassifyInput, store_tenant: Ut
     end
 end
 
-export pure fn compare_candidate_priority(a: CandidateRankInput, b: CandidateRankInput) -> Int8
-    let ra: Int64 = source_role_precedence(a.role)
-    let rb: Int64 = source_role_precedence(b.role)
-    if ra != rb then
-        if ra > rb then -1i8 else 1i8 end
-    else
-        if a.lossy != b.lossy then
-            if !a.lossy then -1i8 else 1i8 end
+record BatchScanAcc
+    accepted: Seq<Int64, 0, 256>
+    deleted: Seq<Int64, 0, 256>
+    conflicts: Seq<ScannedConflictOut, 0, 256>
+    deltas: Map<Int64, (Int64, Int64), 256>
+    excl_total: Int64
+    quar_total: Int64
+end
+
+pure fn bump_delta(m: Map<Int64, (Int64, Int64), 256>, sidx: Int64, d_ex: Int64, d_q: Int64) -> Map<Int64, (Int64, Int64), 256>
+    let prev: (Int64, Int64) = m.get(sidx).unwrap_or((0i64, 0i64))
+    map_put_sd(m, sidx, (prev.0 + d_ex, prev.1 + d_q))
+end
+
+export pure fn classify_scanned_batch(
+    records: Seq<ScannedRecordInput, 0, 256>,
+    store_tenant: Utf8<0, 64>,
+    store_subject: Utf8<0, 64>
+) -> ScannedBatchOut
+    let acc0: BatchScanAcc = BatchScanAcc {
+        accepted: [],
+        deleted: [],
+        conflicts: [],
+        deltas: map_new<Int64, (Int64, Int64), 256>(),
+        excl_total: 0i64,
+        quar_total: 0i64,
+    }
+    let fin: BatchScanAcc = fold records init acc0 max_steps 256 |st, r|
+        let del2: Seq<Int64, 0, 256> = if str_eq(r.status, "deleted") then seq_append_i64_256(st.deleted, r.orig_idx) else st.deleted end
+        let dec: Utf8<0, 32> = classify_source_record(r, store_tenant, store_subject)
+        if str_eq(dec, "exclude") then
+            fold_continue(BatchScanAcc { ..st, deleted: del2, deltas: bump_delta(st.deltas, r.source_idx, 1i64, 0i64), excl_total: st.excl_total + 1i64 })
         else
-            let cs: Int8 = cmp_str_512(a.source_id, b.source_id)
-            if cs != 0i8 then
-                cs
-            else
-                let cp: Int8 = cmp_str_512(a.placement, b.placement)
-                if cp != 0i8 then
-                    cp
+            if !str_eq(dec, "accept") then
+                let conf2: Seq<ScannedConflictOut, 0, 256> = if str_eq(dec, "quarantine_cycle") then
+                    seq_append_sc_256(st.conflicts, ScannedConflictOut {
+                        orig_idx: r.orig_idx,
+                        reason: "self-referential correction cycle",
+                        has_digests: false,
+                    })
                 else
-                    let ck: Int8 = cmp_str_512(a.record_key, b.record_key)
-                    if ck != 0i8 then ck else cmp_str_512(a.content_digest, b.content_digest) end
+                    if str_eq(dec, "quarantine_digest") then
+                        seq_append_sc_256(st.conflicts, ScannedConflictOut {
+                            orig_idx: r.orig_idx,
+                            reason: "content digest mismatch",
+                            has_digests: true,
+                        })
+                    else
+                        st.conflicts
+                    end
                 end
+                fold_continue(BatchScanAcc { ..st, deleted: del2, conflicts: conf2, deltas: bump_delta(st.deltas, r.source_idx, 0i64, 1i64), quar_total: st.quar_total + 1i64 })
+            else
+                fold_continue(BatchScanAcc { ..st, accepted: seq_append_i64_256(st.accepted, r.orig_idx), deleted: del2 })
             end
         end
     end
+    let sd0: Seq<ScannedSourceDelta, 0, 256> = []
+    let sds: Seq<ScannedSourceDelta, 0, 256> = fold fin.deltas.entries() init sd0 max_steps 256 |acc, ent|
+        let counts: (Int64, Int64) = ent.1
+        fold_continue(seq_append_sd_256(acc, ScannedSourceDelta { source_idx: ent.0, excluded: counts.0, quarantined: counts.1 }))
+    end
+    ScannedBatchOut {
+        accepted_indices: fin.accepted,
+        deleted_indices: fin.deleted,
+        conflicts: fin.conflicts,
+        source_deltas: sds,
+        excluded_total: fin.excl_total,
+        quarantined_total: fin.quar_total,
+    }
 end
 
 pure fn first_nz(a: Int8, b: Int8) -> Int8
     if a != 0i8 then a else b end
 end
 
-export pure fn compare_evidence_canonical(a: EvidenceSortInput, b: EvidenceSortInput) -> Int8
-    let cp: Int8 = cmp_str_512(a.principal, b.principal)
-    let cc: Int8 = cmp_str_512(a.conversation, b.conversation)
-    let cpu: Int8 = cmp_str_512(a.purpose, b.purpose)
-    let ct: Int8 = cmp_str_512(a.task, b.task)
-    let cseq: Int8 = cmp_u64(a.seq, b.seq)
-    let ces: Int8 = cmp_i64(a.event_sec, b.event_sec)
-    let cen: Int8 = cmp_i64(a.event_nsec, b.event_nsec)
-    let crk: Int8 = cmp_str_512(a.record_key, b.record_key)
-    let ca: Int8 = cmp_str_512(a.author, b.author)
-    let cat: Int8 = cmp_str_512(a.attribution, b.attribution)
-    let tail_c: Int8 = first_nz(ca, first_nz(cat, cmp_str_512(a.id, b.id)))
-    let mid_c: Int8 = first_nz(ces, first_nz(cen, first_nz(crk, tail_c)))
-    first_nz(cp, first_nz(cc, first_nz(cpu, first_nz(ct, first_nz(cseq, mid_c)))))
+export pure fn compare_evidence_key_order(
+    c_principal: Int8,
+    c_conversation: Int8,
+    c_purpose: Int8,
+    c_task: Int8,
+    a_seq: UInt64,
+    b_seq: UInt64,
+    a_sec: Int64,
+    b_sec: Int64,
+    a_nsec: Int64,
+    b_nsec: Int64,
+    c_record_key: Int8,
+    c_author: Int8,
+    c_attribution: Int8,
+    c_id: Int8
+) -> Int8
+    let cseq: Int8 = cmp_u64(a_seq, b_seq)
+    let ces: Int8 = cmp_i64(a_sec, b_sec)
+    let cen: Int8 = cmp_i64(a_nsec, b_nsec)
+    let tail_c: Int8 = first_nz(c_author, first_nz(c_attribution, c_id))
+    let mid_c: Int8 = first_nz(ces, first_nz(cen, first_nz(c_record_key, tail_c)))
+    first_nz(c_principal, first_nz(c_conversation, first_nz(c_purpose, first_nz(c_task, first_nz(cseq, mid_c)))))
 end
 
-export pure fn tier_has_conflict(authoritative: Seq<CandidateTierInput, 0, 128>, top: CandidateTierInput) -> Bool
-    fold authoritative init false max_steps 128 |conflict, c|
-        if conflict then
-            fold_break(true)
-        else
-            let same_dig: Bool = str_eq(c.content_digest, top.content_digest) && str_eq(c.claim_ref, top.claim_ref)
-            let same_meta: Bool = str_eq(c.supersedes, top.supersedes) && c.build == top.build && str_eq(c.verdict, top.verdict)
-            if !same_dig || !same_meta then fold_break(true) else fold_continue(false) end
-        end
-    end
-end
-
-export pure fn closed_version_conflict(cur_version: UInt64, prev_version: UInt64, cur_digest: Utf8<0, 512>, prev_digest: Utf8<0, 512>, cur_status: Utf8<0, 64>, prev_status: Utf8<0, 64>) -> Bool
-    cur_version <= prev_version && (!str_eq(cur_digest, prev_digest) || !str_eq(cur_status, prev_status))
-end
-
-export pure fn select_generation_status(has_missing: Bool, has_access: Bool, conflict_count: Int64, auto_activate: Bool) -> Utf8<0, 64>
-    if has_missing || has_access then
-        "failed"
+export pure fn finalize_generation_outcome(has_missing: Bool, has_access: Bool, conflict_count: Int64, auto_activate: Bool) -> GenerationOutcomeOut
+    if has_missing then
+        GenerationOutcomeOut { status: "failed", err_kind: "missing", set_activated_at: false }
     else
-        if conflict_count > 0i64 then
-            "blocked"
+        if has_access then
+            GenerationOutcomeOut { status: "failed", err_kind: "access", set_activated_at: false }
         else
-            if auto_activate then "active" else "validated" end
+            if conflict_count > 0i64 then
+                GenerationOutcomeOut { status: "blocked", err_kind: "conflict", set_activated_at: false }
+            else
+                if auto_activate then
+                    GenerationOutcomeOut { status: "active", err_kind: "ok", set_activated_at: true }
+                else
+                    GenerationOutcomeOut { status: "validated", err_kind: "ok", set_activated_at: false }
+                end
+            end
         end
     end
 end
@@ -804,19 +770,18 @@ end
 
 export pure fn spec_manifest_ok(with_writer: Bool) -> Bool
     let e: SourceEntryInput = SourceEntryInput {
+        orig_idx: 0i64,
         source_id: "src-a",
         placement: "local",
+        source_key: "src-a@local",
         lineage: "main",
         role: "primary",
         writer: if with_writer then "writer-a" else "" end,
+        dup_in_prior: false,
     }
-    validate_manifest(ManifestInput {
-        manifest_id: "m1",
-        tenant: "demo",
-        subject: "observer",
-        policy_revision: "p1",
-        sources: [e],
-    }).ok
+    let hv: MemoryVerdict = validate_manifest_header("m1", "demo", "observer", "p1", 1i64)
+    let ev: MemoryVerdict = validate_manifest_entries_chunk([e])
+    hv.ok && ev.ok
 end
 
 export pure fn spec_revocation_empty_purpose_match() -> Bool
@@ -845,45 +810,45 @@ export pure fn spec_revocation_empty_purpose_match() -> Bool
     record_matches_revocation(ev, rev)
 end
 
-export pure fn spec_chain_ok(valid_chain: Bool) -> Bool
-    let c1: ClaimNodeInput = ClaimNodeInput { claim_ref: "p17", supersedes: "", author: "editor", build: 17i64 }
-    let c2: ClaimNodeInput = ClaimNodeInput { claim_ref: "a18", supersedes: if valid_chain then "p17" else "wrong" end, author: "editor", build: 18i64 }
-    validate_correction_chain([c1, c2]).ok
-end
-
 export pure fn spec_accounting_check(idx: Int64) -> Bool
     accounting_balanced(10i64, idx, 10i64 - idx, 0i64, 0i64)
 end
 
 export pure fn spec_primary_conflict_count(same_lineage: Bool) -> Int64
-    let e1: SourceEntryInput = SourceEntryInput { source_id: "j", placement: "west", lineage: "lin", role: "primary", writer: "w1" }
-    let e2: SourceEntryInput = SourceEntryInput { source_id: "j", placement: "east", lineage: if same_lineage then "lin" else "lin2" end, role: "primary", writer: "w2" }
-    check_primary_writer_conflicts([e1, e2]).len() as Int64
+    let e1: SourceEntryInput = SourceEntryInput { orig_idx: 0i64, source_id: "j", placement: "west", source_key: "j@west", lineage: "lin", role: "primary", writer: "w1", dup_in_prior: false }
+    let e2: SourceEntryInput = SourceEntryInput { orig_idx: 1i64, source_id: "j", placement: "east", source_key: "j@east", lineage: if same_lineage then "lin" else "lin2" end, role: "primary", writer: "w2", dup_in_prior: false }
+    check_primary_writer_conflicts_chunk([e1, e2]).len() as Int64
 end
 
 export pure fn spec_record_classify(fixture: Bool, bad_digest: Bool) -> Bool
-    let r: RecordClassifyInput = RecordClassifyInput {
-        tenant: "demo",
-        subject: "obs",
-        role: "primary",
-        record_key: "k1",
-        principal: "seat-a",
-        conversation: "c1",
-        author: "editor",
-        attribution: "self",
-        status: "closed",
-        claim_ref: "",
-        supersedes: "",
-        content_digest: if bad_digest then "bad" else "good" end,
-        fixture: fixture,
-        has_credentials: false,
-        raw_tool_output: false,
-        private_reasoning: false,
+    let r: ScannedRecordInput = ScannedRecordInput {
+        orig_idx: 0i64, source_idx: 0i64, tenant: "demo", subject: "obs", role: "primary",
+        has_record_key: true, has_principal: true, has_conversation: true, has_author: true,
+        attribution: "self", status: "closed", claim_ref: "", supersedes: "",
+        content_digest: if bad_digest then "bad" else "good" end, computed_digest: "good",
+        fixture: fixture, has_credentials: false, raw_tool_output: false, private_reasoning: false,
     }
-    let got: Utf8<0, 64> = classify_source_record(r, "demo", "obs", "good")
+    let got: Utf8<0, 32> = classify_source_record(r, "demo", "obs")
     if fixture then
         str_eq(got, "exclude")
     else
         if bad_digest then str_eq(got, "quarantine_digest") else str_eq(got, "accept") end
     end
+end
+
+export pure fn spec_batch_and_sort_ok() -> Bool
+    let r_ok: ScannedRecordInput = ScannedRecordInput {
+        orig_idx: 0i64, source_idx: 0i64, tenant: "demo", subject: "obs", role: "primary",
+        has_record_key: true, has_principal: true, has_conversation: true, has_author: true,
+        attribution: "self", status: "closed", claim_ref: "", supersedes: "",
+        content_digest: "d1", computed_digest: "d1",
+        fixture: false, has_credentials: false, raw_tool_output: false, private_reasoning: false,
+    }
+    let r_del: ScannedRecordInput = ScannedRecordInput { ..r_ok, orig_idx: 1i64, status: "deleted" }
+    let r_bad: ScannedRecordInput = ScannedRecordInput { ..r_ok, orig_idx: 2i64, content_digest: "wrong" }
+    let bout: ScannedBatchOut = classify_scanned_batch([r_ok, r_del, r_bad], "demo", "obs")
+    let ord: Int8 = compare_evidence_key_order(0i8, 0i8, 0i8, 0i8, 1u64, 2u64, 1i64, 1i64, 0i64, 0i64, 0i8, 0i8, 0i8, 0i8)
+    let fin_act: GenerationOutcomeOut = finalize_generation_outcome(false, false, 0i64, true)
+    let fin_blk: GenerationOutcomeOut = finalize_generation_outcome(false, false, 2i64, true)
+    bout.accepted_indices.len() == 1u64 && bout.deleted_indices.len() == 1u64 && bout.excluded_total == 1i64 && bout.quarantined_total == 1i64 && bout.conflicts.len() == 1u64 && ord == -1i8 && str_eq(fin_act.status, "active") && fin_act.set_activated_at && str_eq(fin_blk.status, "blocked")
 end

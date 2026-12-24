@@ -9,9 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
-	"unicode/utf8"
 
 	"github.com/WillBeebe/mater/effect/faripolicy"
 )
@@ -74,18 +72,12 @@ type RequestBinding struct {
 }
 
 func toFariBinding(b RequestBinding) faripolicy.RequestBindingInput {
-	return faripolicy.RequestBindingInput{
-		Destination:  b.Destination,
-		Conversation: b.Conversation,
-		Purpose:      b.Purpose,
-		BodyDigest:   b.BodyDigest,
-	}
+	return faripolicy.RequestBindingInput{Destination: b.Destination, Conversation: b.Conversation, Purpose: b.Purpose, BodyDigest: b.BodyDigest}
 }
 
 // Validate checks that all intake binding commitments are non-empty.
 func (b RequestBinding) Validate() error {
-	ok, err := faripolicy.TryValidateRequestBinding(toFariBinding(b))
-	if err != nil || !ok {
+	if ok, err := faripolicy.TryValidateRequestBinding(toFariBinding(b)); err != nil || !ok {
 		return errors.New("mater: incomplete request binding")
 	}
 	return nil
@@ -112,11 +104,10 @@ func CheckRequestReplay(existing *RequestBinding, incoming RequestBinding) Reque
 	if existing != nil {
 		prev = toFariBinding(*existing)
 	}
-	v, err := faripolicy.TryCheckRequestReplay(existing != nil, prev, toFariBinding(incoming))
-	if err != nil {
-		return ReplayConflict
+	if v, err := faripolicy.TryCheckRequestReplay(existing != nil, prev, toFariBinding(incoming)); err == nil {
+		return RequestReplayVerdict(v)
 	}
-	return RequestReplayVerdict(v)
+	return ReplayConflict
 }
 
 // DecisionKey identifies one committed decision step bound to an evidence pin.
@@ -130,12 +121,7 @@ type DecisionKey struct {
 // DecisionKeyFromGuard extracts the durable DecisionKey from g, omitting the
 // transient owner epoch and revision.
 func DecisionKeyFromGuard(g Guard) DecisionKey {
-	return DecisionKey{
-		Scope:   g.Owner.Scope,
-		Trigger: g.Trigger,
-		Step:    g.Step,
-		Version: g.Version,
-	}
+	return DecisionKey{Scope: g.Owner.Scope, Trigger: g.Trigger, Step: g.Step, Version: g.Version}
 }
 
 // Validate checks that k contains a valid Scope and non-empty trigger/version.
@@ -143,8 +129,7 @@ func (k DecisionKey) Validate() error {
 	if err := k.Scope.Validate(); err != nil {
 		return err
 	}
-	ok, err := faripolicy.TryValidateDecisionKey(true, k.Trigger, k.Version)
-	if err != nil || !ok {
+	if ok, err := faripolicy.TryValidateDecisionKey(true, k.Trigger, k.Version); err != nil || !ok {
 		return errors.New("mater: invalid decision key")
 	}
 	return nil
@@ -152,23 +137,13 @@ func (k DecisionKey) Validate() error {
 
 // Digest returns the canonical deterministic ID for k.
 func (k DecisionKey) Digest() string {
-	return TupleDigest(
-		"mater.decision/v1",
-		k.Scope.Tenant,
-		k.Scope.Application,
-		k.Scope.Subject,
-		k.Scope.Kind.String(),
-		k.Trigger,
-		strconv.FormatUint(k.Step, 10),
-		k.Version,
-	)
+	return TupleDigest("mater.decision/v1", k.Scope.Tenant, k.Scope.Application, k.Scope.Subject, k.Scope.Kind.String(), k.Trigger, strconv.FormatUint(k.Step, 10), k.Version)
 }
 
 // OperationID returns a stable, retry-invariant ID for (decisionID, slot).
 // Missing either input fails closed by returning "".
 func OperationID(decisionID, slot string) string {
-	ok, err := faripolicy.TryOperationIdInputsValid(decisionID, slot)
-	if err != nil || !ok {
+	if ok, err := faripolicy.TryOperationIdInputsValid(decisionID, slot); err != nil || !ok {
 		return ""
 	}
 	return TupleDigest("mater.operation/v1", decisionID, slot)
@@ -189,11 +164,7 @@ type Fence struct {
 
 // FenceFromGuard constructs a Fence from g and the current task lease generation.
 func FenceFromGuard(g Guard, taskGeneration uint64) Fence {
-	return Fence{
-		OwnerEpoch:     g.Owner.Epoch,
-		Revision:       g.Revision,
-		TaskGeneration: taskGeneration,
-	}
+	return Fence{OwnerEpoch: g.Owner.Epoch, Revision: g.Revision, TaskGeneration: taskGeneration}
 }
 
 func toFariFence(f Fence) faripolicy.FenceInput {
@@ -255,10 +226,8 @@ type BudgetLedgerSnapshot struct {
 // retained in FIFO order up to MaxSettledOps so long-running ledgers stay
 // bounded without losing Spent conservation.
 type BudgetLedger struct {
-	mu           sync.Mutex
-	state        faripolicy.BudgetLedgerState
-	settledOrder []string
-	maxSettled   int
+	mu    sync.Mutex
+	state faripolicy.BudgetLedgerState
 }
 
 // NewBudgetLedger creates a concurrency-safe BudgetLedger with capacity total
@@ -270,17 +239,17 @@ func NewBudgetLedger(total int64) (*BudgetLedger, error) {
 // NewBoundedBudgetLedger creates a concurrency-safe BudgetLedger with capacity
 // total and an explicit settled-op retention limit (1 <= maxSettledOps <= DefaultMaxSettledOps).
 func NewBoundedBudgetLedger(total int64, maxSettledOps int) (*BudgetLedger, error) {
-	if maxSettledOps < 1 || maxSettledOps > DefaultMaxSettledOps {
-		return nil, fmt.Errorf("%w: maxSettledOps=%d", ErrInvalidBudget, maxSettledOps)
+	out, err := faripolicy.TryBudgetLedgerNewBounded(total, int64(maxSettledOps))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidBudget, err)
 	}
-	out, err := faripolicy.TryBudgetLedgerNew(total)
-	if err != nil || !out.Ok {
+	if !out.Ok {
+		if out.Code == "bad_max_settled" {
+			return nil, fmt.Errorf("%w: maxSettledOps=%d", ErrInvalidBudget, maxSettledOps)
+		}
 		return nil, fmt.Errorf("%w: total=%d", ErrInvalidBudget, total)
 	}
-	return &BudgetLedger{
-		state:      out.State,
-		maxSettled: maxSettledOps,
-	}, nil
+	return &BudgetLedger{state: out.State}, nil
 }
 
 // RestoreBudgetLedger constructs a new BudgetLedger validated from snap.
@@ -290,13 +259,6 @@ func RestoreBudgetLedger(snap BudgetLedgerSnapshot) (*BudgetLedger, error) {
 		return nil, err
 	}
 	return l, nil
-}
-
-func (l *BudgetLedger) effectiveMaxSettledLocked() int {
-	if l.maxSettled < 1 || l.maxSettled > DefaultMaxSettledOps {
-		return DefaultMaxSettledOps
-	}
-	return l.maxSettled
 }
 
 func (l *BudgetLedger) applyOutcome(opID string, amount int64, out faripolicy.BudgetOutcome, err error) error {
@@ -323,12 +285,8 @@ func (l *BudgetLedger) applyOutcome(opID string, amount int64, out faripolicy.Bu
 	}
 }
 
-func validateBudgetOpID(opID string) bool {
-	return strings.TrimSpace(opID) != "" && len(opID) <= maxBudgetOpIDBytes && utf8.ValidString(opID)
-}
-
-func sortedMapEntries(m map[string]int64) []faripolicy.F5MapEntry[string, int64] {
-	if len(m) == 0 {
+func sortedMapEntries(m map[string]int64, limit int) []faripolicy.F5MapEntry[string, int64] {
+	if len(m) == 0 || len(m) > limit {
 		return make([]faripolicy.F5MapEntry[string, int64], 0)
 	}
 	keys := make([]string, 0, len(m))
@@ -345,13 +303,9 @@ func sortedMapEntries(m map[string]int64) []faripolicy.F5MapEntry[string, int64]
 
 // Reserve places a ceiling hold for opID before starting an external operation.
 func (l *BudgetLedger) Reserve(opID string, maxCost int64) error {
-	if l == nil {
-		return ErrInvalidBudget
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	out, err := faripolicy.TryBudgetLedgerReserve(l.state, opID, maxCost)
-	return l.applyOutcome(opID, maxCost, out, err)
+	return l.mutOp(opID, maxCost, func() (faripolicy.BudgetOutcome, error) {
+		return faripolicy.TryBudgetLedgerReserve(l.state, opID, maxCost)
+	})
 }
 
 // Settle finalizes a held reservation with actualCost (0 <= actualCost <= held)
@@ -359,63 +313,24 @@ func (l *BudgetLedger) Reserve(opID string, maxCost int64) error {
 // settled IDs reach MaxSettledOps, the oldest settled ID(s) are evicted in FIFO
 // order only if settlement succeeds; cumulative Spent is always conserved.
 func (l *BudgetLedger) Settle(opID string, actualCost int64) error {
-	if l == nil {
-		return ErrInvalidBudget
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	maxSettled := l.effectiveMaxSettledLocked()
-	candidate := l.state
-	evict := 0
-	if len(candidate.Settled.Entries) >= maxSettled {
-		evict = len(candidate.Settled.Entries) - maxSettled + 1
-		evictSet := make(map[string]struct{}, evict)
-		for i := 0; i < evict && i < len(l.settledOrder); i++ {
-			evictSet[l.settledOrder[i]] = struct{}{}
-		}
-		if len(evictSet) < evict {
-			for _, ent := range candidate.Settled.Entries {
-				if len(evictSet) >= evict {
-					break
-				}
-				evictSet[ent.Key] = struct{}{}
-			}
-		}
-		kept := make([]faripolicy.F5MapEntry[string, int64], 0, len(candidate.Settled.Entries)-len(evictSet))
-		for _, ent := range candidate.Settled.Entries {
-			if _, drop := evictSet[ent.Key]; !drop {
-				kept = append(kept, ent)
-			}
-		}
-		candidate.Settled = faripolicy.F5Map[string, int64]{Entries: kept}
-	}
-
-	out, err := faripolicy.TryBudgetLedgerSettle(candidate, opID, actualCost)
-	if err := l.applyOutcome(opID, actualCost, out, err); err != nil {
-		return err
-	}
-	if evict > 0 {
-		if evict >= len(l.settledOrder) {
-			l.settledOrder = l.settledOrder[:0]
-		} else {
-			copy(l.settledOrder, l.settledOrder[evict:])
-			l.settledOrder = l.settledOrder[:len(l.settledOrder)-evict]
-		}
-	}
-	l.settledOrder = append(l.settledOrder, opID)
-	return nil
+	return l.mutOp(opID, actualCost, func() (faripolicy.BudgetOutcome, error) {
+		return faripolicy.TryBudgetLedgerSettle(l.state, opID, actualCost)
+	})
 }
 
 // Release cancels an active hold when an operation is proven unused.
 func (l *BudgetLedger) Release(opID string) error {
+	return l.mutOp(opID, 0, func() (faripolicy.BudgetOutcome, error) { return faripolicy.TryBudgetLedgerRelease(l.state, opID) })
+}
+
+func (l *BudgetLedger) mutOp(opID string, amount int64, fn func() (faripolicy.BudgetOutcome, error)) error {
 	if l == nil {
 		return ErrInvalidBudget
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	out, err := faripolicy.TryBudgetLedgerRelease(l.state, opID)
-	return l.applyOutcome(opID, 0, out, err)
+	out, err := fn()
+	return l.applyOutcome(opID, amount, out, err)
 }
 
 // Snapshot returns a defensive, JSON-serializable copy of the ledger state.
@@ -425,7 +340,6 @@ func (l *BudgetLedger) Snapshot() BudgetLedgerSnapshot {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-
 	holds := make(map[string]int64, len(l.state.Holds.Entries))
 	for _, ent := range l.state.Holds.Entries {
 		holds[ent.Key] = ent.Val
@@ -434,14 +348,10 @@ func (l *BudgetLedger) Snapshot() BudgetLedgerSnapshot {
 	for _, ent := range l.state.Settled.Entries {
 		settled[ent.Key] = ent.Val
 	}
+	maxSettled, _ := faripolicy.TryBudgetLedgerEffectiveMax(l.state)
 	return BudgetLedgerSnapshot{
-		Total:         l.state.Total,
-		Held:          l.state.Held,
-		Spent:         l.state.Spent,
-		Holds:         holds,
-		Settled:       settled,
-		SettledOrder:  slices.Clone(l.settledOrder),
-		MaxSettledOps: l.effectiveMaxSettledLocked(),
+		Total: l.state.Total, Held: l.state.Held, Spent: l.state.Spent, Holds: holds,
+		Settled: settled, SettledOrder: slices.Clone(l.state.SettledOrder), MaxSettledOps: int(maxSettled),
 	}
 }
 
@@ -452,151 +362,75 @@ func (l *BudgetLedger) Restore(snap BudgetLedgerSnapshot) error {
 	if l == nil {
 		return ErrInvalidBudget
 	}
-	if snap.Total < 0 || snap.Spent < 0 || snap.Held < 0 {
-		return fmt.Errorf("%w: negative total/spent/held in snapshot", ErrInvalidBudget)
+	orderCap := snap.SettledOrder
+	if len(orderCap) > DefaultMaxSettledOps {
+		orderCap = orderCap[:DefaultMaxSettledOps]
 	}
-	if snap.Spent > snap.Total || snap.Held > snap.Total-snap.Spent {
-		return fmt.Errorf("%w: conservation violated (total=%d spent=%d held=%d)", ErrInvalidBudget, snap.Total, snap.Spent, snap.Held)
-	}
-	if snap.MaxSettledOps < 0 || snap.MaxSettledOps > DefaultMaxSettledOps {
-		return fmt.Errorf("%w: max_settled_ops=%d", ErrInvalidBudget, snap.MaxSettledOps)
-	}
-	maxSettled := snap.MaxSettledOps
-	if maxSettled == 0 {
-		maxSettled = DefaultMaxSettledOps
-	}
-	if len(snap.Holds) > DefaultMaxSettledOps {
-		return fmt.Errorf("%w: holds length %d exceeds limit %d", ErrInvalidBudget, len(snap.Holds), DefaultMaxSettledOps)
-	}
-	if len(snap.Settled) > maxSettled {
-		return fmt.Errorf("%w: settled length %d exceeds max_settled_ops %d", ErrInvalidBudget, len(snap.Settled), maxSettled)
-	}
-
-	var holdsSum int64
-	for opID, amt := range snap.Holds {
-		if !validateBudgetOpID(opID) || amt <= 0 {
-			return fmt.Errorf("%w: invalid hold entry %q=%d", ErrInvalidBudget, opID, amt)
-		}
-		if amt > snap.Held-holdsSum {
-			return fmt.Errorf("%w: holds sum exceeds declared held=%d", ErrInvalidBudget, snap.Held)
-		}
-		holdsSum += amt
-	}
-	if holdsSum != snap.Held {
-		return fmt.Errorf("%w: holds sum %d != declared held %d", ErrInvalidBudget, holdsSum, snap.Held)
-	}
-
-	var settledSum int64
-	for opID, amt := range snap.Settled {
-		if !validateBudgetOpID(opID) || amt < 0 {
-			return fmt.Errorf("%w: invalid settled entry %q=%d", ErrInvalidBudget, opID, amt)
-		}
-		if _, inHolds := snap.Holds[opID]; inHolds {
-			return fmt.Errorf("%w: %s present in both holds and settled", ErrReservationExists, opID)
-		}
-		if amt > snap.Spent-settledSum {
-			return fmt.Errorf("%w: settled sum exceeds declared spent=%d", ErrInvalidBudget, snap.Spent)
-		}
-		settledSum += amt
-	}
-
-	holdEntries := sortedMapEntries(snap.Holds)
-	settledEntries := sortedMapEntries(snap.Settled)
-
-	order := make([]string, 0, len(settledEntries))
-	seen := make(map[string]struct{}, len(settledEntries))
-	for _, opID := range snap.SettledOrder {
-		if _, ok := snap.Settled[opID]; !ok {
-			return fmt.Errorf("%w: settled_order references unknown op %q", ErrInvalidBudget, opID)
-		}
-		if _, dup := seen[opID]; dup {
-			return fmt.Errorf("%w: duplicate op %q in settled_order", ErrInvalidBudget, opID)
-		}
-		seen[opID] = struct{}{}
-		order = append(order, opID)
-	}
-	for _, ent := range settledEntries {
-		if _, ok := seen[ent.Key]; !ok {
-			order = append(order, ent.Key)
-		}
-	}
-
-	nextState := faripolicy.BudgetLedgerState{
-		Total:   snap.Total,
-		Held:    snap.Held,
-		Spent:   snap.Spent,
-		Holds:   faripolicy.F5Map[string, int64]{Entries: holdEntries},
-		Settled: faripolicy.F5Map[string, int64]{Entries: settledEntries},
-	}
-	if _, err := faripolicy.TryBudgetLedgerAvailable(nextState); err != nil {
+	out, err := faripolicy.TryBudgetLedgerRestore(
+		snap.Total, snap.Held, snap.Spent, int64(snap.MaxSettledOps),
+		int64(len(snap.Holds)), int64(len(snap.Settled)), int64(len(snap.SettledOrder)),
+		faripolicy.F5Map[string, int64]{Entries: sortedMapEntries(snap.Holds, DefaultMaxSettledOps)},
+		faripolicy.F5Map[string, int64]{Entries: sortedMapEntries(snap.Settled, DefaultMaxSettledOps)},
+		orderCap,
+	)
+	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidBudget, err)
 	}
-
+	if !out.Ok {
+		switch out.Code {
+		case "exists_held":
+			return fmt.Errorf("%w: present in both holds and settled", ErrReservationExists)
+		case "negative_totals":
+			return fmt.Errorf("%w: negative total/spent/held in snapshot", ErrInvalidBudget)
+		case "conservation":
+			return fmt.Errorf("%w: conservation violated (total=%d spent=%d held=%d)", ErrInvalidBudget, snap.Total, snap.Spent, snap.Held)
+		case "bad_max_settled":
+			return fmt.Errorf("%w: max_settled_ops=%d", ErrInvalidBudget, snap.MaxSettledOps)
+		case "holds_limit":
+			return fmt.Errorf("%w: holds length %d exceeds limit %d", ErrInvalidBudget, len(snap.Holds), DefaultMaxSettledOps)
+		case "settled_limit":
+			return fmt.Errorf("%w: settled length %d exceeds max_settled_ops %d", ErrInvalidBudget, len(snap.Settled), out.DetailI64)
+		case "holds_sum_mismatch":
+			return fmt.Errorf("%w: holds sum %d != declared held %d", ErrInvalidBudget, out.DetailI64, snap.Held)
+		default:
+			return fmt.Errorf("%w: %s", ErrInvalidBudget, out.Code)
+		}
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.state = nextState
-	l.settledOrder = order
-	l.maxSettled = maxSettled
+	l.state = out.State
 	return nil
+}
+
+func (l *BudgetLedger) readInt64(fn func() int64) int64 {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return fn()
 }
 
 // SettledCount returns the number of settled operation IDs currently retained.
 func (l *BudgetLedger) SettledCount() int {
-	if l == nil {
-		return 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.state.Settled.Entries)
+	return int(l.readInt64(func() int64 { return int64(len(l.state.Settled.Entries)) }))
 }
 
 // MaxSettledOps returns the configured settled-op retention ceiling.
 func (l *BudgetLedger) MaxSettledOps() int {
-	if l == nil {
-		return 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.effectiveMaxSettledLocked()
+	return int(l.readInt64(func() int64 { v, _ := faripolicy.TryBudgetLedgerEffectiveMax(l.state); return v }))
 }
 
 // Held returns the sum of currently active reservations.
-func (l *BudgetLedger) Held() int64 {
-	if l == nil {
-		return 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.state.Held
-}
+func (l *BudgetLedger) Held() int64 { return l.readInt64(func() int64 { return l.state.Held }) }
 
 // Available returns the unspent, unheld budget capacity.
 func (l *BudgetLedger) Available() int64 {
-	if l == nil {
-		return 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	v, _ := faripolicy.TryBudgetLedgerAvailable(l.state)
-	return v
+	return l.readInt64(func() int64 { v, _ := faripolicy.TryBudgetLedgerAvailable(l.state); return v })
 }
 
 // Total returns the total configured budget capacity.
-func (l *BudgetLedger) Total() int64 {
-	if l == nil {
-		return 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.state.Total
-}
+func (l *BudgetLedger) Total() int64 { return l.readInt64(func() int64 { return l.state.Total }) }
 
 // Spent returns the total settled expenditure.
-func (l *BudgetLedger) Spent() int64 {
-	if l == nil {
-		return 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.state.Spent
-}
+func (l *BudgetLedger) Spent() int64 { return l.readInt64(func() int64 { return l.state.Spent }) }

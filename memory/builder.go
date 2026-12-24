@@ -13,16 +13,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/WillBeebe/mater/memory/internal/faribuilder"
 	"github.com/WillBeebe/mater/memory/internal/farimemory"
 )
 
-const defaultPageSize = 64
+const (
+	defaultPageSize = 64
+	fariChunkSize   = 256
+)
 
 type candidate struct {
-	ev       Evidence
-	relKind  string
-	relTo    string
-	srcOrder int
+	ev      Evidence
+	relKind string
+	relTo   string
+	srcIdx  int
 }
 
 // buildGeneration scans sources deterministically by bounded page, classifies every
@@ -44,60 +48,38 @@ func buildGeneration(
 	if manifest.Tenant != tenant || manifest.Subject != subject {
 		return Generation{}, fmt.Errorf("%w: store=(%s,%s) manifest=(%s,%s)", ErrIdentityMismatch, tenant, subject, manifest.Tenant, manifest.Subject)
 	}
-
-	pageSize := opts.PageSize
-	if pageSize <= 0 {
-		pageSize = defaultPageSize
-	}
-	now := opts.Now
-	if now.IsZero() {
+	now := opts.Now.UTC()
+	if opts.Now.IsZero() {
 		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
 	}
 
 	sortedEntries := slices.Clone(manifest.Sources)
 	sort.Slice(sortedEntries, func(i, j int) bool {
-		if sortedEntries[i].SourceID != sortedEntries[j].SourceID {
-			return sortedEntries[i].SourceID < sortedEntries[j].SourceID
-		}
-		return sortedEntries[i].Placement < sortedEntries[j].Placement
+		c, err := faribuilder.TryCompareManifestEntry(cmpStr(sortedEntries[i].SourceID, sortedEntries[j].SourceID), cmpStr(sortedEntries[i].Placement, sortedEntries[j].Placement))
+		return err == nil && c < 0
 	})
-
-	manifestSet := make(map[string]SourceEntry, len(sortedEntries))
-	for _, e := range sortedEntries {
-		manifestSet[SourceKey(e.SourceID, e.Placement)] = e
+	manifestSet := make(map[string]int, len(sortedEntries))
+	covList := make([]*SourceCoverage, len(sortedEntries))
+	for i, e := range sortedEntries {
+		manifestSet[SourceKey(e.SourceID, e.Placement)] = i
+		covList[i] = &SourceCoverage{SourceID: e.SourceID, Placement: e.Placement, Role: e.Role}
+	}
+	covFor := func(skey string, rec SourceRecord) int {
+		if idx, ok := manifestSet[skey]; ok {
+			return idx
+		}
+		idx := len(covList)
+		manifestSet[skey] = idx
+		covList = append(covList, &SourceCoverage{SourceID: rec.SourceID, Placement: rec.Placement, Role: rec.Role})
+		return idx
 	}
 
 	report := GenerationReport{
-		Tenant:         tenant,
-		Subject:        subject,
-		ManifestID:     manifest.ManifestID,
-		PolicyRevision: manifest.PolicyRevision,
-		Status:         GenerationStaging,
-		BuiltAt:        now,
+		Tenant: tenant, Subject: subject, ManifestID: manifest.ManifestID,
+		PolicyRevision: manifest.PolicyRevision, Status: GenerationStaging, BuiltAt: now,
 	}
-
-	// M02: Require a single primary writer per lineage; competing primary writers
-	// across placements conflict regardless of wall clock.
-	srcInputs := make([]farimemory.SourceEntryInput, len(sortedEntries))
-	for i, e := range sortedEntries {
-		srcInputs[i] = farimemory.SourceEntryInput{
-			SourceId:  e.SourceID,
-			Placement: e.Placement,
-			Lineage:   e.Lineage,
-			Role:      string(e.Role),
-			Writer:    e.Writer,
-		}
-	}
-	if lcs, lerr := farimemory.TryCheckPrimaryWriterConflicts(srcInputs); lerr == nil {
-		for _, lc := range lcs {
-			report.Conflicts = append(report.Conflicts, ConflictDetail{
-				LogicalID:  lc.LogicalId,
-				Placements: lc.Placements,
-				Reason:     lc.Reason,
-			})
-		}
+	if err := checkPrimaryWriterConflicts(sortedEntries, &report); err != nil {
+		return Generation{}, err
 	}
 
 	priorCursors := make(map[string]PageCursor)
@@ -108,32 +90,18 @@ func buildGeneration(
 	}
 
 	var scanned []SourceRecord
-	covMap := make(map[string]*SourceCoverage, len(sortedEntries))
-	openKeysBySource := make(map[string]map[string]struct{}, len(sortedEntries))
 	var missingErr, accessErr error
-
-	for _, entry := range sortedEntries {
-		key := SourceKey(entry.SourceID, entry.Placement)
-		cov := &SourceCoverage{
-			SourceID:  entry.SourceID,
-			Placement: entry.Placement,
-			Role:      entry.Role,
-		}
-		covMap[key] = cov
-		openSet := make(map[string]struct{})
-		openKeysBySource[key] = openSet
-
-		priorCur := priorCursors[key]
+	for entryIdx, entry := range sortedEntries {
+		key, priorCur, cov := SourceKey(entry.SourceID, entry.Placement), priorCursors[SourceKey(entry.SourceID, entry.Placement)], covList[entryIdx]
+		cov.Cursor.HighWaterSeq = priorCur.HighWaterSeq
+		openSet := make(map[string]struct{}, len(priorCur.OpenKeys))
 		for _, k := range priorCur.OpenKeys {
 			openSet[k] = struct{}{}
 		}
-		cov.Cursor.HighWaterSeq = priorCur.HighWaterSeq
-
 		reader := lookupPagedSource(sources, entry)
 		if reader == nil {
 			if entry.Required {
-				report.MissingSources = append(report.MissingSources, key)
-				cov.Error = "missing required source"
+				report.MissingSources, cov.Error = append(report.MissingSources, key), "missing required source"
 				if missingErr == nil {
 					missingErr = fmt.Errorf("%w: %s", ErrMissingRequiredSource, key)
 				}
@@ -142,42 +110,39 @@ func buildGeneration(
 			}
 			continue
 		}
-
-		effPageSize := pageSize
-		if entry.MaxPageSize > 0 && entry.MaxPageSize < effPageSize {
-			effPageSize = entry.MaxPageSize
+		effPS, perr := faribuilder.TryResolveEffectivePageSize(int64(opts.PageSize), defaultPageSize, int64(entry.MaxPageSize))
+		if perr != nil {
+			return Generation{}, perr
 		}
-
-		offset := 0
-		pages := 0
-		maxPages := 100000
-		for pages < maxPages {
+		for offset, pages := 0, 0; pages < 100000; pages++ {
 			if err := ctx.Err(); err != nil {
 				return Generation{}, err
 			}
-			pages++
-			page, err := reader.ReadPage(ctx, entry, priorCur, offset, effPageSize)
-			if err != nil {
-				cov.Error = err.Error()
-				if accessErr == nil {
-					accessErr = fmt.Errorf("%w: %s: %v", ErrSourceInaccessible, key, err)
-				}
-				break
+			page, err := reader.ReadPage(ctx, entry, priorCur, offset, int(effPS))
+			step, stErr := faribuilder.TryEvalPageStep(err != nil, page.SourceMissing, page.Inaccessible, entry.Required, page.HasMore, int64(page.NextOffset), int64(offset))
+			if stErr != nil {
+				return Generation{}, stErr
 			}
-			if page.SourceMissing {
-				if entry.Required {
-					report.MissingSources = append(report.MissingSources, key)
-					cov.Error = "missing required source"
-					if missingErr == nil {
-						missingErr = fmt.Errorf("%w: %s", ErrMissingRequiredSource, key)
+			if step.Action == "read_err" || step.Action == "inaccessible" {
+				cov.Error = step.ErrorMsg
+				if err != nil {
+					cov.Error = err.Error()
+				}
+				if accessErr == nil {
+					if err != nil {
+						accessErr = fmt.Errorf("%w: %s: %v", ErrSourceInaccessible, key, err)
+					} else {
+						accessErr = fmt.Errorf("%w: %s", ErrSourceInaccessible, key)
 					}
 				}
 				break
 			}
-			if page.Inaccessible {
-				cov.Error = "source inaccessible"
-				if accessErr == nil {
-					accessErr = fmt.Errorf("%w: %s", ErrSourceInaccessible, key)
+			if step.Action == "missing" {
+				if step.MarkMissing {
+					report.MissingSources, cov.Error = append(report.MissingSources, key), step.ErrorMsg
+					if missingErr == nil {
+						missingErr = fmt.Errorf("%w: %s", ErrMissingRequiredSource, key)
+					}
 				}
 				break
 			}
@@ -188,43 +153,52 @@ func buildGeneration(
 			if page.Schema != "" {
 				cov.Schema = page.Schema
 			}
-			for _, rec := range page.Records {
-				// Bind source defaults when record leaves source/placement/role implicit.
-				if rec.SourceID == "" {
-					rec.SourceID = entry.SourceID
-				}
-				if rec.Placement == "" {
-					rec.Placement = entry.Placement
-				}
-				if rec.Lineage == "" {
-					rec.Lineage = entry.Lineage
-				}
-				if rec.Role == "" {
-					rec.Role = entry.Role
-				}
-				if rec.Seq > cov.Cursor.HighWaterSeq {
-					cov.Cursor.HighWaterSeq = rec.Seq
-				}
-				rk := effectiveRecordKey(rec)
-				switch rec.Status {
-				case RecordOpen:
-					if rk != "" {
-						openSet[rk] = struct{}{}
+			for start := 0; start < len(page.Records); start += fariChunkSize {
+				end := min(start+fariChunkSize, len(page.Records))
+				metas := make([]faribuilder.PageRecordMeta, end-start)
+				for i, rec := range page.Records[start:end] {
+					metas[i] = faribuilder.PageRecordMeta{
+						OrigIdx: int64(start + i), HasSourceId: rec.SourceID != "", HasPlacement: rec.Placement != "",
+						HasLineage: rec.Lineage != "", HasRole: rec.Role != "", HasEffectiveKey: effectiveRecordKey(rec) != "",
+						Seq: rec.Seq, Status: clampEnum(string(rec.Status)),
 					}
-				case RecordClosed, RecordDeleted:
-					delete(openSet, rk)
 				}
-				scanned = append(scanned, rec)
-				cov.Total++
+				out, bErr := faribuilder.TryBindAndTrackPageChunk(cov.Cursor.HighWaterSeq, metas)
+				if bErr != nil {
+					return Generation{}, bErr
+				}
+				cov.Cursor.HighWaterSeq = out.HighWaterSeq
+				for _, act := range out.Actions {
+					rec := page.Records[act.OrigIdx]
+					if act.BindSourceId {
+						rec.SourceID = entry.SourceID
+					}
+					if act.BindPlacement {
+						rec.Placement = entry.Placement
+					}
+					if act.BindLineage {
+						rec.Lineage = entry.Lineage
+					}
+					if act.BindRole {
+						rec.Role = entry.Role
+					}
+					if rk := effectiveRecordKey(rec); act.OpenKeyAction > 0 {
+						openSet[rk] = struct{}{}
+					} else if act.OpenKeyAction < 0 {
+						delete(openSet, rk)
+					}
+					scanned = append(scanned, rec)
+					cov.Total++
+				}
 			}
-			if !page.HasMore {
-				break
-			}
-			if page.NextOffset <= offset {
-				cov.Error = "non-advancing page cursor"
+			if step.Action == "non_advancing" {
+				cov.Error = step.ErrorMsg
 				if accessErr == nil {
 					accessErr = fmt.Errorf("%w: %s: non-advancing page offset", ErrSourceInaccessible, key)
 				}
+				break
+			}
+			if step.ShouldBreak {
 				break
 			}
 			offset = page.NextOffset
@@ -232,392 +206,572 @@ func buildGeneration(
 		if cov.Accessible && cov.Total == 0 {
 			cov.Empty = true
 		}
-		openSlice := make([]string, 0, len(openSet))
 		for k := range openSet {
-			openSlice = append(openSlice, k)
+			cov.Cursor.OpenKeys = append(cov.Cursor.OpenKeys, k)
 		}
-		sort.Strings(openSlice)
-		cov.Cursor.OpenKeys = openSlice
+		sort.Strings(cov.Cursor.OpenKeys)
 	}
 
 	report.Total = len(scanned)
 	sort.Strings(report.MissingSources)
 
-	// Carry forward valid records from prior generation only for sources still present
-	// in the current manifest when performing an incremental catch-up.
-	replayedKeys := make(map[string]struct{}, len(scanned))
-	deletedKeys := make(map[string]struct{})
-	for _, rec := range scanned {
-		skey := SourceKey(rec.SourceID, rec.Placement)
-		lkey := recordIdentityKey(rec)
-		replayedKeys[skey+"|"+lkey] = struct{}{}
-		if rec.Status == RecordDeleted {
-			deletedKeys[lkey] = struct{}{}
-		}
-	}
-
-	// Classify every newly scanned record once before grouping.
+	tenantH, subjectH := fariKey(tenant), fariKey(subject)
+	deletedKeys, updatedGroups := make(map[string]struct{}), make(map[string]struct{})
 	groups := make(map[string][]candidate)
 	var groupKeys []string
-
-	addToGroup := func(c candidate) {
-		k := candidateGroupKey(c.ev)
-		if _, exists := groups[k]; !exists {
-			groupKeys = append(groupKeys, k)
-		}
-		groups[k] = append(groups[k], c)
-	}
-
-	for _, rec := range scanned {
-		skey := SourceKey(rec.SourceID, rec.Placement)
-		cov := covMap[skey]
-		if cov == nil {
-			cov = &SourceCoverage{SourceID: rec.SourceID, Placement: rec.Placement, Role: rec.Role}
-			covMap[skey] = cov
-		}
-
-		computedDigest := sha256String(rec.Body)
-		decision, derr := farimemory.TryClassifySourceRecord(farimemory.RecordClassifyInput{
-			Tenant: rec.Tenant, Subject: rec.Subject, Role: string(rec.Role),
-			RecordKey: rec.RecordKey, Principal: rec.Principal, Conversation: rec.Conversation,
-			Author: rec.Author, Attribution: string(rec.Attribution), Status: string(rec.Status),
-			ClaimRef: rec.ClaimRef, Supersedes: rec.Supersedes, ContentDigest: rec.ContentDigest,
-			Fixture: rec.Fixture, HasCredentials: rec.HasCredentials,
-			RawToolOutput: rec.RawToolOutput, PrivateReasoning: rec.PrivateReasoning,
-		}, tenant, subject, computedDigest)
-		if derr != nil {
-			decision = "quarantine"
-		}
-		if decision == "exclude" {
-			cov.Excluded++
-			report.Excluded++
-			continue
-		}
-		if decision != "accept" {
-			cov.Quarantined++
-			report.Quarantined++
-			if decision == "quarantine_cycle" || decision == "quarantine_digest" {
-				cd := ConflictDetail{
-					LogicalID: effectiveLogicalID(rec), RecordKey: rec.RecordKey, Version: rec.Version,
-					Placements: []string{skey}, Reason: "self-referential correction cycle",
-				}
-				if decision == "quarantine_digest" {
-					cd.Reason = "content digest mismatch"
-					cd.Digests = []string{rec.ContentDigest, computedDigest}
-				}
-				report.Conflicts = append(report.Conflicts, cd)
+	for start := 0; start < len(scanned); start += fariChunkSize {
+		end := min(start+fariChunkSize, len(scanned))
+		chunk := make([]farimemory.ScannedRecordInput, end-start)
+		digests := make([]string, end-start)
+		srcIdxs := make([]int, end-start)
+		for i, rec := range scanned[start:end] {
+			sidx := covFor(SourceKey(rec.SourceID, rec.Placement), rec)
+			srcIdxs[i] = sidx
+			dig := sha256String(rec.Body)
+			digests[i] = dig
+			chunk[i] = farimemory.ScannedRecordInput{
+				OrigIdx: int64(start + i), SourceIdx: int64(sidx), Tenant: fariKey(rec.Tenant), Subject: fariKey(rec.Subject),
+				Role: clampEnum(string(rec.Role)), HasRecordKey: rec.RecordKey != "", HasPrincipal: rec.Principal != "",
+				HasConversation: rec.Conversation != "", HasAuthor: rec.Author != "", Attribution: clampEnum(string(rec.Attribution)),
+				Status: clampEnum(string(rec.Status)), ClaimRef: fariKey(rec.ClaimRef), Supersedes: fariKey(rec.Supersedes),
+				ContentDigest: fariKey(rec.ContentDigest), ComputedDigest: fariKey(dig),
+				Fixture: rec.Fixture, HasCredentials: rec.HasCredentials, RawToolOutput: rec.RawToolOutput, PrivateReasoning: rec.PrivateReasoning,
 			}
-			continue
 		}
-		rec.ContentDigest = computedDigest
-		if rec.Status == "" {
-			rec.Status = RecordClosed
+		res, berr := farimemory.TryClassifyScannedBatch(chunk, tenantH, subjectH)
+		if berr != nil {
+			return Generation{}, berr
 		}
-
-		ev := evidenceFromRecord(rec)
-		if recordMatchesRevocations(ev, activeRevocations) {
-			cov.Excluded++
-			report.Excluded++
-			continue
+		for _, idx := range res.DeletedIndices {
+			deletedKeys[recordIdentityKey(scanned[idx])] = struct{}{}
 		}
-		addToGroup(candidate{ev: ev, relKind: rec.RelationKind, relTo: rec.RelationTarget})
+		for _, sd := range res.SourceDeltas {
+			covList[sd.SourceIdx].Excluded += int(sd.Excluded)
+			covList[sd.SourceIdx].Quarantined += int(sd.Quarantined)
+		}
+		report.Excluded += int(res.ExcludedTotal)
+		report.Quarantined += int(res.QuarantinedTotal)
+		for _, sc := range res.Conflicts {
+			rec := scanned[sc.OrigIdx]
+			cd := ConflictDetail{
+				LogicalID: effectiveLogicalID(rec), RecordKey: rec.RecordKey, Version: rec.Version,
+				Placements: []string{SourceKey(rec.SourceID, rec.Placement)}, Reason: sc.Reason,
+			}
+			if sc.HasDigests {
+				cd.Digests = []string{rec.ContentDigest, digests[int(sc.OrigIdx)-start]}
+			}
+			report.Conflicts = append(report.Conflicts, cd)
+		}
+		for _, idx := range res.AcceptedIndices {
+			rec, sidx := scanned[idx], srcIdxs[int(idx)-start]
+			rec.ContentDigest = digests[int(idx)-start]
+			if rec.Status == "" {
+				rec.Status = RecordClosed
+			}
+			ev := evidenceFromRecord(rec)
+			if len(activeRevocations) > 0 && recordMatchesRevocations(ev, activeRevocations) {
+				covList[sidx].Excluded++
+				report.Excluded++
+				continue
+			}
+			gk := candidateGroupKey(ev)
+			if _, exists := groups[gk]; !exists {
+				groupKeys = append(groupKeys, gk)
+			}
+			updatedGroups[gk] = struct{}{}
+			groups[gk] = append(groups[gk], candidate{ev: ev, relKind: rec.RelationKind, relTo: rec.RelationTarget, srcIdx: sidx})
+		}
 	}
-
 	sort.Strings(groupKeys)
 
-	priorByGroup := make(map[string]Evidence)
+	priorByGroup := make(map[string]int)
+	var priorFlags []faribuilder.PriorCarryFlags
 	if opts.Incremental && prior != nil {
-		for _, prev := range prior.Evidence {
-			skey := SourceKey(prev.SourceID, prev.Placement)
-			if _, ok := manifestSet[skey]; !ok {
-				continue
+		priorFlags = make([]faribuilder.PriorCarryFlags, len(prior.Evidence))
+		for i, prev := range prior.Evidence {
+			_, inM := manifestSet[SourceKey(prev.SourceID, prev.Placement)]
+			_, del1 := deletedKeys[prev.RecordKey+"|"+prev.Author+"|"+string(prev.Attribution)+"|"+prev.Principal+"|"+prev.Conversation]
+			_, del2 := deletedKeys[prev.LogicalID+"|"+prev.Author+"|"+string(prev.Attribution)+"|"+prev.Principal+"|"+prev.Conversation]
+			priorFlags[i] = faribuilder.PriorCarryFlags{
+				OrigIdx: int64(i), InManifest: inM, Deleted: del1 || del2,
+				Revoked: len(activeRevocations) > 0 && recordMatchesRevocations(prev, activeRevocations),
 			}
-			lkey := prev.RecordKey + "|" + prev.Author + "|" + string(prev.Attribution) + "|" + prev.Principal + "|" + prev.Conversation
-			if _, deleted := deletedKeys[lkey]; deleted {
-				continue
+		}
+		for start := 0; start < len(priorFlags); start += fariChunkSize {
+			idxs, err := faribuilder.TryPlanPriorGroupsChunk(priorFlags[start:min(start+fariChunkSize, len(priorFlags))])
+			if err != nil {
+				return Generation{}, err
 			}
-			if _, deletedByRec := deletedKeys[prev.LogicalID+"|"+prev.Author+"|"+string(prev.Attribution)+"|"+prev.Principal+"|"+prev.Conversation]; deletedByRec {
-				continue
-			}
-			if recordMatchesRevocations(prev, activeRevocations) {
-				continue
-			}
-			gk := candidateGroupKey(prev)
-			priorByGroup[gk] = prev
-			if _, scannedAlready := groups[gk]; !scannedAlready {
-				// Retained unchanged item from prior generation; not re-counted in pass delta.
-				continue
+			for _, idx := range idxs {
+				priorByGroup[candidateGroupKey(prior.Evidence[idx])] = int(idx)
 			}
 		}
 	}
 
-	var resolvedEvidence []Evidence
-	retainedKeys := make(map[string]struct{})
-	var relSpecs []candidate
+	resolvedEvidence, relSpecs, retainedGroups, err := resolveAllCandidateGroups(groupKeys, groups, prior, priorByGroup, covList, &report)
+	if err != nil {
+		return Generation{}, err
+	}
 
-	// Resolve every scanned group once so Indexed + Excluded + Duplicates + Quarantined == Total.
-	for _, gk := range groupKeys {
-		batch := groups[gk]
-		// Verify immutable closed records cannot be silently rewritten or reopened without version advance.
-		var closedConflict *ConflictDetail
-		if prev, hasPrev := priorByGroup[gk]; hasPrev && prev.Status == RecordClosed {
-			for _, cur := range batch {
-				vc, vcErr := farimemory.TryClosedVersionConflict(cur.ev.Version, prev.Version, cur.ev.ContentDigest, prev.ContentDigest, string(cur.ev.Status), string(prev.Status))
-				if vcErr != nil || vc {
-					skey := SourceKey(cur.ev.SourceID, cur.ev.Placement)
-					closedConflict = &ConflictDetail{
-						LogicalID:  cur.ev.LogicalID,
-						RecordKey:  cur.ev.RecordKey,
-						Version:    cur.ev.Version,
-						Placements: []string{SourceKey(prev.SourceID, prev.Placement), skey},
-						Digests:    []string{prev.ContentDigest, cur.ev.ContentDigest},
-						Reason:     "closed record modified without version advance",
-					}
-					break
-				}
+	if opts.Incremental && prior != nil && len(priorFlags) > 0 {
+		relsByEv := make(map[string][]Relationship, len(prior.Relationships))
+		for _, r := range prior.Relationships {
+			for _, eid := range r.EvidenceIDs {
+				relsByEv[eid] = append(relsByEv[eid], r)
 			}
 		}
-		if closedConflict != nil {
-			report.Conflicts = append(report.Conflicts, *closedConflict)
-			for _, c := range batch {
-				skey := SourceKey(c.ev.SourceID, c.ev.Placement)
-				covMap[skey].Quarantined++
-				report.Quarantined++
-			}
-			continue
+		for i, prev := range prior.Evidence {
+			gk := candidateGroupKey(prev)
+			_, priorFlags[i].InRetained = retainedGroups[gk]
+			_, priorFlags[i].InUpdated = updatedGroups[gk]
 		}
-
-		// Rank candidates by RolePrecedence descending, then non-lossy before lossy.
-		// Wall-clock timestamps (UpdatedAt) are NEVER used to break ties or pick winners.
-		toRank := func(ev Evidence) farimemory.CandidateRankInput {
-			return farimemory.CandidateRankInput{
-				Role:          string(ev.Role),
-				Lossy:         ev.Lossy,
-				SourceId:      ev.SourceID,
-				Placement:     ev.Placement,
-				RecordKey:     ev.RecordKey,
-				ContentDigest: ev.ContentDigest,
-			}
-		}
-		sort.SliceStable(batch, func(i, j int) bool {
-			c, cerr := farimemory.TryCompareCandidatePriority(toRank(batch[i].ev), toRank(batch[j].ev))
+		for start := 0; start < len(priorFlags); start += fariChunkSize {
+			carryIdxs, cerr := faribuilder.TryPlanIncrementalCarryChunk(priorFlags[start:min(start+fariChunkSize, len(priorFlags))])
 			if cerr != nil {
-				return false
+				return Generation{}, cerr
 			}
-			return c < 0
-		})
-
-		top := batch[0]
-		topRank := top.ev.Role.Precedence()
-		topLossy := top.ev.Lossy
-
-		var topTier []candidate
-		var lowerTier []candidate
-		for _, c := range batch {
-			if c.ev.Role.Precedence() == topRank && c.ev.Lossy == topLossy {
-				topTier = append(topTier, c)
-			} else {
-				lowerTier = append(lowerTier, c)
-			}
-		}
-
-		// Detect equal-tier conflicts AND non-lossy divergent replicas regardless of timestamp.
-		// Local authoritative records cleanly outrank lossy/export copies (M03), whereas
-		// divergent non-export authoritative/replica bodies conflict across placements (M02).
-		var authoritativeTier []candidate
-		var lossyExportTier []candidate
-		if top.ev.Role != RoleExport && !top.ev.Lossy {
-			for _, c := range batch {
-				if c.ev.Role != RoleExport && !c.ev.Lossy {
-					authoritativeTier = append(authoritativeTier, c)
-				} else {
-					lossyExportTier = append(lossyExportTier, c)
+			for _, idx := range carryIdxs {
+				prev := prior.Evidence[idx]
+				resolvedEvidence = append(resolvedEvidence, prev)
+				for _, prevRel := range relsByEv[prev.ID] {
+					relSpecs = append(relSpecs, candidate{ev: prev, relKind: prevRel.Kind, relTo: prevRel.To})
 				}
-			}
-		} else {
-			authoritativeTier = topTier
-			lossyExportTier = lowerTier
-		}
-
-		digests := make(map[string]struct{})
-		placements := make([]string, 0, len(authoritativeTier))
-		placementSet := make(map[string]struct{})
-		tierInputs := make([]farimemory.CandidateTierInput, len(authoritativeTier))
-		for i, c := range authoritativeTier {
-			digests[c.ev.ContentDigest] = struct{}{}
-			p := SourceKey(c.ev.SourceID, c.ev.Placement)
-			if _, seen := placementSet[p]; !seen {
-				placementSet[p] = struct{}{}
-				placements = append(placements, p)
-			}
-			tierInputs[i] = farimemory.CandidateTierInput{
-				ContentDigest: c.ev.ContentDigest,
-				ClaimRef:      c.ev.ClaimRef,
-				Supersedes:    c.ev.Supersedes,
-				Build:         int64(c.ev.Build),
-				Verdict:       c.ev.Verdict,
-			}
-		}
-		topTierInput := farimemory.CandidateTierInput{
-			ContentDigest: top.ev.ContentDigest,
-			ClaimRef:      top.ev.ClaimRef,
-			Supersedes:    top.ev.Supersedes,
-			Build:         int64(top.ev.Build),
-			Verdict:       top.ev.Verdict,
-		}
-		conflict, cerr := farimemory.TryTierHasConflict(tierInputs, topTierInput)
-		conflict = cerr != nil || conflict
-
-		if conflict {
-			digestList := make([]string, 0, len(digests))
-			for d := range digests {
-				digestList = append(digestList, d)
-			}
-			sort.Strings(digestList)
-			sort.Strings(placements)
-			report.Conflicts = append(report.Conflicts, ConflictDetail{
-				LogicalID:  top.ev.LogicalID,
-				RecordKey:  top.ev.RecordKey,
-				Version:    top.ev.Version,
-				Placements: placements,
-				Digests:    digestList,
-				Reason:     "conflicting record bodies across placements",
-			})
-			for _, c := range batch {
-				skey := SourceKey(c.ev.SourceID, c.ev.Placement)
-				covMap[skey].Quarantined++
-				report.Quarantined++
-			}
-			continue
-		}
-
-		// Authoritative tier is consistent; winner is indexed, remaining identical copies
-		// and superseded lossy/export records are accounted cleanly as Duplicates.
-		winner := top.ev
-		wskey := SourceKey(winner.SourceID, winner.Placement)
-		covMap[wskey].Indexed++
-		report.Indexed++
-		resolvedEvidence = append(resolvedEvidence, winner)
-		retainedKeys[gk] = struct{}{}
-		if top.relKind != "" && top.relTo != "" {
-			relSpecs = append(relSpecs, top)
-		}
-
-		for _, dup := range authoritativeTier[1:] {
-			dskey := SourceKey(dup.ev.SourceID, dup.ev.Placement)
-			covMap[dskey].Duplicates++
-			report.Duplicates++
-		}
-		for _, sub := range lossyExportTier {
-			sskey := SourceKey(sub.ev.SourceID, sub.ev.Placement)
-			covMap[sskey].Duplicates++
-			report.Duplicates++
-		}
-	}
-
-	// Merge carried-forward prior records for incremental passes when not superseded/deleted.
-	if opts.Incremental && prior != nil {
-		for _, prev := range prior.Evidence {
-			skey := SourceKey(prev.SourceID, prev.Placement)
-			if _, ok := manifestSet[skey]; !ok {
-				continue
-			}
-			gk := candidateGroupKey(prev)
-			if _, replaced := retainedKeys[gk]; replaced {
-				continue
-			}
-			lkey := prev.RecordKey + "|" + prev.Author + "|" + string(prev.Attribution) + "|" + prev.Principal + "|" + prev.Conversation
-			lkeyAlt := prev.LogicalID + "|" + prev.Author + "|" + string(prev.Attribution) + "|" + prev.Principal + "|" + prev.Conversation
-			if _, del := deletedKeys[lkey]; del {
-				continue
-			}
-			if _, delAlt := deletedKeys[lkeyAlt]; delAlt {
-				continue
-			}
-			if _, updated := groups[gk]; updated {
-				// Current group quarantined or replaced this item.
-				continue
-			}
-			if recordMatchesRevocations(prev, activeRevocations) {
-				continue
-			}
-			resolvedEvidence = append(resolvedEvidence, prev)
-			for _, prevRel := range priorRelsForEvidence(prior.Relationships, prev.ID) {
-				relSpecs = append(relSpecs, candidate{ev: prev, relKind: prevRel.Kind, relTo: prevRel.To})
 			}
 		}
 	}
 
 	sortEvidenceCanonical(resolvedEvidence)
-	corrections := buildCorrections(resolvedEvidence)
-	relationships := buildRelationships(relSpecs)
-	episodes := buildEpisodes(resolvedEvidence, corrections)
+	corrections, err := buildCorrections(resolvedEvidence)
+	if err != nil {
+		return Generation{}, err
+	}
+	relationships, err := buildRelationships(relSpecs)
+	if err != nil {
+		return Generation{}, err
+	}
+	episodes, err := buildEpisodes(resolvedEvidence, corrections)
+	if err != nil {
+		return Generation{}, err
+	}
 
-	// Sort coverage deterministically by source key.
-	report.Sources = make([]SourceCoverage, 0, len(sortedEntries))
-	for _, entry := range sortedEntries {
-		cov := covMap[SourceKey(entry.SourceID, entry.Placement)]
-		report.Sources = append(report.Sources, *cov)
+	report.Sources = make([]SourceCoverage, len(sortedEntries))
+	for i := range sortedEntries {
+		report.Sources[i] = *covList[i]
 	}
 	report.CorpusSize = len(resolvedEvidence)
-
-	// Compute deterministic logical digest across canonical corpus and conflicts
-	// excluding ephemeral timestamps or build run IDs.
 	logicalDigest := computeLogicalDigest(tenant, subject, manifest.PolicyRevision, resolvedEvidence, episodes, relationships, corrections, report.Conflicts)
 	report.LogicalDigest = logicalDigest
-
 	genID := tupleDigest("gen-id/v1", tenant, subject, manifest.ManifestID, manifest.PolicyRevision, logicalDigest, strconv.FormatUint(seq, 10))[:24]
 	report.GenerationID = genID
 	pin := tupleDigest("pin/v1", tenant, subject, manifest.ManifestID, manifest.PolicyRevision, logicalDigest, genID)
 
 	gen := Generation{
-		ID:             genID,
-		Sequence:       seq,
-		Tenant:         tenant,
-		Subject:        subject,
-		PolicyRevision: manifest.PolicyRevision,
-		Pin:            pin,
-		Manifest:       cloneManifest(manifest),
-		Report:         report,
-		Evidence:       resolvedEvidence,
-		Episodes:       episodes,
-		Relationships:  relationships,
-		Corrections:    corrections,
-		CreatedAt:      now,
+		ID: genID, Sequence: seq, Tenant: tenant, Subject: subject, PolicyRevision: manifest.PolicyRevision, Pin: pin,
+		Manifest: cloneManifest(manifest), Report: report, Evidence: resolvedEvidence, Episodes: episodes,
+		Relationships: relationships, Corrections: corrections, CreatedAt: now,
 	}
-
-	st, _ := farimemory.TrySelectGenerationStatus(missingErr != nil, accessErr != nil, int64(len(gen.Report.Conflicts)), opts.AutoActivate)
-	gen.Report.Status = GenerationStatus(st)
-	if missingErr != nil {
+	fin, finErr := farimemory.TryFinalizeGenerationOutcome(missingErr != nil, accessErr != nil, int64(len(gen.Report.Conflicts)), opts.AutoActivate)
+	if finErr != nil {
+		return Generation{}, finErr
+	}
+	gen.Report.Status = GenerationStatus(fin.Status)
+	switch fin.ErrKind {
+	case "missing":
 		gen.Report.BlockedReason = missingErr.Error()
 		return gen, missingErr
-	}
-	if accessErr != nil {
+	case "access":
 		gen.Report.BlockedReason = accessErr.Error()
 		return gen, accessErr
-	}
-	if len(gen.Report.Conflicts) > 0 {
+	case "conflict":
 		gen.Report.BlockedReason = fmt.Sprintf("%d conflict(s) detected across placements", len(gen.Report.Conflicts))
 		return gen, fmt.Errorf("%w: %s", ErrGenerationConflict, gen.Report.BlockedReason)
 	}
-	if opts.AutoActivate {
+	if fin.SetActivatedAt {
 		gen.ActivatedAt = now
 	}
 	return gen, nil
 }
 
-func lookupPagedSource(sources map[string]PagedSource, entry SourceEntry) PagedSource {
-	if sources == nil {
+func entryToFariInput(idx int, e SourceEntry) farimemory.SourceEntryInput {
+	return farimemory.SourceEntryInput{
+		OrigIdx: int64(idx), SourceId: fariKey(e.SourceID), Placement: fariKey(e.Placement),
+		SourceKey: fariKey(SourceKey(e.SourceID, e.Placement)), Lineage: fariKey(e.Lineage),
+		Role: clampEnum(string(e.Role)), Writer: fariKey(e.Writer),
+	}
+}
+
+func checkPrimaryWriterConflicts(sortedEntries []SourceEntry, report *GenerationReport) error {
+	byLin := make(map[string][]int)
+	var lins []string
+	for i, e := range sortedEntries {
+		if _, ok := byLin[e.Lineage]; !ok {
+			lins = append(lins, e.Lineage)
+		}
+		byLin[e.Lineage] = append(byLin[e.Lineage], i)
+	}
+	sort.Strings(lins)
+	var batch []farimemory.SourceEntryInput
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		lcs, err := farimemory.TryCheckPrimaryWriterConflictsChunk(batch)
+		batch = batch[:0]
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidManifest, err)
+		}
+		for _, lc := range lcs {
+			pls := make([]string, len(lc.MemberIndices))
+			for i, idx := range lc.MemberIndices {
+				pls[i] = SourceKey(sortedEntries[idx].SourceID, sortedEntries[idx].Placement)
+			}
+			sort.Strings(pls)
+			report.Conflicts = append(report.Conflicts, ConflictDetail{LogicalID: "lineage:" + sortedEntries[lc.MemberIndices[0]].Lineage, Placements: pls, Reason: lc.Reason})
+		}
 		return nil
 	}
-	if s, ok := sources[SourceKey(entry.SourceID, entry.Placement)]; ok && s != nil {
-		return s
+	for _, lin := range lins {
+		idxs := byLin[lin]
+		if len(idxs) > fariChunkSize {
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := checkOversizeLineageConflict(sortedEntries, idxs, report); err != nil {
+				return err
+			}
+			continue
+		}
+		if len(batch)+len(idxs) > fariChunkSize && len(batch) > 0 {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		for _, idx := range idxs {
+			batch = append(batch, entryToFariInput(idx, sortedEntries[idx]))
+		}
 	}
-	// Convenience fallback when a manifest maps one placement per sourceID.
-	if s, ok := sources[entry.SourceID]; ok && s != nil {
-		return s
+	return flush()
+}
+
+func checkOversizeLineageConflict(sortedEntries []SourceEntry, idxs []int, report *GenerationReport) error {
+	var repPrimary *farimemory.SourceEntryInput
+	var pls []string
+	conflictReason, step := "", fariChunkSize-1
+	for _, idx := range idxs {
+		if sortedEntries[idx].Role == RolePrimary {
+			pls = append(pls, SourceKey(sortedEntries[idx].SourceID, sortedEntries[idx].Placement))
+		}
+	}
+	for start := 0; start < len(idxs); start += step {
+		sub := make([]farimemory.SourceEntryInput, 0, 1+min(step, len(idxs)-start))
+		if repPrimary != nil {
+			sub = append(sub, *repPrimary)
+		}
+		for _, idx := range idxs[start:min(start+step, len(idxs))] {
+			in := entryToFariInput(idx, sortedEntries[idx])
+			if repPrimary == nil && sortedEntries[idx].Role == RolePrimary {
+				cp := in
+				repPrimary = &cp
+			}
+			sub = append(sub, in)
+		}
+		lcs, err := farimemory.TryCheckPrimaryWriterConflictsChunk(sub)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidManifest, err)
+		}
+		if len(lcs) > 0 && conflictReason == "" {
+			conflictReason = lcs[0].Reason
+		}
+	}
+	if conflictReason != "" && len(pls) > 0 {
+		sort.Strings(pls)
+		report.Conflicts = append(report.Conflicts, ConflictDetail{LogicalID: "lineage:" + sortedEntries[idxs[0]].Lineage, Placements: pls, Reason: conflictReason})
 	}
 	return nil
+}
+
+func appendUniqueSorted(dst []string, seen map[string]struct{}) []string {
+	for k := range seen {
+		dst = append(dst, k)
+	}
+	sort.Strings(dst)
+	return dst
+}
+
+func computeTieRanks(batch []candidate) []int64 {
+	ranks := make([]int64, len(batch))
+	if len(batch) <= 1 {
+		return ranks
+	}
+	ord := make([]int, len(batch))
+	for i := range batch {
+		ord[i] = i
+	}
+	cmp := func(a, b Evidence) int8 {
+		for _, c := range []int8{cmpStr(a.SourceID, b.SourceID), cmpStr(a.Placement, b.Placement), cmpStr(a.RecordKey, b.RecordKey), cmpStr(a.ContentDigest, b.ContentDigest)} {
+			if c != 0 {
+				return c
+			}
+		}
+		return 0
+	}
+	sort.Slice(ord, func(i, j int) bool { return cmp(batch[ord[i]].ev, batch[ord[j]].ev) < 0 })
+	for i, r := 0, int64(0); i < len(ord); i++ {
+		if i > 0 && cmp(batch[ord[i-1]].ev, batch[ord[i]].ev) != 0 {
+			r++
+		}
+		ranks[ord[i]] = r
+	}
+	return ranks
+}
+
+func candidateToMeta(origIdx int, c candidate, gk string, tieRank int64) faribuilder.CandidateMeta {
+	ev := c.ev
+	return faribuilder.CandidateMeta{
+		OrigIdx: int64(origIdx), SourceIdx: int64(c.srcIdx), GroupKey: gk, Version: ev.Version,
+		Role: clampEnum(string(ev.Role)), Lossy: ev.Lossy, TieRank: tieRank, ContentDigest: fariKey(ev.ContentDigest),
+		ClaimRef: fariKey(ev.ClaimRef), Supersedes: fariKey(ev.Supersedes), Build: int64(ev.Build), Verdict: fariKey(ev.Verdict), Status: clampEnum(string(ev.Status)),
+	}
+}
+
+func resolveAllCandidateGroups(
+	groupKeys []string, groups map[string][]candidate, prior *Generation, priorByGroup map[string]int,
+	covList []*SourceCoverage, report *GenerationReport,
+) ([]Evidence, []candidate, map[string]struct{}, error) {
+	var resolvedEvidence []Evidence
+	var relSpecs []candidate
+	retainedGroups := make(map[string]struct{}, len(groupKeys))
+	var chunkCands []candidate
+	var chunkMetas []faribuilder.CandidateMeta
+	var chunkPriors []faribuilder.PriorGroupMeta
+	seenPriors := make(map[string]struct{})
+	flush := func() error {
+		if len(chunkMetas) == 0 {
+			return nil
+		}
+		res, err := faribuilder.TryResolveCandidateGroupsChunk(chunkMetas, chunkPriors)
+		if err != nil {
+			return err
+		}
+		for _, conf := range res.Conflicts {
+			rep := chunkCands[conf.RepOrigIdx].ev
+			if conf.IsClosedConflict && prior != nil && conf.PriorIdx >= 0 {
+				prev := prior.Evidence[conf.PriorIdx]
+				report.Conflicts = append(report.Conflicts, ConflictDetail{
+					LogicalID: rep.LogicalID, RecordKey: rep.RecordKey, Version: rep.Version,
+					Placements: []string{SourceKey(prev.SourceID, prev.Placement), SourceKey(rep.SourceID, rep.Placement)},
+					Digests:    []string{prev.ContentDigest, rep.ContentDigest}, Reason: conf.Reason,
+				})
+				continue
+			}
+			plcs := make([]string, len(conf.PlacementSourceIdxs))
+			for i, sIdx := range conf.PlacementSourceIdxs {
+				plcs[i] = SourceKey(covList[sIdx].SourceID, covList[sIdx].Placement)
+			}
+			digs := make([]string, len(conf.DigestOrigIdxs))
+			for i, oIdx := range conf.DigestOrigIdxs {
+				digs[i] = chunkCands[oIdx].ev.ContentDigest
+			}
+			sort.Strings(plcs)
+			sort.Strings(digs)
+			report.Conflicts = append(report.Conflicts, ConflictDetail{
+				LogicalID: rep.LogicalID, RecordKey: rep.RecordKey, Version: rep.Version, Placements: plcs, Digests: digs, Reason: conf.Reason,
+			})
+		}
+		for _, d := range res.SourceDeltas {
+			covList[d.SourceIdx].Indexed += int(d.Indexed)
+			covList[d.SourceIdx].Duplicates += int(d.Duplicates)
+			covList[d.SourceIdx].Quarantined += int(d.Quarantined)
+		}
+		report.Indexed += int(res.IndexedTotal)
+		report.Duplicates += int(res.DuplicatesTotal)
+		report.Quarantined += int(res.QuarantinedTotal)
+		for _, wIdx := range res.WinnerIndices {
+			top := chunkCands[wIdx]
+			resolvedEvidence = append(resolvedEvidence, top.ev)
+			if top.relKind != "" && top.relTo != "" {
+				relSpecs = append(relSpecs, top)
+			}
+		}
+		for _, rk := range res.RetainedGroupKeys {
+			retainedGroups[rk] = struct{}{}
+		}
+		chunkCands, chunkMetas, chunkPriors = chunkCands[:0], chunkMetas[:0], chunkPriors[:0]
+		clear(seenPriors)
+		return nil
+	}
+	for _, gk := range groupKeys {
+		batch := groups[gk]
+		if len(batch) > fariChunkSize {
+			if err := flush(); err != nil {
+				return nil, nil, nil, err
+			}
+			w, rel, ret, oerr := resolveOversizeCandidateGroup(gk, batch, prior, priorByGroup, covList, report)
+			if oerr != nil {
+				return nil, nil, nil, oerr
+			}
+			if ret {
+				retainedGroups[gk] = struct{}{}
+			}
+			if w != nil {
+				resolvedEvidence = append(resolvedEvidence, *w)
+				if rel != nil {
+					relSpecs = append(relSpecs, *rel)
+				}
+			}
+			continue
+		}
+		if len(chunkMetas)+len(batch) > fariChunkSize && len(chunkMetas) > 0 {
+			if err := flush(); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		ranks := computeTieRanks(batch)
+		if pIdx, hasPrior := priorByGroup[gk]; hasPrior && prior != nil {
+			if _, ok := seenPriors[gk]; !ok {
+				prev := prior.Evidence[pIdx]
+				seenPriors[gk] = struct{}{}
+				chunkPriors = append(chunkPriors, faribuilder.PriorGroupMeta{GroupKey: gk, PriorIdx: int64(pIdx), Version: prev.Version, ContentDigest: fariKey(prev.ContentDigest), Status: clampEnum(string(prev.Status))})
+			}
+		}
+		for i, c := range batch {
+			localIdx := len(chunkCands)
+			chunkCands = append(chunkCands, c)
+			chunkMetas = append(chunkMetas, candidateToMeta(localIdx, c, gk, ranks[i]))
+		}
+	}
+	return resolvedEvidence, relSpecs, retainedGroups, flush()
+}
+
+func resolveOversizeCandidateGroup(
+	gk string, batch []candidate, prior *Generation, priorByGroup map[string]int,
+	covList []*SourceCoverage, report *GenerationReport,
+) (*Evidence, *candidate, bool, error) {
+	ranks, step := computeTieRanks(batch), fariChunkSize-1
+	quarantineAll := func() (*Evidence, *candidate, bool, error) {
+		for _, c := range batch {
+			covList[c.srcIdx].Quarantined++
+			report.Quarantined++
+		}
+		return nil, nil, false, nil
+	}
+	toSubMetas := func(head int, sl []int, from, to int) []faribuilder.CandidateMeta {
+		sub := make([]faribuilder.CandidateMeta, 0, 1+to-from)
+		if head >= 0 {
+			sub = append(sub, candidateToMeta(head, batch[head], gk, ranks[head]))
+		}
+		for i := from; i < to; i++ {
+			idx := i
+			if sl != nil {
+				idx = sl[i]
+			}
+			sub = append(sub, candidateToMeta(idx, batch[idx], gk, ranks[idx]))
+		}
+		return sub
+	}
+	var priors []faribuilder.PriorGroupMeta
+	hasClosedPrior := false
+	if pIdx, hasPrior := priorByGroup[gk]; hasPrior && prior != nil {
+		prev := prior.Evidence[pIdx]
+		hasClosedPrior = prev.Status == RecordClosed
+		priors = []faribuilder.PriorGroupMeta{{GroupKey: gk, PriorIdx: int64(pIdx), Version: prev.Version, ContentDigest: fariKey(prev.ContentDigest), Status: clampEnum(string(prev.Status))}}
+	}
+	// Pass 1: scan exact scan order for closed-prior modification conflicts.
+	if hasClosedPrior {
+		for start := 0; start < len(batch); start += fariChunkSize {
+			res, err := faribuilder.TryResolveCandidateGroupsChunk(toSubMetas(-1, nil, start, min(start+fariChunkSize, len(batch))), priors)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if len(res.Conflicts) > 0 && res.Conflicts[0].IsClosedConflict && res.Conflicts[0].PriorIdx >= 0 {
+				conf := res.Conflicts[0]
+				prev, rep := prior.Evidence[conf.PriorIdx], batch[conf.RepOrigIdx].ev
+				report.Conflicts = append(report.Conflicts, ConflictDetail{
+					LogicalID: rep.LogicalID, RecordKey: rep.RecordKey, Version: rep.Version,
+					Placements: []string{SourceKey(prev.SourceID, prev.Placement), SourceKey(rep.SourceID, rep.Placement)},
+					Digests:    []string{prev.ContentDigest, rep.ContentDigest}, Reason: conf.Reason,
+				})
+				return quarantineAll()
+			}
+		}
+	}
+	// Pass 2: fold 255-entry chunks with priors=nil to find global priority topIdx.
+	topIdx := 0
+	for start := 1; start < len(batch); start += step {
+		res, err := faribuilder.TryResolveCandidateGroupsChunk(toSubMetas(topIdx, nil, start, min(start+step, len(batch))), nil)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if len(res.Conflicts) > 0 {
+			topIdx = int(res.Conflicts[0].RepOrigIdx)
+		} else if len(res.WinnerIndices) > 0 {
+			topIdx = int(res.WinnerIndices[0])
+		}
+	}
+	// Partition non-top candidates into the global auth tier via exported Fari helper.
+	topRole, topLossy := clampEnum(string(batch[topIdx].ev.Role)), batch[topIdx].ev.Lossy
+	var authOthers []int
+	for i, c := range batch {
+		if i == topIdx {
+			continue
+		}
+		if inAuth, err := faribuilder.TryCandidateInAuthTier(clampEnum(string(c.ev.Role)), c.ev.Lossy, topRole, topLossy); err != nil {
+			return nil, nil, false, err
+		} else if inAuth {
+			authOthers = append(authOthers, i)
+		}
+	}
+	// Pass 3: fold authOthers in 255-entry chunks with topIdx ALWAYS prepended.
+	hadConflict, retained, conflictReason := false, false, ""
+	for start := 0; start == 0 || start < len(authOthers); start += step {
+		res, err := faribuilder.TryResolveCandidateGroupsChunk(toSubMetas(topIdx, authOthers, start, min(start+step, len(authOthers))), nil)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if len(res.Conflicts) > 0 {
+			hadConflict = true
+			if conflictReason == "" {
+				conflictReason = res.Conflicts[0].Reason
+			}
+		} else {
+			retained = retained || len(res.RetainedGroupKeys) > 0
+		}
+	}
+	if hadConflict {
+		plcSet, digSet := make(map[string]struct{}), make(map[string]struct{})
+		for _, idx := range append([]int{topIdx}, authOthers...) {
+			c := batch[idx]
+			plcSet[SourceKey(covList[c.srcIdx].SourceID, covList[c.srcIdx].Placement)] = struct{}{}
+			digSet[c.ev.ContentDigest] = struct{}{}
+		}
+		rep := batch[topIdx].ev
+		report.Conflicts = append(report.Conflicts, ConflictDetail{
+			LogicalID: rep.LogicalID, RecordKey: rep.RecordKey, Version: rep.Version,
+			Placements: appendUniqueSorted(nil, plcSet), Digests: appendUniqueSorted(nil, digSet), Reason: conflictReason,
+		})
+		return quarantineAll()
+	}
+	for i, c := range batch {
+		if i == topIdx {
+			covList[c.srcIdx].Indexed++
+			report.Indexed++
+		} else {
+			covList[c.srcIdx].Duplicates++
+			report.Duplicates++
+		}
+	}
+	top := batch[topIdx]
+	if top.relKind != "" && top.relTo != "" {
+		return &top.ev, &top, retained, nil
+	}
+	return &top.ev, nil, retained, nil
+}
+
+func lookupPagedSource(sources map[string]PagedSource, entry SourceEntry) PagedSource {
+	if s := sources[SourceKey(entry.SourceID, entry.Placement)]; s != nil {
+		return s
+	}
+	return sources[entry.SourceID]
 }
 
 func effectiveRecordKey(r SourceRecord) string {
@@ -639,300 +793,230 @@ func recordIdentityKey(r SourceRecord) string {
 }
 
 func candidateGroupKey(ev Evidence) string {
-	return tupleDigest("cand/v1",
-		ev.Tenant,
-		ev.Subject,
-		ev.Principal,
-		ev.Conversation,
-		ev.Purpose,
-		ev.Task,
-		ev.LogicalID,
-		ev.Author,
-		string(ev.Attribution),
-	)
+	return tupleDigest("cand/v1", ev.Tenant, ev.Subject, ev.Principal, ev.Conversation, ev.Purpose, ev.Task, ev.LogicalID, ev.Author, string(ev.Attribution))
 }
 
 func evidenceFromRecord(r SourceRecord) Evidence {
-	lid := effectiveLogicalID(r)
-	labels := slices.Clone(r.AccessLabels)
+	lid, labels := effectiveLogicalID(r), slices.Clone(r.AccessLabels)
 	sort.Strings(labels)
 	var meta map[string]string
 	if len(r.Metadata) > 0 {
 		meta = maps.Clone(r.Metadata)
 	}
-	id := tupleDigest("ev/v1",
-		r.Tenant,
-		r.Subject,
-		r.Principal,
-		r.Conversation,
-		r.Purpose,
-		r.Task,
-		r.Lineage,
-		r.RecordKey,
-		lid,
-		strconv.FormatUint(r.Version, 10),
-		r.Author,
-		string(r.Attribution),
-		r.ContentDigest,
-	)
+	id := tupleDigest("ev/v1", r.Tenant, r.Subject, r.Principal, r.Conversation, r.Purpose, r.Task,
+		r.Lineage, r.RecordKey, lid, strconv.FormatUint(r.Version, 10), r.Author, string(r.Attribution), r.ContentDigest)
 	return Evidence{
-		ID:               id,
-		Tenant:           r.Tenant,
-		Subject:          r.Subject,
-		Principal:        r.Principal,
-		Conversation:     r.Conversation,
-		Purpose:          r.Purpose,
-		Task:             r.Task,
-		SourceID:         r.SourceID,
-		Placement:        r.Placement,
-		Lineage:          r.Lineage,
-		Role:             r.Role,
-		RecordKey:        r.RecordKey,
-		LogicalID:        lid,
-		Version:          r.Version,
-		Seq:              r.Seq,
-		ContentDigest:    r.ContentDigest,
-		Author:           r.Author,
-		Attribution:      r.Attribution,
-		HistoricalRole:   r.HistoricalRole,
-		Locator:          r.Locator,
-		AccessLabels:     labels,
-		Title:            r.Title,
-		Body:             r.Body,
-		ClaimRef:         r.ClaimRef,
-		Supersedes:       r.Supersedes,
-		CorrectionGround: r.CorrectionGround,
-		Build:            r.Build,
-		Verifier:         r.Verifier,
-		Verdict:          r.Verdict,
-		Veto:             r.Veto,
-		VetoReason:       r.VetoReason,
-		OpenQuestion:     r.OpenQuestion,
-		EventTime:        r.EventTime.UTC(),
-		RecordedTime:     r.RecordedTime.UTC(),
-		Status:           r.Status,
-		Lossy:            r.Lossy,
-		Metadata:         meta,
+		ID: id, Tenant: r.Tenant, Subject: r.Subject, Principal: r.Principal, Conversation: r.Conversation,
+		Purpose: r.Purpose, Task: r.Task, SourceID: r.SourceID, Placement: r.Placement, Lineage: r.Lineage,
+		Role: r.Role, RecordKey: r.RecordKey, LogicalID: lid, Version: r.Version, Seq: r.Seq,
+		ContentDigest: r.ContentDigest, Author: r.Author, Attribution: r.Attribution, HistoricalRole: r.HistoricalRole,
+		Locator: r.Locator, AccessLabels: labels, Title: r.Title, Body: r.Body, ClaimRef: r.ClaimRef,
+		Supersedes: r.Supersedes, CorrectionGround: r.CorrectionGround, Build: r.Build, Verifier: r.Verifier,
+		Verdict: r.Verdict, Veto: r.Veto, VetoReason: r.VetoReason, OpenQuestion: r.OpenQuestion,
+		EventTime: r.EventTime.UTC(), RecordedTime: r.RecordedTime.UTC(), Status: r.Status, Lossy: r.Lossy, Metadata: meta,
 	}
 }
 
 func sortEvidenceCanonical(evs []Evidence) {
-	toSortInput := func(e Evidence) farimemory.EvidenceSortInput {
-		return farimemory.EvidenceSortInput{
-			Principal:    e.Principal,
-			Conversation: e.Conversation,
-			Purpose:      e.Purpose,
-			Task:         e.Task,
-			Seq:          e.Seq,
-			EventSec:     e.EventTime.Unix(),
-			EventNsec:    int64(e.EventTime.Nanosecond()),
-			RecordKey:    e.RecordKey,
-			Author:       e.Author,
-			Attribution:  string(e.Attribution),
-			Id:           e.ID,
-		}
+	if len(evs) <= 1 {
+		return
 	}
 	sort.Slice(evs, func(i, j int) bool {
-		c, cerr := farimemory.TryCompareEvidenceCanonical(toSortInput(evs[i]), toSortInput(evs[j]))
-		return cerr == nil && c < 0
+		a, b := evs[i], evs[j]
+		c, err := farimemory.TryCompareEvidenceKeyOrder(
+			cmpStr(a.Principal, b.Principal), cmpStr(a.Conversation, b.Conversation), cmpStr(a.Purpose, b.Purpose),
+			cmpStr(a.Task, b.Task), a.Seq, b.Seq, a.EventTime.Unix(), b.EventTime.Unix(),
+			int64(a.EventTime.Nanosecond()), int64(b.EventTime.Nanosecond()),
+			cmpStr(a.RecordKey, b.RecordKey), cmpStr(a.Author, b.Author),
+			cmpStr(string(a.Attribution), string(b.Attribution)), cmpStr(a.ID, b.ID),
+		)
+		return err == nil && c < 0
 	})
 }
 
-func buildCorrections(evs []Evidence) []Correction {
+func buildCorrections(evs []Evidence) ([]Correction, error) {
 	var out []Correction
-	for _, ev := range evs {
-		if ev.ClaimRef == "" {
-			continue
+	for start := 0; start < len(evs); start += fariChunkSize {
+		end := min(start+fariChunkSize, len(evs))
+		flags := make([]faribuilder.CorrectionFlag, end-start)
+		for i, ev := range evs[start:end] {
+			flags[i] = faribuilder.CorrectionFlag{OrigIdx: int64(start + i), HasClaimRef: ev.ClaimRef != ""}
 		}
-		out = append(out, Correction{
-			ID:           tupleDigest("corr/v1", ev.ID, ev.ClaimRef, ev.Supersedes),
-			Tenant:       ev.Tenant,
-			Subject:      ev.Subject,
-			Principal:    ev.Principal,
-			Conversation: ev.Conversation,
-			Purpose:      ev.Purpose,
-			Task:         ev.Task,
-			ClaimRef:     ev.ClaimRef,
-			Supersedes:   ev.Supersedes,
-			Grounds:      ev.CorrectionGround,
-			Author:       ev.Author,
-			Attribution:  ev.Attribution,
-			Build:        ev.Build,
-			EvidenceID:   ev.ID,
-			RecordedAt:   ev.EventTime.UTC(),
-		})
+		idxs, err := faribuilder.TryFilterCorrectionIndicesChunk(flags)
+		if err != nil {
+			return nil, err
+		}
+		for _, idx := range idxs {
+			ev := evs[idx]
+			out = append(out, Correction{
+				ID: tupleDigest("corr/v1", ev.ID, ev.ClaimRef, ev.Supersedes), Tenant: ev.Tenant, Subject: ev.Subject,
+				Principal: ev.Principal, Conversation: ev.Conversation, Purpose: ev.Purpose, Task: ev.Task,
+				ClaimRef: ev.ClaimRef, Supersedes: ev.Supersedes, Grounds: ev.CorrectionGround,
+				Author: ev.Author, Attribution: ev.Attribution, Build: ev.Build, EvidenceID: ev.ID, RecordedAt: ev.EventTime.UTC(),
+			})
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].Build != out[j].Build {
-			return out[i].Build < out[j].Build
-		}
-		if out[i].ClaimRef != out[j].ClaimRef {
-			return out[i].ClaimRef < out[j].ClaimRef
-		}
-		return out[i].ID < out[j].ID
+		c, err := faribuilder.TryCompareCorrectionOrder(int64(out[i].Build), int64(out[j].Build), cmpStr(out[i].ClaimRef, out[j].ClaimRef), cmpStr(out[i].ID, out[j].ID))
+		return err == nil && c < 0
 	})
-	return out
+	return out, nil
 }
 
-func buildRelationships(specs []candidate) []Relationship {
+func buildRelationships(specs []candidate) ([]Relationship, error) {
 	if len(specs) == 0 {
-		return nil
+		return nil, nil
 	}
 	type relAgg struct {
 		rel Relationship
 		ids map[string]struct{}
 	}
 	agg := make(map[string]*relAgg)
-	for _, s := range specs {
-		ev := s.ev
-		if s.relKind == "" || s.relTo == "" {
-			continue
-		}
-		rk := tupleDigest("rel/v1", ev.Tenant, ev.Subject, ev.Principal, ev.Conversation, ev.Purpose, ev.Author, s.relTo, s.relKind, string(ev.Attribution))
-		cur, ok := agg[rk]
-		if !ok {
-			cur = &relAgg{
-				rel: Relationship{
-					ID:             rk,
-					Tenant:         ev.Tenant,
-					Subject:        ev.Subject,
-					Principal:      ev.Principal,
-					Conversation:   ev.Conversation,
-					Purpose:        ev.Purpose,
-					From:           ev.Author,
-					To:             s.relTo,
-					Kind:           s.relKind,
-					Attribution:    ev.Attribution,
-					HistoricalOnly: true,
-				},
-				ids: make(map[string]struct{}),
+	for start := 0; start < len(specs); start += fariChunkSize {
+		end := min(start+fariChunkSize, len(specs))
+		in := make([]faribuilder.RelSpecInput, end-start)
+		for i, s := range specs[start:end] {
+			ev, valid := s.ev, s.relKind != "" && s.relTo != ""
+			rk := ""
+			if valid {
+				rk = tupleDigest("rel/v1", ev.Tenant, ev.Subject, ev.Principal, ev.Conversation, ev.Purpose, ev.Author, s.relTo, s.relKind, string(ev.Attribution))
 			}
-			agg[rk] = cur
+			in[i] = faribuilder.RelSpecInput{OrigIdx: int64(start + i), RelId: rk, EvId: ev.ID, Valid: valid}
 		}
-		cur.ids[ev.ID] = struct{}{}
+		groups, err := faribuilder.TryPlanRelationshipsChunk(in)
+		if err != nil {
+			return nil, err
+		}
+		for _, g := range groups {
+			cur, ok := agg[g.RelId]
+			if !ok {
+				s := specs[g.FirstSpecIdx]
+				ev := s.ev
+				cur = &relAgg{
+					rel: Relationship{
+						ID: g.RelId, Tenant: ev.Tenant, Subject: ev.Subject, Principal: ev.Principal,
+						Conversation: ev.Conversation, Purpose: ev.Purpose, From: ev.Author, To: s.relTo,
+						Kind: s.relKind, Attribution: ev.Attribution, HistoricalOnly: true,
+					},
+					ids: make(map[string]struct{}),
+				}
+				agg[g.RelId] = cur
+			}
+			for _, oIdx := range g.EvOrigIdxs {
+				cur.ids[specs[oIdx].ev.ID] = struct{}{}
+			}
+		}
+	}
+	if len(agg) == 0 {
+		return nil, nil
 	}
 	out := make([]Relationship, 0, len(agg))
 	for _, item := range agg {
-		eids := make([]string, 0, len(item.ids))
 		for id := range item.ids {
-			eids = append(eids, id)
+			item.rel.EvidenceIDs = append(item.rel.EvidenceIDs, id)
 		}
-		sort.Strings(eids)
-		item.rel.EvidenceIDs = eids
+		sort.Strings(item.rel.EvidenceIDs)
 		out = append(out, item.rel)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].ID < out[j].ID
-	})
-	return out
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
 }
 
-func priorRelsForEvidence(rels []Relationship, evidenceID string) []Relationship {
-	var out []Relationship
-	for _, r := range rels {
-		if slices.Contains(r.EvidenceIDs, evidenceID) {
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
-func buildEpisodes(evs []Evidence, corrections []Correction) []Episode {
+func buildEpisodes(evs []Evidence, corrections []Correction) ([]Episode, error) {
 	if len(evs) == 0 {
-		return nil
+		return nil, nil
 	}
-	type epGroup struct {
-		key   string
-		first Evidence
-		evs   []Evidence
-	}
-	groups := make(map[string]*epGroup)
+	groups := make(map[string][]int)
 	var order []string
-	for _, ev := range evs {
+	for i, ev := range evs {
 		k := tupleDigest("ep/v1", ev.Tenant, ev.Subject, ev.Principal, ev.Conversation, ev.Purpose, ev.Task)
-		g, ok := groups[k]
-		if !ok {
-			g = &epGroup{key: k, first: ev}
-			groups[k] = g
+		if _, ok := groups[k]; !ok {
 			order = append(order, k)
 		}
-		g.evs = append(g.evs, ev)
+		groups[k] = append(groups[k], i)
 	}
 	sort.Strings(order)
-
 	corrByScope := make(map[string][]Correction)
 	for _, c := range corrections {
 		k := tupleDigest("ep/v1", c.Tenant, c.Subject, c.Principal, c.Conversation, c.Purpose, c.Task)
 		corrByScope[k] = append(corrByScope[k], c)
 	}
-
-	out := make([]Episode, 0, len(order))
-	for _, k := range order {
-		g := groups[k]
-		ep := Episode{
-			ID:           k,
-			Tenant:       g.first.Tenant,
-			Subject:      g.first.Subject,
-			Principal:    g.first.Principal,
-			Conversation: g.first.Conversation,
-			Purpose:      g.first.Purpose,
-			Task:         g.first.Task,
-			Closed:       true,
-			Corrections:  slices.Clone(corrByScope[k]),
+	out := make([]Episode, len(order))
+	for i, k := range order {
+		idxs := groups[k]
+		st, err := faribuilder.TryInitEpisodeFold()
+		if err != nil {
+			return nil, err
 		}
-		authorSet := make(map[string]struct{})
-		qSet := make(map[string]struct{})
-		var summaries []string
-		for _, ev := range g.evs {
-			ep.EvidenceIDs = append(ep.EvidenceIDs, ev.ID)
-			authorSet[ev.Author] = struct{}{}
-			if ev.Status == RecordOpen {
-				ep.Closed = false
-			}
-			if ev.Title != "" && ep.Title == "" {
-				ep.Title = ev.Title
-			}
-			if ev.Veto {
-				ep.HasVeto = true
-				if ev.VetoReason != "" {
-					ep.VetoReason = ev.VetoReason
+		evIDs, summaries := make([]string, len(idxs)), make([]string, len(idxs))
+		for start := 0; start < len(idxs); start += fariChunkSize {
+			end := min(start+fariChunkSize, len(idxs))
+			chunk := make([]faribuilder.EpisodeEvInput, end-start)
+			for j, idx := range idxs[start:end] {
+				ev := evs[idx]
+				evIDs[start+j] = ev.ID
+				summaries[start+j] = fmt.Sprintf("%s(%s): %s", ev.Author, ev.Attribution, ev.Body)
+				chunk[j] = faribuilder.EpisodeEvInput{
+					OrigIdx: int64(idx), AuthorHash: fariKey(ev.Author), QuestionHash: fariKey(ev.OpenQuestion),
+					IsOpen: ev.Status == RecordOpen, HasTitle: ev.Title != "", Veto: ev.Veto, HasVetoReason: ev.VetoReason != "",
+					Build: int64(ev.Build), HasClaimRef: ev.ClaimRef != "", EventSec: ev.EventTime.Unix(),
+					EventNsec: int64(ev.EventTime.Nanosecond()), HasEventTime: !ev.EventTime.IsZero(),
 				}
 			}
-			if ev.OpenQuestion != "" {
-				qSet[ev.OpenQuestion] = struct{}{}
+			if st, err = faribuilder.TryStepEpisodeChunk(st, chunk); err != nil {
+				return nil, err
 			}
-			if ev.Build > ep.LatestBuild && ev.ClaimRef != "" {
-				ep.LatestBuild = ev.Build
-				ep.LatestClaim = ev.ClaimRef
-			}
-			if ev.EventTime.After(ep.LastEventAt) {
-				ep.LastEventAt = ev.EventTime
-			}
-			summaries = append(summaries, fmt.Sprintf("%s(%s): %s", ev.Author, ev.Attribution, ev.Body))
 		}
-		for a := range authorSet {
-			ep.Authors = append(ep.Authors, a)
+		authors := collectEpStrings(evs, idxs, st.AuthorIdxs, st.AuthorOverflow, func(ev Evidence) string { return ev.Author })
+		questions := collectEpStrings(evs, idxs, st.QIdxs, st.QOverflow, func(ev Evidence) string { return ev.OpenQuestion })
+		first := evs[st.FirstIdx]
+		ep := Episode{
+			ID: k, Tenant: first.Tenant, Subject: first.Subject, Principal: first.Principal,
+			Conversation: first.Conversation, Purpose: first.Purpose, Task: first.Task,
+			Summary: strings.Join(summaries, " | "), EvidenceIDs: evIDs, Authors: authors,
+			Closed: st.Closed, HasVeto: st.HasVeto, OpenQuestions: questions,
+			Corrections: slices.Clone(corrByScope[k]), LatestBuild: int(st.LatestBuild),
 		}
-		sort.Strings(ep.Authors)
-		for q := range qSet {
-			ep.OpenQuestions = append(ep.OpenQuestions, q)
+		if st.TitleIdx >= 0 {
+			ep.Title = evs[st.TitleIdx].Title
 		}
-		sort.Strings(ep.OpenQuestions)
-		ep.Summary = strings.Join(summaries, " | ")
-		out = append(out, ep)
+		if st.VetoReasonIdx >= 0 {
+			ep.VetoReason = evs[st.VetoReasonIdx].VetoReason
+		}
+		if st.LatestClaimIdx >= 0 {
+			ep.LatestClaim = evs[st.LatestClaimIdx].ClaimRef
+		}
+		if st.LastEvIdx >= 0 {
+			ep.LastEventAt = evs[st.LastEvIdx].EventTime
+		}
+		out[i] = ep
 	}
+	return out, nil
+}
+
+func collectEpStrings(evs []Evidence, idxs []int, pick []int64, overflow bool, get func(Evidence) string) []string {
+	var out []string
+	if !overflow {
+		for _, idx := range pick {
+			out = append(out, get(evs[idx]))
+		}
+	} else {
+		seen := make(map[string]struct{})
+		for _, idx := range idxs {
+			if s := get(evs[idx]); s != "" {
+				if _, ok := seen[s]; !ok {
+					seen[s] = struct{}{}
+					out = append(out, s)
+				}
+			}
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 
-func computeLogicalDigest(
-	tenant, subject, policyRevision string,
-	evs []Evidence,
-	eps []Episode,
-	rels []Relationship,
-	corrs []Correction,
-	conflicts []ConflictDetail,
-) string {
-	type canonicalPayload struct {
+func computeLogicalDigest(tenant, subject, policyRevision string, evs []Evidence, eps []Episode, rels []Relationship, corrs []Correction, conflicts []ConflictDetail) string {
+	b, _ := json.Marshal(struct {
 		Tenant         string           `json:"tenant"`
 		Subject        string           `json:"subject"`
 		PolicyRevision string           `json:"policyRevision"`
@@ -941,58 +1025,34 @@ func computeLogicalDigest(
 		Relationships  []Relationship   `json:"relationships"`
 		Corrections    []Correction     `json:"corrections"`
 		Conflicts      []ConflictDetail `json:"conflicts"`
-	}
-	payload := canonicalPayload{
-		Tenant:         tenant,
-		Subject:        subject,
-		PolicyRevision: policyRevision,
-		Evidence:       evs,
-		Episodes:       eps,
-		Relationships:  rels,
-		Corrections:    corrs,
-		Conflicts:      conflicts,
-	}
-	b, _ := json.Marshal(payload)
+	}{tenant, subject, policyRevision, evs, eps, rels, corrs, conflicts})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
 
-func cloneManifest(m SourceManifest) SourceManifest {
-	out := m
-	out.Sources = slices.Clone(m.Sources)
-	return out
-}
+func cloneManifest(m SourceManifest) SourceManifest { m.Sources = slices.Clone(m.Sources); return m }
 
 func cloneGeneration(g Generation) Generation {
 	out := g
 	out.Manifest = cloneManifest(g.Manifest)
-	out.Report.Conflicts = slices.Clone(g.Report.Conflicts)
-	out.Report.MissingSources = slices.Clone(g.Report.MissingSources)
-	out.Report.Sources = make([]SourceCoverage, len(g.Report.Sources))
-	for i, s := range g.Report.Sources {
-		s.Cursor.OpenKeys = slices.Clone(s.Cursor.OpenKeys)
-		out.Report.Sources[i] = s
+	out.Report.Conflicts, out.Report.MissingSources = slices.Clone(g.Report.Conflicts), slices.Clone(g.Report.MissingSources)
+	out.Report.Sources = slices.Clone(g.Report.Sources)
+	for i := range out.Report.Sources {
+		out.Report.Sources[i].Cursor.OpenKeys = slices.Clone(out.Report.Sources[i].Cursor.OpenKeys)
 	}
-	out.Evidence = make([]Evidence, len(g.Evidence))
-	for i, e := range g.Evidence {
-		e.AccessLabels = slices.Clone(e.AccessLabels)
-		if e.Metadata != nil {
-			e.Metadata = maps.Clone(e.Metadata)
-		}
-		out.Evidence[i] = e
+	out.Evidence = slices.Clone(g.Evidence)
+	for i := range out.Evidence {
+		out.Evidence[i].AccessLabels = slices.Clone(out.Evidence[i].AccessLabels)
+		out.Evidence[i].Metadata = maps.Clone(out.Evidence[i].Metadata)
 	}
-	out.Episodes = make([]Episode, len(g.Episodes))
-	for i, ep := range g.Episodes {
-		ep.EvidenceIDs = slices.Clone(ep.EvidenceIDs)
-		ep.Authors = slices.Clone(ep.Authors)
-		ep.OpenQuestions = slices.Clone(ep.OpenQuestions)
-		ep.Corrections = slices.Clone(ep.Corrections)
-		out.Episodes[i] = ep
+	out.Episodes = slices.Clone(g.Episodes)
+	for i := range out.Episodes {
+		e := &out.Episodes[i]
+		e.EvidenceIDs, e.Authors, e.OpenQuestions, e.Corrections = slices.Clone(e.EvidenceIDs), slices.Clone(e.Authors), slices.Clone(e.OpenQuestions), slices.Clone(e.Corrections)
 	}
-	out.Relationships = make([]Relationship, len(g.Relationships))
-	for i, rel := range g.Relationships {
-		rel.EvidenceIDs = slices.Clone(rel.EvidenceIDs)
-		out.Relationships[i] = rel
+	out.Relationships = slices.Clone(g.Relationships)
+	for i := range out.Relationships {
+		out.Relationships[i].EvidenceIDs = slices.Clone(out.Relationships[i].EvidenceIDs)
 	}
 	out.Corrections = slices.Clone(g.Corrections)
 	return out

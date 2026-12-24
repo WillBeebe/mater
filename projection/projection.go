@@ -11,7 +11,18 @@ import (
 	"sync"
 
 	"github.com/WillBeebe/mater"
+	"github.com/WillBeebe/mater/projection/internal/fariproj"
 )
+
+func stepErr(ok bool, msg string, err error) error {
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New(msg)
+	}
+	return nil
+}
 
 // View manages a single read-only Mater Projection lifecycle and its latest
 // published reading. Returned values from Current should be immutable or
@@ -19,14 +30,11 @@ import (
 type View[I, O any] struct {
 	mater.Ada
 
-	load func(context.Context, string, mater.Limits) (I, int, error)
-
+	load      func(context.Context, string, mater.Limits) (I, int, error)
 	mu        sync.Mutex
-	active    bool
+	state     fariproj.ProjectionState
 	owner     mater.Owner
-	revision  uint64
 	pin       string
-	ready     bool
 	value     O
 	published chan struct{}
 }
@@ -39,16 +47,11 @@ func New[I, O any](scope mater.Scope, limits mater.Limits, load func(context.Con
 // NewWithOptions constructs a Projection View on mater.NewWithOptions,
 // requiring scope.Kind == mater.Projection and a non-nil loader.
 func NewWithOptions[I, O any](scope mater.Scope, limits mater.Limits, opts mater.Options, load func(context.Context, string, mater.Limits) (I, int, error), decide func(I) (O, error)) (*View[I, O], error) {
-	if scope.Kind != mater.Projection {
-		return nil, errors.New("projection: scope kind must be projection")
+	chk, err := fariproj.TryValidateInit(scope.Kind == mater.Projection, load != nil)
+	if err = stepErr(chk.Ok, chk.Message, err); err != nil {
+		return nil, err
 	}
-	if load == nil {
-		return nil, errors.New("projection: loader is required")
-	}
-	v := &View[I, O]{
-		load:      load,
-		published: make(chan struct{}, 1),
-	}
+	v := &View[I, O]{load: load, state: chk.State, published: make(chan struct{}, 1)}
 	ada, err := mater.NewWithOptions(scope, v, decide, limits, opts)
 	if err != nil {
 		return nil, err
@@ -68,9 +71,12 @@ func (v *View[I, O]) Approve(pin string) {
 // cached value without emitting a wake signal.
 func (v *View[I, O]) ApproveSilent(pin string) {
 	v.mu.Lock()
-	v.revision++
 	v.pin = pin
-	v.invalidate()
+	if next, err := fariproj.TryApproveSilent(v.state, pin != ""); err == nil {
+		v.state = next
+	}
+	var zero O
+	v.value = zero
 	v.mu.Unlock()
 }
 
@@ -79,14 +85,12 @@ func (v *View[I, O]) ApproveSilent(pin string) {
 func (v *View[I, O]) Current() (O, bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.value, v.ready
+	return v.value, v.state.Ready
 }
 
 // Published returns a coalesced notification channel signaled on each
 // successful publication. Callers should recheck Current after waking.
-func (v *View[I, O]) Published() <-chan struct{} {
-	return v.published
-}
+func (v *View[I, O]) Published() <-chan struct{} { return v.published }
 
 // Recover claims projection ownership for scope and returns a nonzero fence
 // epoch.
@@ -96,15 +100,13 @@ func (v *View[I, O]) Recover(ctx context.Context, scope mater.Scope) (uint64, er
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.active || scope.Kind != mater.Projection {
-		return 0, errors.New("projection: ownership unavailable")
-	}
-	if err := scope.Validate(); err != nil {
+	res, err := fariproj.TryRecoverStep(v.state, scope.Kind == mater.Projection, scope.Validate() == nil)
+	if err = stepErr(res.Ok, res.Message, err); err != nil {
 		return 0, err
 	}
-	v.active = true
-	v.owner = mater.Owner{Scope: scope, Epoch: v.owner.Epoch + 1}
-	return v.owner.Epoch, nil
+	v.state = res.State
+	v.owner = mater.Owner{Scope: scope, Epoch: res.Epoch}
+	return res.Epoch, nil
 }
 
 // Next loads a bounded snapshot for the approved pin without holding the
@@ -114,43 +116,23 @@ func (v *View[I, O]) Next(ctx context.Context, owner mater.Owner, limits mater.L
 	if err := ctx.Err(); err != nil {
 		return snap, false, err
 	}
-	if limits.MaxItems < 1 || limits.MaxBytes <= 0 {
-		return snap, false, errors.New("projection: invalid snapshot limits")
-	}
-
 	v.mu.Lock()
-	if !v.active || v.owner != owner {
+	res, err := fariproj.TryNextPreflight(v.state, v.owner == owner, int64(limits.MaxItems), int64(limits.MaxBytes))
+	if err = stepErr(res.Ok, res.Message, err); err != nil || !res.ShouldLoad {
 		v.mu.Unlock()
-		return snap, false, errors.New("projection: no longer owner")
+		return snap, false, err
 	}
-	if v.ready || v.pin == "" {
-		v.mu.Unlock()
-		return snap, false, nil
-	}
-	guard := mater.Guard{
-		Owner:    owner,
-		Revision: v.revision,
-		Trigger:  "refresh",
-		Version:  v.pin,
-	}
+	guard := mater.Guard{Owner: owner, Revision: res.State.Revision, Trigger: "refresh", Version: v.pin}
 	v.mu.Unlock()
 
-	// Loader I/O runs unlocked so approvals and reads never block on storage.
-	// Commit checks owner, revision, and pin to reject superseded loads, even
-	// across A -> B -> A pin changes.
 	input, size, err := v.load(ctx, guard.Version, limits)
 	if err != nil {
 		return snap, false, err
 	}
-	if size < 0 || size > limits.MaxBytes {
+	if ok, serr := fariproj.TryNextValidateSize(int64(size), int64(limits.MaxBytes)); serr != nil || !ok {
 		return snap, false, fmt.Errorf("projection: snapshot size %d exceeds max bytes %d", size, limits.MaxBytes)
 	}
-	return mater.Snapshot[I]{
-		Guard: guard,
-		Items: 1,
-		Bytes: size,
-		Input: input,
-	}, true, nil
+	return mater.Snapshot[I]{Guard: guard, Items: 1, Bytes: size, Input: input}, true, nil
 }
 
 // Commit validates guard against current ownership and approval state and
@@ -161,19 +143,19 @@ func (v *View[I, O]) Commit(ctx context.Context, guard mater.Guard, value O) (ma
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if !v.active || v.owner != guard.Owner || v.revision != guard.Revision || v.pin == "" || v.pin != guard.Version {
-		return mater.Result{Status: mater.Stale}, nil
+	res, err := fariproj.TryCommitStep(v.state, v.owner == guard.Owner, guard.Revision, v.pin == guard.Version)
+	if err != nil {
+		return mater.Result{}, err
 	}
-	if v.ready {
-		return mater.Result{Status: mater.AlreadyApplied}, nil
+	v.state = res.State
+	if res.ShouldNotify {
+		v.value = value
+		select {
+		case v.published <- struct{}{}:
+		default:
+		}
 	}
-	v.value = value
-	v.ready = true
-	select {
-	case v.published <- struct{}{}:
-	default:
-	}
-	return mater.Result{Status: mater.Applied}, nil
+	return mater.Result{Status: mater.Status(res.CommitStatus)}, nil
 }
 
 // Release revokes projection ownership for owner and clears any cached value.
@@ -183,16 +165,12 @@ func (v *View[I, O]) Release(ctx context.Context, owner mater.Owner) error {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if !v.active || v.owner != owner {
-		return errors.New("projection: owner changed before release")
+	res, err := fariproj.TryReleaseStep(v.state, v.owner == owner)
+	if err = stepErr(res.Ok, res.Message, err); err != nil {
+		return err
 	}
-	v.active = false
-	v.invalidate()
-	return nil
-}
-
-func (v *View[I, O]) invalidate() {
+	v.state = res.State
 	var zero O
-	v.ready = false
 	v.value = zero
+	return nil
 }

@@ -1,0 +1,226 @@
+fari 5
+
+export application projection_policy
+
+profile
+    name "mater_projection_policy"
+    max_loop_steps 4096
+    max_alloc_bytes 1048576
+    max_call_depth 16
+end
+
+export record ProjectionState
+    active: Bool
+    epoch: UInt64
+    revision: UInt64
+    has_pin: Bool
+    ready: Bool
+end
+
+export record ProjectionVerdict
+    ok: Bool
+    code: Utf8<0, 64>
+    message: Utf8<0, 256>
+    state: ProjectionState
+    epoch: UInt64
+    should_load: Bool
+    commit_status: UInt8
+    should_notify: Bool
+end
+
+pure fn err_pv(st: ProjectionState, code: Utf8<0, 64>, msg: Utf8<0, 256>) -> ProjectionVerdict
+    ProjectionVerdict {
+        ok: false,
+        code: code,
+        message: msg,
+        state: st,
+        epoch: 0u64,
+        should_load: false,
+        commit_status: 0u8,
+        should_notify: false,
+    }
+end
+
+pure fn init_state() -> ProjectionState
+    ProjectionState {
+        active: false,
+        epoch: 0u64,
+        revision: 0u64,
+        has_pin: false,
+        ready: false,
+    }
+end
+
+export pure fn validate_init(is_projection_kind: Bool, has_loader: Bool) -> ProjectionVerdict
+    if !is_projection_kind then
+        err_pv(init_state(), "wrong_kind", "projection: scope kind must be projection")
+    else
+        if !has_loader then
+            err_pv(init_state(), "missing_loader", "projection: loader is required")
+        else
+            ProjectionVerdict {
+                ok: true,
+                code: "ok",
+                message: "",
+                state: init_state(),
+                epoch: 0u64,
+                should_load: false,
+                commit_status: 0u8,
+                should_notify: false,
+            }
+        end
+    end
+end
+
+export pure fn approve_silent(st: ProjectionState, has_pin: Bool) -> ProjectionState
+    ProjectionState {
+        ..st,
+        revision: st.revision + 1u64,
+        has_pin: has_pin,
+        ready: false,
+    }
+end
+
+export pure fn recover_step(st: ProjectionState, scope_is_proj: Bool, scope_valid: Bool) -> ProjectionVerdict
+    if st.active || !scope_is_proj then
+        err_pv(st, "ownership_unavailable", "projection: ownership unavailable")
+    else
+        if !scope_valid then
+            err_pv(st, "invalid_scope", "mater: invalid scope")
+        else
+            let next_epoch: UInt64 = st.epoch + 1u64
+            let next_st: ProjectionState = ProjectionState {
+                ..st,
+                active: true,
+                epoch: next_epoch,
+            }
+            ProjectionVerdict {
+                ok: true,
+                code: "ok",
+                message: "",
+                state: next_st,
+                epoch: next_epoch,
+                should_load: false,
+                commit_status: 0u8,
+                should_notify: false,
+            }
+        end
+    end
+end
+
+export pure fn next_preflight(st: ProjectionState, owner_matches: Bool, max_items: Int64, max_bytes: Int64) -> ProjectionVerdict
+    if max_items < 1i64 || max_bytes <= 0i64 then
+        err_pv(st, "invalid_limits", "projection: invalid snapshot limits")
+    else
+        if !st.active || !owner_matches then
+            err_pv(st, "not_owner", "projection: no longer owner")
+        else
+            let load: Bool = !st.ready && st.has_pin
+            ProjectionVerdict {
+                ok: true,
+                code: "ok",
+                message: "",
+                state: st,
+                epoch: st.epoch,
+                should_load: load,
+                commit_status: 0u8,
+                should_notify: false,
+            }
+        end
+    end
+end
+
+export pure fn next_validate_size(size: Int64, max_bytes: Int64) -> Bool
+    size >= 0i64 && size <= max_bytes
+end
+
+export pure fn commit_step(st: ProjectionState, owner_matches: Bool, guard_revision: UInt64, pin_matches: Bool) -> ProjectionVerdict
+    let fresh: Bool = st.active && owner_matches && st.revision == guard_revision && st.has_pin && pin_matches
+    if !fresh then
+        ProjectionVerdict {
+            ok: true,
+            code: "stale",
+            message: "",
+            state: st,
+            epoch: st.epoch,
+            should_load: false,
+            commit_status: 3u8,
+            should_notify: false,
+        }
+    else
+        if st.ready then
+            ProjectionVerdict {
+                ok: true,
+                code: "already_applied",
+                message: "",
+                state: st,
+                epoch: st.epoch,
+                should_load: false,
+                commit_status: 2u8,
+                should_notify: false,
+            }
+        else
+            let next_st: ProjectionState = ProjectionState { ..st, ready: true }
+            ProjectionVerdict {
+                ok: true,
+                code: "applied",
+                message: "",
+                state: next_st,
+                epoch: st.epoch,
+                should_load: false,
+                commit_status: 1u8,
+                should_notify: true,
+            }
+        end
+    end
+end
+
+export pure fn release_step(st: ProjectionState, owner_matches: Bool) -> ProjectionVerdict
+    if !st.active || !owner_matches then
+        err_pv(st, "owner_changed", "projection: owner changed before release")
+    else
+        let next_st: ProjectionState = ProjectionState {
+            ..st,
+            active: false,
+            ready: false,
+        }
+        ProjectionVerdict {
+            ok: true,
+            code: "ok",
+            message: "",
+            state: next_st,
+            epoch: st.epoch,
+            should_load: false,
+            commit_status: 0u8,
+            should_notify: false,
+        }
+    end
+end
+
+export pure fn spec_projection_lifecycle_ok() -> Bool
+    let v0: ProjectionVerdict = validate_init(true, true)
+    let r1: ProjectionVerdict = recover_step(v0.state, true, true)
+    let s2: ProjectionState = approve_silent(r1.state, true)
+    let n1: ProjectionVerdict = next_preflight(s2, true, 1i64, 1024i64)
+    let s3: ProjectionState = approve_silent(s2, true)
+    let c_stale: ProjectionVerdict = commit_step(s3, true, n1.state.revision, true)
+    let n2: ProjectionVerdict = next_preflight(s3, true, 1i64, 1024i64)
+    let c_ok: ProjectionVerdict = commit_step(s3, true, n2.state.revision, true)
+    let c_dup: ProjectionVerdict = commit_step(c_ok.state, true, n2.state.revision, true)
+    let rel: ProjectionVerdict = release_step(c_dup.state, true)
+    v0.ok && r1.ok && r1.epoch == 1u64 && n1.should_load && c_stale.commit_status == 3u8 && c_ok.commit_status == 1u8 && c_ok.should_notify && c_dup.commit_status == 2u8 && rel.ok && !rel.state.active && !rel.state.ready
+end
+
+export pure fn spec_projection_init_check(is_proj: Bool, has_loader: Bool) -> Bool
+    validate_init(is_proj, has_loader).ok
+end
+
+export pure fn spec_projection_size_ok(size: Int64) -> Bool
+    next_validate_size(size, 512i64)
+end
+
+export pure fn spec_projection_size_matches(size: Int64) -> Bool
+    let got: Bool = next_validate_size(size, 512i64)
+    let want: Bool = size >= 0i64 && size <= 512i64
+    got == want
+end

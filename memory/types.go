@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/WillBeebe/mater/memory/internal/farimemory"
 )
@@ -47,14 +48,14 @@ const (
 
 // Valid reports whether r is a recognized source role.
 func (r SourceRole) Valid() bool {
-	ok, err := farimemory.TrySourceRoleValid(string(r))
+	ok, err := farimemory.TrySourceRoleValid(clampEnum(string(r)))
 	return err == nil && ok
 }
 
 // Precedence returns the deterministic authority rank of r.
 // Local authoritative roles strictly outrank lossy exports and unresolved copies.
 func (r SourceRole) Precedence() int {
-	p, err := farimemory.TrySourceRolePrecedence(string(r))
+	p, err := farimemory.TrySourceRolePrecedence(clampEnum(string(r)))
 	if err != nil {
 		return 0
 	}
@@ -73,7 +74,7 @@ const (
 
 // Valid reports whether k is a recognized attribution kind.
 func (k AttributionKind) Valid() bool {
-	ok, err := farimemory.TryAttributionValid(string(k))
+	ok, err := farimemory.TryAttributionValid(clampEnum(string(k)))
 	return err == nil && ok
 }
 
@@ -152,31 +153,44 @@ type SourceManifest struct {
 
 // Validate verifies structural validity of the manifest without activating it.
 func (m SourceManifest) Validate() error {
-	srcs := make([]farimemory.SourceEntryInput, len(m.Sources))
-	for i, s := range m.Sources {
-		srcs[i] = farimemory.SourceEntryInput{
-			SourceId:  s.SourceID,
-			Placement: s.Placement,
-			Lineage:   s.Lineage,
-			Role:      string(s.Role),
-			Writer:    s.Writer,
-		}
-	}
-	res, err := farimemory.TryValidateManifest(farimemory.ManifestInput{
-		ManifestId:     m.ManifestID,
-		Tenant:         m.Tenant,
-		Subject:        m.Subject,
-		PolicyRevision: m.PolicyRevision,
-		Sources:        srcs,
-	})
+	hv, err := farimemory.TryValidateManifestHeader(fariKey(m.ManifestID), fariKey(m.Tenant), fariKey(m.Subject), fariKey(m.PolicyRevision), int64(len(m.Sources)))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidManifest, err)
 	}
-	if !res.Ok {
-		if res.Detail != "" {
-			return fmt.Errorf("%w: %s %q", ErrInvalidManifest, res.Message, res.Detail)
+	if !hv.Ok {
+		return fmt.Errorf("%w: %s", ErrInvalidManifest, hv.Message)
+	}
+	seen := make(map[string]struct{}, len(m.Sources))
+	for start := 0; start < len(m.Sources); start += 256 {
+		end := min(start+256, len(m.Sources))
+		chunk := make([]farimemory.SourceEntryInput, end-start)
+		for i, s := range m.Sources[start:end] {
+			sk := SourceKey(s.SourceID, s.Placement)
+			_, dupPrior := seen[sk]
+			chunk[i] = farimemory.SourceEntryInput{
+				OrigIdx: int64(start + i), SourceId: fariKey(s.SourceID), Placement: fariKey(s.Placement),
+				SourceKey: fariKey(sk), Lineage: fariKey(s.Lineage), Role: clampEnum(string(s.Role)),
+				Writer: fariKey(s.Writer), DupInPrior: dupPrior,
+			}
 		}
-		return fmt.Errorf("%w: %s", ErrInvalidManifest, res.Message)
+		res, verr := farimemory.TryValidateManifestEntriesChunk(chunk)
+		if verr != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidManifest, verr)
+		}
+		if !res.Ok {
+			if res.BadIdx >= 0 && int(res.BadIdx) < len(m.Sources) {
+				bad := m.Sources[res.BadIdx]
+				detail := bad.SourceID
+				if res.Code == "duplicate_source" {
+					detail = SourceKey(bad.SourceID, bad.Placement)
+				}
+				return fmt.Errorf("%w: %s %q", ErrInvalidManifest, res.Message, detail)
+			}
+			return fmt.Errorf("%w: %s", ErrInvalidManifest, res.Message)
+		}
+		for _, s := range m.Sources[start:end] {
+			seen[SourceKey(s.SourceID, s.Placement)] = struct{}{}
+		}
 	}
 	return nil
 }
@@ -408,31 +422,53 @@ func (r GenerationReport) AccountingBalanced() bool {
 	return err == nil && ok
 }
 
+func fariKey(s string) string {
+	if s == "" {
+		return ""
+	}
+	return sha256String(s)
+}
+func fariKeys(xs []string) []string {
+	if len(xs) == 0 {
+		return nil
+	}
+	out := make([]string, len(xs))
+	for i, s := range xs {
+		out[i] = fariKey(s)
+	}
+	return out
+}
+func clampEnum(s string) string {
+	if len(s) <= 32 && utf8.ValidString(s) {
+		return s
+	}
+	return "__invalid__"
+}
+func cmpStr(a, b string) int8 {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+func sliceHasFariKey(xs []string, target string) []string {
+	if target != "" {
+		for _, x := range xs {
+			if x == target {
+				return []string{fariKey(target)}
+			}
+		}
+	}
+	return nil
+}
 func toFariAudience(a Audience) farimemory.AudienceInput {
-	return farimemory.AudienceInput{
-		Tenant:       a.Tenant,
-		Subject:      a.Subject,
-		Principal:    a.Principal,
-		Conversation: a.Conversation,
-		Purpose:      a.Purpose,
-		Task:         a.Task,
-	}
+	return farimemory.AudienceInput{Tenant: fariKey(a.Tenant), Subject: fariKey(a.Subject), Principal: fariKey(a.Principal), Conversation: fariKey(a.Conversation), Purpose: fariKey(a.Purpose), Task: fariKey(a.Task)}
 }
-
 func toFariRevocation(r Revocation) farimemory.RevocationInput {
-	return farimemory.RevocationInput{
-		Tenant:       r.Tenant,
-		Subject:      r.Subject,
-		Principal:    r.Principal,
-		Conversation: r.Conversation,
-		Purpose:      r.Purpose,
-		SourceId:     r.SourceID,
-		RecordKey:    r.RecordKey,
-		EvidenceId:   r.EvidenceID,
-		AccessLabel:  r.AccessLabel,
-	}
+	return farimemory.RevocationInput{Tenant: fariKey(r.Tenant), Subject: fariKey(r.Subject), Principal: fariKey(r.Principal), Conversation: fariKey(r.Conversation), Purpose: fariKey(r.Purpose), SourceId: fariKey(r.SourceID), RecordKey: fariKey(r.RecordKey), EvidenceId: fariKey(r.EvidenceID), AccessLabel: fariKey(r.AccessLabel)}
 }
-
 func toFariRevocations(revs []Revocation) []farimemory.RevocationInput {
 	if len(revs) == 0 {
 		return nil
@@ -443,15 +479,14 @@ func toFariRevocations(revs []Revocation) []farimemory.RevocationInput {
 	}
 	return out
 }
-
 func toFariSummaryView(sum DerivedSummary) farimemory.SummaryRevView {
-	return farimemory.SummaryRevView{
-		Audience:     toFariAudience(sum.Audience),
-		SourceIds:    sum.SourceIDs,
-		RecordKeys:   sum.RecordKeys,
-		EvidenceIds:  sum.EvidenceIDs,
-		AccessLabels: sum.AccessLabels,
+	return farimemory.SummaryRevView{Audience: toFariAudience(sum.Audience), SourceIds: fariKeys(sum.SourceIDs), RecordKeys: fariKeys(sum.RecordKeys), EvidenceIds: fariKeys(sum.EvidenceIDs), AccessLabels: fariKeys(sum.AccessLabels)}
+}
+func toFariSummaryViewForRev(sum DerivedSummary, r Revocation) farimemory.SummaryRevView {
+	if len(sum.SourceIDs) <= 256 && len(sum.RecordKeys) <= 256 && len(sum.EvidenceIDs) <= 256 && len(sum.AccessLabels) <= 256 {
+		return toFariSummaryView(sum)
 	}
+	return farimemory.SummaryRevView{Audience: toFariAudience(sum.Audience), SourceIds: sliceHasFariKey(sum.SourceIDs, r.SourceID), RecordKeys: sliceHasFariKey(sum.RecordKeys, r.RecordKey), EvidenceIds: sliceHasFariKey(sum.EvidenceIDs, r.EvidenceID), AccessLabels: sliceHasFariKey(sum.AccessLabels, r.AccessLabel)}
 }
 
 // Generation is one immutable rebuild snapshot bound to tenant, subject, and policy.

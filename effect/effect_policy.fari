@@ -20,7 +20,46 @@ export record ComparisonOutput
     matched: Bool
 end
 
-export pure fn is_valid_lookup(lookup: Utf8<0, 64>) -> Bool
+export record ShadowCounterState
+    counters: Map<Utf8<0, 64>, Int64, 16>
+    total: Int64
+    matches: Int64
+end
+
+export record ShadowCounterOutcome
+    ok: Bool
+    code: Utf8<0, 64>
+    state: ShadowCounterState
+    detail_i64: Int64
+end
+
+export record ShadowStatsOut
+    total: Int64
+    matches: Int64
+    disagreements: Int64
+    disagreements_measured: Bool
+end
+
+export record CounterSlot
+    present: Bool
+    val: Int64
+end
+
+export record ShadowReportSnapshot
+    default_contract: Utf8<0, 32>
+    default_mode: Utf8<0, 32>
+    attempts: CounterSlot
+    receiver_changes: CounterSlot
+    open_reservations: CounterSlot
+    unresolved: CounterSlot
+    idle_model_calls: CounterSlot
+    stale_commits: CounterSlot
+    unauthorized_sends: CounterSlot
+    cross_scope_reads: CounterSlot
+    disagreements: CounterSlot
+end
+
+export pure fn spec_is_valid_lookup(lookup: Utf8<0, 64>) -> Bool
     (str_eq(lookup, "applied") || str_eq(lookup, "rejected") || str_eq(lookup, "pending") || str_eq(lookup, "proven_absent") || str_eq(lookup, "uncertain"))
 end
 
@@ -60,7 +99,7 @@ export pure fn recover(lookup: Utf8<0, 64>, replay: ReplayInput) -> Utf8<0, 64>
     end
 end
 
-export pure fn recover_flags(lookup: Utf8<0, 64>, gate_current: Bool, durable_deduplication: Bool) -> Utf8<0, 64>
+export pure fn spec_recover_flags(lookup: Utf8<0, 64>, gate_current: Bool, durable_deduplication: Bool) -> Utf8<0, 64>
     recover(lookup, ReplayInput {
         gate_current: gate_current,
         durable_deduplication: durable_deduplication,
@@ -80,14 +119,14 @@ export pure fn compare_recovery(host: Utf8<0, 64>, lookup: Utf8<0, 64>, replay: 
     compare_dispositions(host, recover(lookup, replay))
 end
 
-export pure fn recover_matches(lookup: Utf8<0, 64>, gate_current: Bool, durable_deduplication: Bool, expected: Utf8<0, 64>) -> Bool
-    str_eq(recover_flags(lookup, gate_current, durable_deduplication), expected)
+export pure fn spec_recover_matches(lookup: Utf8<0, 64>, gate_current: Bool, durable_deduplication: Bool, expected: Utf8<0, 64>) -> Bool
+    str_eq(spec_recover_flags(lookup, gate_current, durable_deduplication), expected)
 end
 
-export pure fn uncertain_invariant_ok(mode: Int64) -> Bool
+export pure fn spec_uncertain_invariant_ok(mode: Int64) -> Bool
     let gate_current: Bool = (mode == 1i64 || mode == 3i64)
     let durable_dedup: Bool = (mode == 2i64 || mode == 3i64)
-    let got: Utf8<0, 64> = recover_flags("uncertain", gate_current, durable_dedup)
+    let got: Utf8<0, 64> = spec_recover_flags("uncertain", gate_current, durable_dedup)
     if gate_current && durable_dedup then
         str_eq(got, "retry_same")
     else
@@ -95,13 +134,178 @@ export pure fn uncertain_invariant_ok(mode: Int64) -> Bool
     end
 end
 
-export pure fn compare_matched(host: Utf8<0, 64>, mater: Utf8<0, 64>) -> Bool
+export pure fn spec_compare_matched(host: Utf8<0, 64>, mater: Utf8<0, 64>) -> Bool
     compare_dispositions(host, mater).matched
 end
 
-export pure fn compare_recovery_matched(host: Utf8<0, 64>, lookup: Utf8<0, 64>, gate_current: Bool, durable_dedup: Bool) -> Bool
+export pure fn spec_compare_recovery_matched(host: Utf8<0, 64>, lookup: Utf8<0, 64>, gate_current: Bool, durable_dedup: Bool) -> Bool
     compare_recovery(host, lookup, ReplayInput {
         gate_current: gate_current,
         durable_deduplication: durable_dedup,
     }).matched
+end
+
+pure fn is_valid_shadow_counter(counter: Utf8<0, 64>) -> Bool
+    let c1: Bool = str_eq(counter, "attempts") || str_eq(counter, "receiverChanges") || str_eq(counter, "openReservations")
+    let c2: Bool = str_eq(counter, "unresolved") || str_eq(counter, "idleModelCalls") || str_eq(counter, "staleCommits")
+    let c3: Bool = str_eq(counter, "unauthorizedSends") || str_eq(counter, "crossScopeReads") || str_eq(counter, "disagreements")
+    c1 || c2 || c3
+end
+
+pure fn shadow_map_put(m: Map<Utf8<0, 64>, Int64, 16>, k: Utf8<0, 64>, v: Int64) -> (Bool, Map<Utf8<0, 64>, Int64, 16>)
+    let r: Result<Map<Utf8<0, 64>, Int64, 16>, Unit> = m.put(k, v)
+    match r
+        Ok(nv) -> (true, nv)
+        Err(_) -> (false, m)
+    end
+end
+
+export pure fn shadow_init() -> ShadowCounterState
+    ShadowCounterState {
+        counters: map_new<Utf8<0, 64>, Int64, 16>(),
+        total: 0i64,
+        matches: 0i64,
+    }
+end
+
+export pure fn shadow_all_measured(
+    has_attempts: Bool,
+    has_receiver_changes: Bool,
+    has_open_reservations: Bool,
+    has_unresolved: Bool,
+    has_idle_model_calls: Bool,
+    has_stale_commits: Bool,
+    has_unauthorized_sends: Bool,
+    has_cross_scope_reads: Bool,
+    has_disagreements: Bool
+) -> Bool
+    let a: Bool = has_attempts && has_receiver_changes && has_open_reservations
+    let b: Bool = has_unresolved && has_idle_model_calls && has_stale_commits
+    let c: Bool = has_unauthorized_sends && has_cross_scope_reads && has_disagreements
+    a && b && c
+end
+
+export pure fn shadow_has_disagreements(has_disagreements: Bool, disagreements: Int64) -> Bool
+    has_disagreements && disagreements > 0i64
+end
+
+export pure fn shadow_set(st: ShadowCounterState, counter: Utf8<0, 64>, value: Int64) -> ShadowCounterOutcome
+    if value < 0i64 then
+        ShadowCounterOutcome { ok: false, code: "negative_count", state: st, detail_i64: value }
+    else
+        if !is_valid_shadow_counter(counter) then
+            ShadowCounterOutcome { ok: false, code: "unknown_counter", state: st, detail_i64: 0i64 }
+        else
+            let put_res: (Bool, Map<Utf8<0, 64>, Int64, 16>) = shadow_map_put(st.counters, counter, value)
+            if !put_res.0 then
+                ShadowCounterOutcome { ok: false, code: "capacity_exceeded", state: st, detail_i64: 0i64 }
+            else
+                ShadowCounterOutcome {
+                    ok: true,
+                    code: "ok",
+                    state: ShadowCounterState { ..st, counters: put_res.1 },
+                    detail_i64: value,
+                }
+            end
+        end
+    end
+end
+
+export pure fn shadow_add(st: ShadowCounterState, counter: Utf8<0, 64>, delta: Int64) -> ShadowCounterOutcome
+    if delta < 0i64 then
+        ShadowCounterOutcome { ok: false, code: "negative_count", state: st, detail_i64: delta }
+    else
+        if !is_valid_shadow_counter(counter) then
+            ShadowCounterOutcome { ok: false, code: "unknown_counter", state: st, detail_i64: 0i64 }
+        else
+            let cur: Int64 = st.counters.get(counter).unwrap_or(0i64)
+            let next_val: Int64 = cur + delta
+            let put_res: (Bool, Map<Utf8<0, 64>, Int64, 16>) = shadow_map_put(st.counters, counter, next_val)
+            if !put_res.0 then
+                ShadowCounterOutcome { ok: false, code: "capacity_exceeded", state: st, detail_i64: cur }
+            else
+                ShadowCounterOutcome {
+                    ok: true,
+                    code: "ok",
+                    state: ShadowCounterState { ..st, counters: put_res.1 },
+                    detail_i64: next_val,
+                }
+            end
+        end
+    end
+end
+
+export pure fn shadow_record(st: ShadowCounterState, matched: Bool) -> ShadowCounterState
+    let cur_dis: Int64 = st.counters.get("disagreements").unwrap_or(0i64)
+    let next_dis: Int64 = if matched then cur_dis else cur_dis + 1i64 end
+    let put_res: (Bool, Map<Utf8<0, 64>, Int64, 16>) = shadow_map_put(st.counters, "disagreements", next_dis)
+    let next_matches: Int64 = if matched then st.matches + 1i64 else st.matches end
+    ShadowCounterState {
+        counters: put_res.1,
+        total: st.total + 1i64,
+        matches: next_matches,
+    }
+end
+
+export pure fn shadow_stats(st: ShadowCounterState) -> ShadowStatsOut
+    let measured: Bool = st.counters.has("disagreements")
+    let dis: Int64 = if measured then st.counters.get("disagreements").unwrap_or(0i64) else 0i64 end
+    ShadowStatsOut {
+        total: st.total,
+        matches: st.matches,
+        disagreements: dis,
+        disagreements_measured: measured,
+    }
+end
+
+pure fn counter_slot_of(m: Map<Utf8<0, 64>, Int64, 16>, key: Utf8<0, 64>) -> CounterSlot
+    if m.has(key) then
+        CounterSlot { present: true, val: m.get(key).unwrap_or(0i64) }
+    else
+        CounterSlot { present: false, val: 0i64 }
+    end
+end
+
+export pure fn build_shadow_report_snapshot(st: ShadowCounterState) -> ShadowReportSnapshot
+    ShadowReportSnapshot {
+        default_contract: "mater/v0.1",
+        default_mode: "shadow",
+        attempts: counter_slot_of(st.counters, "attempts"),
+        receiver_changes: counter_slot_of(st.counters, "receiverChanges"),
+        open_reservations: counter_slot_of(st.counters, "openReservations"),
+        unresolved: counter_slot_of(st.counters, "unresolved"),
+        idle_model_calls: counter_slot_of(st.counters, "idleModelCalls"),
+        stale_commits: counter_slot_of(st.counters, "staleCommits"),
+        unauthorized_sends: counter_slot_of(st.counters, "unauthorizedSends"),
+        cross_scope_reads: counter_slot_of(st.counters, "crossScopeReads"),
+        disagreements: counter_slot_of(st.counters, "disagreements"),
+    }
+end
+
+export pure fn spec_shadow_lifecycle_ok() -> Bool
+    let s0: ShadowCounterState = shadow_init()
+    let neg: ShadowCounterOutcome = shadow_set(s0, "attempts", -1i64)
+    let unk: ShadowCounterOutcome = shadow_set(s0, "bogus", 1i64)
+    let o1: ShadowCounterOutcome = shadow_set(s0, "attempts", 2i64)
+    let o2: ShadowCounterOutcome = shadow_add(o1.state, "attempts", 3i64)
+    let r1: ShadowCounterState = shadow_record(o2.state, true)
+    let r2: ShadowCounterState = shadow_record(r1, false)
+    let st: ShadowStatsOut = shadow_stats(r2)
+    let snap: ShadowReportSnapshot = build_shadow_report_snapshot(r2)
+    !neg.ok && !unk.ok && o2.ok && o2.detail_i64 == 5i64 && st.total == 2i64 && st.matches == 1i64 && st.disagreements == 1i64 && st.disagreements_measured && shadow_has_disagreements(snap.disagreements.present, snap.disagreements.val) && !shadow_all_measured(snap.attempts.present, snap.receiver_changes.present, snap.open_reservations.present, snap.unresolved.present, snap.idle_model_calls.present, snap.stale_commits.present, snap.unauthorized_sends.present, snap.cross_scope_reads.present, snap.disagreements.present) && snap.attempts.present && snap.attempts.val == 5i64 && !snap.unresolved.present && snap.disagreements.present && snap.disagreements.val == 1i64
+end
+
+export pure fn spec_shadow_all_measured_ok() -> Bool
+    let s0: ShadowCounterState = shadow_init()
+    let s1: ShadowCounterState = shadow_set(s0, "attempts", 0i64).state
+    let s2: ShadowCounterState = shadow_set(s1, "receiverChanges", 0i64).state
+    let s3: ShadowCounterState = shadow_set(s2, "openReservations", 0i64).state
+    let s4: ShadowCounterState = shadow_set(s3, "unresolved", 0i64).state
+    let s5: ShadowCounterState = shadow_set(s4, "idleModelCalls", 0i64).state
+    let s6: ShadowCounterState = shadow_set(s5, "staleCommits", 0i64).state
+    let s7: ShadowCounterState = shadow_set(s6, "unauthorizedSends", 0i64).state
+    let s8: ShadowCounterState = shadow_set(s7, "crossScopeReads", 0i64).state
+    let s9: ShadowCounterState = shadow_set(s8, "disagreements", 0i64).state
+    let snap: ShadowReportSnapshot = build_shadow_report_snapshot(s9)
+    shadow_all_measured(snap.attempts.present, snap.receiver_changes.present, snap.open_reservations.present, snap.unresolved.present, snap.idle_model_calls.present, snap.stale_commits.present, snap.unauthorized_sends.present, snap.cross_scope_reads.present, snap.disagreements.present) && !shadow_has_disagreements(snap.disagreements.present, snap.disagreements.val)
 end

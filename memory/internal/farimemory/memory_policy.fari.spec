@@ -24,11 +24,10 @@ scenario memory_policy_checks
     assert manifest_ok spec_manifest_ok(true) == true
     assert manifest_missing_writer spec_manifest_ok(false) == false
     assert rev_empty_purpose spec_revocation_empty_purpose_match() == true
-    assert chain_valid spec_chain_ok(true) == true
-    assert chain_fork spec_chain_ok(false) == false
     assert primary_conflict spec_primary_conflict_count(true) == 1
     assert primary_disjoint spec_primary_conflict_count(false) == 0
     assert rec_accept spec_record_classify(false, false) == true
     assert rec_exclude spec_record_classify(true, false) == true
     assert rec_bad_digest spec_record_classify(false, true) == true
+    assert batch_and_sort spec_batch_and_sort_ok() == true
 end

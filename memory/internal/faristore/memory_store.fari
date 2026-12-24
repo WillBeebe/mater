@@ -1,0 +1,511 @@
+fari 5
+
+export application memory_store
+
+profile
+    name "mater_memory_store"
+    max_loop_steps 131072
+    max_alloc_bytes 33554432
+    max_call_depth 24
+end
+
+export record StoreVerdict
+    ok: Bool
+    code: Utf8<0, 64>
+    message: Utf8<0, 256>
+end
+
+export record ForecastMeta
+    orig_idx: Int64
+    domain: Utf8<0, 64>
+end
+
+export record ConcurrentBuildRevOut
+    must_block: Bool
+    new_status: Utf8<0, 32>
+    blocked_reason: Utf8<0, 256>
+    emit_err: Bool
+end
+
+export record BuildCommitPlan
+    activate_new: Bool
+    supersede_prev: Bool
+    use_gen_policy_rev: Bool
+end
+
+export record GenDirLoadPlan
+    keep: Bool
+    normalized_status: Utf8<0, 32>
+    next_seq: UInt64
+end
+
+export record RevLoadPlan
+    rev_epoch: UInt64
+    update_policy: Bool
+    policy_rev: Utf8<0, 64>
+end
+
+export record StoreAudienceInput
+    tenant: Utf8<0, 64>
+    subject: Utf8<0, 64>
+    principal: Utf8<0, 64>
+    conversation: Utf8<0, 64>
+    purpose: Utf8<0, 64>
+    task: Utf8<0, 64>
+end
+
+export record StoreRevInput
+    tenant: Utf8<0, 64>
+    subject: Utf8<0, 64>
+    principal: Utf8<0, 64>
+    conversation: Utf8<0, 64>
+    purpose: Utf8<0, 64>
+    source_id: Utf8<0, 64>
+    record_key: Utf8<0, 64>
+    evidence_id: Utf8<0, 64>
+    access_label: Utf8<0, 64>
+end
+
+export record QueryEvMeta
+    orig_idx: Int64
+    id: Utf8<0, 64>
+    tenant: Utf8<0, 64>
+    subject: Utf8<0, 64>
+    principal: Utf8<0, 64>
+    conversation: Utf8<0, 64>
+    purpose: Utf8<0, 64>
+    task: Utf8<0, 64>
+    source_id: Utf8<0, 64>
+    record_key: Utf8<0, 64>
+    access_labels: Seq<Utf8<0, 64>, 0, 128>
+end
+
+export record QueryScopeMeta
+    orig_idx: Int64
+    tenant: Utf8<0, 64>
+    subject: Utf8<0, 64>
+    principal: Utf8<0, 64>
+    conversation: Utf8<0, 64>
+    purpose: Utf8<0, 64>
+    task: Utf8<0, 64>
+end
+
+export record SummaryPurgeMeta
+    orig_idx: Int64
+    tenant: Utf8<0, 64>
+    subject: Utf8<0, 64>
+    principal: Utf8<0, 64>
+    conversation: Utf8<0, 64>
+    purpose: Utf8<0, 64>
+    source_ids: Seq<Utf8<0, 64>, 0, 256>
+    record_keys: Seq<Utf8<0, 64>, 0, 256>
+    evidence_ids: Seq<Utf8<0, 64>, 0, 256>
+    access_labels: Seq<Utf8<0, 64>, 0, 256>
+end
+
+export record StagePathPlan
+    ok: Bool
+    stage_name: Utf8<0, 520>
+    gen_name: Utf8<0, 512>
+end
+
+export record AtomicWritePlan
+    ok: Bool
+    tmp_pattern: Utf8<0, 540>
+end
+
+pure fn safe_concat_32(a: Utf8<0, 4>, b: Utf8<0, 32>) -> Utf8<0, 32>
+    let r: Result<Utf8<0, 32>, Unit> = str_concat(a, b)
+    match r
+        Ok(v) -> v
+        Err(_) -> b
+    end
+end
+
+pure fn u64_decimal(n: UInt64) -> Utf8<0, 32>
+    if n == 0u64 then
+        "0"
+    else
+        repeat max_iters 32 with cur: UInt64 = n, acc: Utf8<0, 32> = ""
+            let prev_cur: UInt64 = cur
+            let prev_acc: Utf8<0, 32> = acc
+            if prev_cur == 0u64 then
+                break prev_acc
+            end
+            let d: UInt64 = prev_cur % 10u64
+            let digits: Seq<Utf8<0, 4>, 10, 10> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+            let ch: Utf8<0, 4> = digits.get(d).unwrap_or("0")
+            continue(prev_cur / 10u64, safe_concat_32(ch, prev_acc))
+        end
+    end
+end
+
+export pure fn revocation_policy_revision(next_epoch: UInt64) -> Utf8<0, 64>
+    str_concat("rev-", u64_decimal(next_epoch))
+end
+
+export pure fn plan_revocation_load(rev_count: UInt64) -> RevLoadPlan
+    if rev_count == 0u64 then
+        RevLoadPlan { rev_epoch: 0u64, update_policy: false, policy_rev: "" }
+    else
+        RevLoadPlan { rev_epoch: rev_count, update_policy: true, policy_rev: revocation_policy_revision(rev_count) }
+    end
+end
+
+export pure fn check_concurrent_build_revocation(start_epoch: UInt64, now_epoch: UInt64, auto_activate: Bool, gen_status: Utf8<0, 32>) -> ConcurrentBuildRevOut
+    if now_epoch == start_epoch then
+        ConcurrentBuildRevOut { must_block: false, new_status: gen_status, blocked_reason: "", emit_err: false }
+    else
+        if auto_activate && str_eq(gen_status, "active") then
+            ConcurrentBuildRevOut {
+                must_block: true,
+                new_status: "blocked",
+                blocked_reason: "revocation landed during build window",
+                emit_err: true,
+            }
+        else
+            ConcurrentBuildRevOut { must_block: false, new_status: gen_status, blocked_reason: "", emit_err: false }
+        end
+    end
+end
+
+export pure fn plan_build_commit(
+    prev_active_id: Utf8<0, 64>,
+    new_gen_id: Utf8<0, 64>,
+    gen_status: Utf8<0, 32>,
+    has_prev_active: Bool
+) -> BuildCommitPlan
+    if !str_eq(gen_status, "active") then
+        BuildCommitPlan { activate_new: false, supersede_prev: false, use_gen_policy_rev: false }
+    else
+        let sup: Bool = !str_eq(prev_active_id, "") && !str_eq(prev_active_id, new_gen_id) && has_prev_active
+        BuildCommitPlan { activate_new: true, supersede_prev: sup, use_gen_policy_rev: true }
+    end
+end
+
+export pure fn plan_activate_transition(
+    active_id: Utf8<0, 64>,
+    target_gen_id: Utf8<0, 64>,
+    has_prev_active: Bool
+) -> BuildCommitPlan
+    let sup: Bool = !str_eq(active_id, "") && !str_eq(active_id, target_gen_id) && has_prev_active
+    BuildCommitPlan { activate_new: true, supersede_prev: sup, use_gen_policy_rev: true }
+end
+
+export pure fn plan_rollback_transition(
+    active_id: Utf8<0, 64>,
+    target_gen_id: Utf8<0, 64>,
+    has_prev_active: Bool,
+    has_revs: Bool
+) -> BuildCommitPlan
+    let sup: Bool = !str_eq(active_id, "") && !str_eq(active_id, target_gen_id) && has_prev_active
+    BuildCommitPlan { activate_new: true, supersede_prev: sup, use_gen_policy_rev: !has_revs }
+end
+
+export pure fn classify_loaded_gen_dir(
+    gen_tenant: Utf8<0, 64>,
+    gen_subject: Utf8<0, 64>,
+    store_tenant: Utf8<0, 64>,
+    store_subject: Utf8<0, 64>,
+    gen_status: Utf8<0, 32>,
+    gen_seq: UInt64,
+    cur_next_seq: UInt64
+) -> GenDirLoadPlan
+    if !str_eq(gen_tenant, store_tenant) || !str_eq(gen_subject, store_subject) then
+        GenDirLoadPlan { keep: false, normalized_status: gen_status, next_seq: cur_next_seq }
+    else
+        let st: Utf8<0, 32> = if str_eq(gen_status, "active") then "superseded" else gen_status end
+        let nseq: UInt64 = if gen_seq > cur_next_seq then gen_seq else cur_next_seq end
+        GenDirLoadPlan { keep: true, normalized_status: st, next_seq: nseq }
+    end
+end
+
+export pure fn validate_fs_node(is_symlink: Bool, is_dir: Bool, expect_dir: Bool) -> StoreVerdict
+    if is_symlink then
+        StoreVerdict { ok: false, code: "path_violation", message: "symlink rejected" }
+    else
+        if expect_dir && !is_dir then
+            StoreVerdict { ok: false, code: "path_violation", message: "expected directory" }
+        else
+            if !expect_dir && is_dir then
+                StoreVerdict { ok: false, code: "path_violation", message: "expected file" }
+            else
+                StoreVerdict { ok: true, code: "ok", message: "" }
+            end
+        end
+    end
+end
+
+export pure fn format_sha256sums_line(digest_hex: Utf8<0, 128>, filename: Utf8<0, 128>) -> Utf8<0, 264>
+    str_concat(digest_hex, str_concat("  ", str_concat(filename, "\n")))
+end
+
+export pure fn validate_store_identity(tenant: Utf8<0, 64>, subject: Utf8<0, 64>) -> StoreVerdict
+    if str_eq(tenant, "") || str_eq(subject, "") then
+        StoreVerdict { ok: false, code: "identity_mismatch", message: "tenant and subject are required" }
+    else
+        StoreVerdict { ok: true, code: "ok", message: "" }
+    end
+end
+
+pure fn has_ctrl_byte_512(s: Utf8<0, 512>) -> Bool
+    let n: UInt64 = s.byte_len()
+    repeat max_iters 513 with i: UInt64 = 0u64
+        let prev_i: UInt64 = i
+        if prev_i >= n then
+            break false
+        end
+        let b: UInt8 = s.byte_at(prev_i).unwrap_or(0u8)
+        if b < 32u8 || b == 127u8 then
+            break true
+        end
+        continue(prev_i + 1u64)
+    end
+end
+
+export pure fn validate_safe_segment(seg: Utf8<0, 512>) -> Bool
+    !str_eq(seg, "") && !str_eq(seg, ".") && !str_eq(seg, "..") && !str_contains(seg, "/") && !str_contains(seg, "\\") && !has_ctrl_byte_512(seg)
+end
+
+export pure fn is_orphan_staging_entry(name: Utf8<0, 512>, is_staging_dir: Bool) -> Bool
+    str_starts_with(name, ".tmp-") || (is_staging_dir && str_ends_with(name, ".tmp"))
+end
+
+export pure fn validate_loaded_identity(file_tenant: Utf8<0, 64>, file_subject: Utf8<0, 64>, want_tenant: Utf8<0, 64>, want_subject: Utf8<0, 64>) -> StoreVerdict
+    if !str_eq(file_tenant, want_tenant) || !str_eq(file_subject, want_subject) then
+        StoreVerdict { ok: false, code: "identity_mismatch", message: "store identity mismatch" }
+    else
+        StoreVerdict { ok: true, code: "ok", message: "" }
+    end
+end
+
+export pure fn validate_current_pointer(
+    ptr_gen_id: Utf8<0, 512>,
+    ptr_pin: Utf8<0, 64>,
+    gen_tenant: Utf8<0, 64>,
+    gen_subject: Utf8<0, 64>,
+    store_tenant: Utf8<0, 64>,
+    store_subject: Utf8<0, 64>,
+    gen_pin: Utf8<0, 64>,
+    conflicts: Int64,
+    missing_sources: Int64,
+    gen_status: Utf8<0, 32>
+) -> StoreVerdict
+    if str_eq(ptr_gen_id, "") then
+        StoreVerdict { ok: true, code: "empty", message: "" }
+    else
+        if !validate_safe_segment(ptr_gen_id) then
+            StoreVerdict { ok: false, code: "path_violation", message: "unsafe CURRENT generation id" }
+        else
+            if !str_eq(gen_tenant, store_tenant) || !str_eq(gen_subject, store_subject) then
+                StoreVerdict { ok: false, code: "identity_mismatch", message: "tenant or subject mismatch" }
+            else
+                if !str_eq(gen_pin, ptr_pin) then
+                    StoreVerdict { ok: false, code: "pin_mismatch", message: "CURRENT pin mismatch" }
+                else
+                    let bad_status: Bool = str_eq(gen_status, "blocked") || str_eq(gen_status, "failed") || str_eq(gen_status, "revoked")
+                    if conflicts > 0i64 || missing_sources > 0i64 || bad_status then
+                        StoreVerdict { ok: false, code: "not_ready", message: "CURRENT points to invalid/blocked generation" }
+                    else
+                        StoreVerdict { ok: true, code: "ok", message: "" }
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn is_ascii_space(b: UInt8) -> Bool
+    b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 || b == 32u8
+end
+
+export pure fn checksum_line_matches(sums_text: Utf8<0, 4096>, got_hex: Utf8<0, 128>) -> Bool
+    let trimmed: Utf8<0, 4096> = str_trim(sums_text)
+    if str_eq(trimmed, "") || str_eq(got_hex, "") then
+        false
+    else
+        let hl: UInt64 = got_hex.byte_len()
+        if trimmed.byte_len() < hl || !str_starts_with(trimmed, got_hex) then
+            false
+        else
+            trimmed.byte_len() == hl || is_ascii_space(trimmed.byte_at(hl).unwrap_or(0u8))
+        end
+    end
+end
+
+pure fn seq_append_i64_256(xs: Seq<Int64, 0, 256>, x: Int64) -> Seq<Int64, 0, 256>
+    let r: Result<Seq<Int64, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+export pure fn filter_forecasts_chunk(items: Seq<ForecastMeta, 0, 256>, domain: Utf8<0, 64>) -> Seq<Int64, 0, 256>
+    let out0: Seq<Int64, 0, 256> = []
+    fold items init out0 max_steps 256 |acc, f|
+        if str_eq(domain, "") || str_eq(f.domain, domain) then
+            fold_continue(seq_append_i64_256(acc, f.orig_idx))
+        else
+            fold_continue(acc)
+        end
+    end
+end
+
+export pure fn compare_forecast_order(c_domain: Int8, c_id: Int8) -> Int8
+    if c_domain != 0i8 then c_domain else c_id end
+end
+
+pure fn seq_has_64_128(xs: Seq<Utf8<0, 64>, 0, 128>, target: Utf8<0, 64>) -> Bool
+    fold xs init false max_steps 128 |found, v|
+        if found then fold_break(true) else if str_eq(v, target) then fold_break(true) else fold_continue(false) end end
+    end
+end
+
+pure fn seq_has_64_256(xs: Seq<Utf8<0, 64>, 0, 256>, target: Utf8<0, 64>) -> Bool
+    fold xs init false max_steps 256 |found, v|
+        if found then fold_break(true) else if str_eq(v, target) then fold_break(true) else fold_continue(false) end end
+    end
+end
+
+pure fn scope_matches_aud(t: Utf8<0, 64>, s: Utf8<0, 64>, p: Utf8<0, 64>, c: Utf8<0, 64>, purp: Utf8<0, 64>, task: Utf8<0, 64>, check_task: Bool, a: StoreAudienceInput) -> Bool
+    let base: Bool = str_eq(t, a.tenant) && str_eq(s, a.subject) && str_eq(p, a.principal) && str_eq(c, a.conversation)
+    let purp_ok: Bool = str_eq(purp, "") || str_eq(purp, a.purpose)
+    let task_ok: Bool = !check_task || str_eq(a.task, "") || str_eq(task, "") || str_eq(task, a.task)
+    base && purp_ok && task_ok
+end
+
+pure fn prefix_matches_rev(t: Utf8<0, 64>, s: Utf8<0, 64>, p: Utf8<0, 64>, c: Utf8<0, 64>, purp: Utf8<0, 64>, r: StoreRevInput) -> Bool
+    let id_ok: Bool = str_eq(r.tenant, t) && str_eq(r.subject, s)
+    let p_ok: Bool = str_eq(r.principal, "") || str_eq(r.principal, p)
+    let c_ok: Bool = str_eq(r.conversation, "") || str_eq(r.conversation, c)
+    let purp_ok: Bool = str_eq(r.purpose, "") || str_eq(purp, "") || str_eq(r.purpose, purp)
+    id_ok && p_ok && c_ok && purp_ok
+end
+
+pure fn query_ev_revoked(ev: QueryEvMeta, revs: Seq<StoreRevInput, 0, 256>) -> Bool
+    fold revs init false max_steps 256 |hit, r|
+        if hit then
+            fold_break(true)
+        else
+            if !prefix_matches_rev(ev.tenant, ev.subject, ev.principal, ev.conversation, ev.purpose, r) then
+                fold_continue(false)
+            else
+                let s_ok: Bool = str_eq(r.source_id, "") || str_eq(r.source_id, ev.source_id)
+                let k_ok: Bool = str_eq(r.record_key, "") || str_eq(r.record_key, ev.record_key)
+                let e_ok: Bool = str_eq(r.evidence_id, "") || str_eq(r.evidence_id, ev.id)
+                let l_ok: Bool = str_eq(r.access_label, "") || seq_has_64_128(ev.access_labels, r.access_label)
+                if s_ok && k_ok && e_ok && l_ok then fold_break(true) else fold_continue(false) end
+            end
+        end
+    end
+end
+
+export pure fn filter_query_evidence_chunk(items: Seq<QueryEvMeta, 0, 256>, a: StoreAudienceInput, revs: Seq<StoreRevInput, 0, 256>) -> Seq<Int64, 0, 256>
+    let out0: Seq<Int64, 0, 256> = []
+    fold items init out0 max_steps 256 |acc, ev|
+        let keep: Bool = scope_matches_aud(ev.tenant, ev.subject, ev.principal, ev.conversation, ev.purpose, ev.task, true, a) && !query_ev_revoked(ev, revs)
+        if keep then fold_continue(seq_append_i64_256(acc, ev.orig_idx)) else fold_continue(acc) end
+    end
+end
+
+export pure fn filter_query_scopes_chunk(items: Seq<QueryScopeMeta, 0, 256>, a: StoreAudienceInput, check_task: Bool) -> Seq<Int64, 0, 256>
+    let out0: Seq<Int64, 0, 256> = []
+    fold items init out0 max_steps 256 |acc, it|
+        if scope_matches_aud(it.tenant, it.subject, it.principal, it.conversation, it.purpose, it.task, check_task, a) then
+            fold_continue(seq_append_i64_256(acc, it.orig_idx))
+        else
+            fold_continue(acc)
+        end
+    end
+end
+
+export pure fn filter_summaries_for_revocation_chunk(items: Seq<SummaryPurgeMeta, 0, 256>, r: StoreRevInput) -> Seq<Int64, 0, 256>
+    let out0: Seq<Int64, 0, 256> = []
+    fold items init out0 max_steps 256 |acc, sum|
+        if !prefix_matches_rev(sum.tenant, sum.subject, sum.principal, sum.conversation, sum.purpose, r) then
+            fold_continue(acc)
+        else
+            let broad: Bool = str_eq(r.source_id, "") && str_eq(r.record_key, "") && str_eq(r.evidence_id, "") && str_eq(r.access_label, "")
+            let hit: Bool = if broad then
+                true
+            else
+                let s_ok: Bool = str_eq(r.source_id, "") || seq_has_64_256(sum.source_ids, r.source_id)
+                let k_ok: Bool = str_eq(r.record_key, "") || seq_has_64_256(sum.record_keys, r.record_key)
+                let e_ok: Bool = str_eq(r.evidence_id, "") || seq_has_64_256(sum.evidence_ids, r.evidence_id)
+                let l_ok: Bool = str_eq(r.access_label, "") || seq_has_64_256(sum.access_labels, r.access_label)
+                s_ok && k_ok && e_ok && l_ok
+            end
+            if hit then fold_continue(seq_append_i64_256(acc, sum.orig_idx)) else fold_continue(acc) end
+        end
+    end
+end
+
+export pure fn validate_open_root(has_root: Bool) -> StoreVerdict
+    if has_root then
+        StoreVerdict { ok: true, code: "ok", message: "" }
+    else
+        StoreVerdict { ok: false, code: "empty_root", message: "empty store root" }
+    end
+end
+
+export pure fn plan_stage_paths(gen_id: Utf8<0, 512>) -> StagePathPlan
+    if !validate_safe_segment(gen_id) then
+        StagePathPlan { ok: false, stage_name: "", gen_name: "" }
+    else
+        StagePathPlan { ok: true, stage_name: str_concat(gen_id, ".tmp"), gen_name: gen_id }
+    end
+end
+
+export pure fn plan_atomic_write_target(filename: Utf8<0, 512>) -> AtomicWritePlan
+    if !validate_safe_segment(filename) then
+        AtomicWritePlan { ok: false, tmp_pattern: "" }
+    else
+        AtomicWritePlan { ok: true, tmp_pattern: str_concat(".tmp-", str_concat(filename, "-*")) }
+    end
+end
+
+export pure fn plan_generation_dir_scan(is_dir: Bool, name: Utf8<0, 512>) -> Bool
+    is_dir && !str_starts_with(name, ".")
+end
+
+export pure fn use_active_policy_rev(has_revs: Bool) -> Bool
+    !has_revs
+end
+
+export pure fn spec_segment_safe(seg: Utf8<0, 512>) -> Bool
+    validate_safe_segment(seg)
+end
+
+export pure fn spec_rev_epoch_label(n: Int64) -> Bool
+    str_eq(revocation_policy_revision(n as UInt64), str_concat("rev-", u64_decimal(n as UInt64)))
+end
+
+export pure fn spec_store_checks_ok() -> Bool
+    let id_bad: Bool = !validate_store_identity("", "s").ok
+    let id_ok: Bool = validate_store_identity("demo", "obs").ok
+    let stg1: Bool = is_orphan_staging_entry(".tmp-123", false) && !is_orphan_staging_entry("gen-1.tmp", false)
+    let stg2: Bool = is_orphan_staging_entry("gen-1.tmp", true)
+    let blk: ConcurrentBuildRevOut = check_concurrent_build_revocation(1u64, 2u64, true, "active")
+    let cp_bad: StoreVerdict = validate_current_pointer("g1", "p1", "demo", "obs", "demo", "obs", "p2", 0i64, 0i64, "active")
+    let cp_ok: StoreVerdict = validate_current_pointer("g1", "p1", "demo", "obs", "demo", "obs", "p1", 0i64, 0i64, "active")
+    let csum: Bool = checksum_line_matches("abcd1234  generation.json\n", "abcd1234")
+    let fm: Seq<Int64, 0, 256> = filter_forecasts_chunk([ForecastMeta { orig_idx: 0i64, domain: "b" }, ForecastMeta { orig_idx: 1i64, domain: "a" }], "a")
+    let bc: BuildCommitPlan = plan_build_commit("g0", "g1", "active", true)
+    let act: BuildCommitPlan = plan_activate_transition("g0", "g1", true)
+    let rb: BuildCommitPlan = plan_rollback_transition("g1", "g0", true, true)
+    let gl: GenDirLoadPlan = classify_loaded_gen_dir("demo", "obs", "demo", "obs", "active", 5u64, 2u64)
+    let fs_ok: Bool = validate_fs_node(false, true, true).ok && !validate_fs_node(true, true, true).ok && !validate_fs_node(false, false, true).ok
+    let sum_line: Utf8<0, 264> = format_sha256sums_line("abc", "generation.json")
+    let rl: RevLoadPlan = plan_revocation_load(3u64)
+    let aud: StoreAudienceInput = StoreAudienceInput { tenant: "demo", subject: "obs", principal: "seat-a", conversation: "c1", purpose: "review", task: "" }
+    let qe: Seq<Int64, 0, 256> = filter_query_evidence_chunk([QueryEvMeta { orig_idx: 0i64, id: "e1", tenant: "demo", subject: "obs", principal: "seat-a", conversation: "c1", purpose: "review", task: "", source_id: "s1", record_key: "k1", access_labels: [] }], aud, [])
+    let qs: Seq<Int64, 0, 256> = filter_query_scopes_chunk([QueryScopeMeta { orig_idx: 2i64, tenant: "demo", subject: "obs", principal: "seat-a", conversation: "c1", purpose: "review", task: "" }], aud, false)
+    let sp: Seq<Int64, 0, 256> = filter_summaries_for_revocation_chunk([SummaryPurgeMeta { orig_idx: 4i64, tenant: "demo", subject: "obs", principal: "seat-a", conversation: "c1", purpose: "review", source_ids: ["s1"], record_keys: [], evidence_ids: [], access_labels: [] }], StoreRevInput { tenant: "demo", subject: "obs", principal: "", conversation: "", purpose: "", source_id: "s1", record_key: "", evidence_id: "", access_label: "" })
+    let ok1: Bool = id_bad && id_ok && stg1 && stg2 && blk.must_block && !cp_bad.ok && cp_ok.ok && csum && fm.len() == 1u64 && fm.get(0u64).unwrap_or(-1i64) == 1i64 && compare_forecast_order(-1i8, 1i8) == -1i8
+    let ok2: Bool = bc.activate_new && bc.supersede_prev && act.supersede_prev && !rb.use_gen_policy_rev && gl.keep && str_eq(gl.normalized_status, "superseded") && gl.next_seq == 5u64 && fs_ok && str_eq(sum_line, "abc  generation.json\n") && rl.update_policy && str_eq(rl.policy_rev, "rev-3") && qe.len() == 1u64 && qs.len() == 1u64 && sp.len() == 1u64
+    let stg_p: StagePathPlan = plan_stage_paths("gen-1")
+    let aw_p: AtomicWritePlan = plan_atomic_write_target("CURRENT")
+    let ok3: Bool = validate_open_root(true).ok && !validate_open_root(false).ok && stg_p.ok && str_eq(stg_p.stage_name, "gen-1.tmp") && !plan_stage_paths("../x").ok && aw_p.ok && str_eq(aw_p.tmp_pattern, ".tmp-CURRENT-*") && plan_generation_dir_scan(true, "g1") && !plan_generation_dir_scan(true, ".tmp") && use_active_policy_rev(false) && !use_active_policy_rev(true)
+    ok1 && ok2 && ok3
+end

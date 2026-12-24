@@ -1,0 +1,118 @@
+fari 5
+
+export application decision_policy
+
+profile
+    name "mater_decision_policy"
+    max_loop_steps 4096
+    max_alloc_bytes 1048576
+    max_call_depth 16
+end
+
+export record DecisionRequestCheck
+    has_complete: Bool
+    has_validate: Bool
+    has_new: Bool
+    ttl_ns: Int64
+    has_now: Bool
+end
+
+export record CacheLookupOutcome
+    action: Utf8<0, 32>
+    notify_hit: Bool
+    hit_delivered: Bool
+end
+
+export record AttemptOutcome
+    action: Utf8<0, 32>
+    advance_epoch: Bool
+    should_save: Bool
+end
+
+pure fn validate_request(req: DecisionRequestCheck) -> Bool
+    req.has_complete && req.has_validate && req.has_new && req.ttl_ns > 0i64 && req.has_now
+end
+
+export pure fn eval_lookup(live_hit: Bool, delivered_hit: Bool, req: DecisionRequestCheck) -> CacheLookupOutcome
+    if live_hit then
+        CacheLookupOutcome {
+            action: "return_live",
+            notify_hit: true,
+            hit_delivered: false,
+        }
+    else
+        if delivered_hit then
+            CacheLookupOutcome {
+                action: "return_delivered",
+                notify_hit: true,
+                hit_delivered: true,
+            }
+        else
+            if !validate_request(req) then
+                CacheLookupOutcome {
+                    action: "incomplete",
+                    notify_hit: false,
+                    hit_delivered: false,
+                }
+            else
+                CacheLookupOutcome {
+                    action: "infer",
+                    notify_hit: false,
+                    hit_delivered: false,
+                }
+            end
+        end
+    end
+end
+
+export pure fn eval_complete_step(has_err: Bool, is_retired: Bool) -> AttemptOutcome
+    if has_err then
+        if is_retired then
+            AttemptOutcome { action: "retry_retired", advance_epoch: true, should_save: false }
+        else
+            AttemptOutcome { action: "fail", advance_epoch: false, should_save: false }
+        end
+    else
+        AttemptOutcome { action: "validate", advance_epoch: false, should_save: false }
+    end
+end
+
+export pure fn eval_validate_step(valid_ok: Bool) -> AttemptOutcome
+    if valid_ok then
+        AttemptOutcome { action: "save", advance_epoch: false, should_save: true }
+    else
+        AttemptOutcome { action: "reject", advance_epoch: true, should_save: false }
+    end
+end
+
+export pure fn spec_lookup_is(live_hit: Bool, delivered_hit: Bool, ttl_ns: Int64, want_action: Utf8<0, 32>) -> Bool
+    let req: DecisionRequestCheck = DecisionRequestCheck {
+        has_complete: true,
+        has_validate: true,
+        has_new: true,
+        ttl_ns: ttl_ns,
+        has_now: true,
+    }
+    let out: CacheLookupOutcome = eval_lookup(live_hit, delivered_hit, req)
+    str_eq(out.action, want_action)
+end
+
+export pure fn spec_ttl_matches(ttl_ns: Int64) -> Bool
+    let req: DecisionRequestCheck = DecisionRequestCheck {
+        has_complete: true,
+        has_validate: true,
+        has_new: true,
+        ttl_ns: ttl_ns,
+        has_now: true,
+    }
+    validate_request(req) == (ttl_ns > 0i64)
+end
+
+export pure fn spec_attempt_lifecycle_ok() -> Bool
+    let c_retry: AttemptOutcome = eval_complete_step(true, true)
+    let c_fail: AttemptOutcome = eval_complete_step(true, false)
+    let c_ok: AttemptOutcome = eval_complete_step(false, false)
+    let v_bad: AttemptOutcome = eval_validate_step(false)
+    let v_ok: AttemptOutcome = eval_validate_step(true)
+    c_retry.advance_epoch && !c_fail.advance_epoch && str_eq(c_ok.action, "validate") && v_bad.advance_epoch && v_ok.should_save
+end

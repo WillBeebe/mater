@@ -35,6 +35,9 @@ func CheckWitnessSeparation(workerFamily, witnessFamily string) error {
 	case "same_family":
 		return fmt.Errorf("%w: %q == %q", ErrWitnessSeparation, res.DetailA, res.DetailB)
 	case "check_unicode":
+		if strings.TrimSpace(res.DetailA) == "" || strings.TrimSpace(res.DetailB) == "" {
+			return fmt.Errorf("%w: empty family name", ErrWitnessSeparation)
+		}
 		if strings.EqualFold(res.DetailA, res.DetailB) {
 			return fmt.Errorf("%w: %q == %q", ErrWitnessSeparation, res.DetailA, res.DetailB)
 		}
@@ -66,50 +69,42 @@ type WindowGate struct {
 	state faripolicy.WindowGateState
 }
 
+func windowErr(out faripolicy.WindowGateOutcome, err error) error {
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrWindowIncomplete, err)
+	}
+	return fmt.Errorf("%w: %s", ErrWindowIncomplete, out.Code)
+}
+
 // NewWindowGate constructs a WindowGate requiring at least one mandatory track.
 func NewWindowGate(requiredTracks ...string) (*WindowGate, error) {
 	out, err := faripolicy.TryWindowGateInit(requiredTracks)
 	if err != nil || !out.Ok {
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrWindowIncomplete, err)
-		}
-		return nil, fmt.Errorf("%w: %s", ErrWindowIncomplete, out.Code)
+		return nil, windowErr(out, err)
 	}
 	return &WindowGate{state: out.State}, nil
 }
 
 // RecordPreview records a non-final preview observation for track. Previews do
 // not clear existing final observations, and cannot by themselves authorize TryApply.
-func (g *WindowGate) RecordPreview(track string) error {
-	if g == nil {
-		return fmt.Errorf("%w: uninitialized window gate", ErrWindowIncomplete)
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	out, err := faripolicy.TryWindowGateRecordPreview(g.state, track)
-	if err != nil || !out.Ok {
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrWindowIncomplete, err)
-		}
-		return fmt.Errorf("%w: %s", ErrWindowIncomplete, out.Code)
-	}
-	g.state = out.State
-	return nil
-}
+func (g *WindowGate) RecordPreview(track string) error { return g.applyTrack(track, false) }
 
 // RecordFinal records a final observation for track and retains its raw track.
-func (g *WindowGate) RecordFinal(track string) error {
+func (g *WindowGate) RecordFinal(track string) error { return g.applyTrack(track, true) }
+
+func (g *WindowGate) applyTrack(track string, final bool) error {
 	if g == nil {
 		return fmt.Errorf("%w: uninitialized window gate", ErrWindowIncomplete)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	out, err := faripolicy.TryWindowGateRecordFinal(g.state, track)
+	fn := faripolicy.TryWindowGateRecordPreview
+	if final {
+		fn = faripolicy.TryWindowGateRecordFinal
+	}
+	out, err := fn(g.state, track)
 	if err != nil || !out.Ok {
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrWindowIncomplete, err)
-		}
-		return fmt.Errorf("%w: %s", ErrWindowIncomplete, out.Code)
+		return windowErr(out, err)
 	}
 	g.state = out.State
 	return nil
@@ -170,6 +165,13 @@ func NewPurposeProof(scope Scope, purpose, inputDigest string) PurposeProof {
 	}
 }
 
+func toPurposeInput(p PurposeProof) faripolicy.PurposeInput {
+	return faripolicy.PurposeInput{
+		Scope:   faripolicy.ScopeInput{Tenant: p.Scope.Tenant, Application: p.Scope.Application, Subject: p.Scope.Subject, Kind: uint8(p.Scope.Kind)},
+		Purpose: p.Purpose, InputDigest: p.InputDigest, ProofDigest: p.ProofDigest,
+	}
+}
+
 // VerifyPurpose verifies that actual matches expected across purpose, scope,
 // input digest, and proof digest. Empty purposes fail closed.
 func VerifyPurpose(expected, actual PurposeProof) error {
@@ -178,20 +180,7 @@ func VerifyPurpose(expected, actual PurposeProof) error {
 			return fmt.Errorf("%w: %v", ErrPurposeMismatch, err)
 		}
 	}
-	toInput := func(p PurposeProof) faripolicy.PurposeInput {
-		return faripolicy.PurposeInput{
-			Scope: faripolicy.ScopeInput{
-				Tenant:      p.Scope.Tenant,
-				Application: p.Scope.Application,
-				Subject:     p.Scope.Subject,
-				Kind:        uint8(p.Scope.Kind),
-			},
-			Purpose:     p.Purpose,
-			InputDigest: p.InputDigest,
-			ProofDigest: p.ProofDigest,
-		}
-	}
-	res, err := faripolicy.TryVerifyPurpose(toInput(expected), toInput(actual))
+	res, err := faripolicy.TryVerifyPurpose(toPurposeInput(expected), toPurposeInput(actual))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPurposeMismatch, err)
 	}
@@ -318,24 +307,11 @@ func ValidateManifest(m ProfileManifest) error {
 	}
 	specs := make([]faripolicy.SpecialistInput, len(m.Specialists))
 	for i, sp := range m.Specialists {
-		specs[i] = faripolicy.SpecialistInput{
-			Name:         sp.Name,
-			Version:      sp.Version,
-			Purpose:      sp.Purpose,
-			OutputSchema: sp.OutputSchema,
-			MaxCost:      sp.MaxCost,
-		}
+		specs[i] = faripolicy.SpecialistInput{Name: sp.Name, Version: sp.Version, Purpose: sp.Purpose, OutputSchema: sp.OutputSchema, MaxCost: sp.MaxCost}
 	}
 	res, err := faripolicy.TryValidateManifest(faripolicy.ManifestInput{
-		ScopeOk:           true,
-		LimitsOk:          true,
-		ProfileVersion:    m.ProfileVersion,
-		InputSchema:       m.InputSchema,
-		OutputSchema:      m.OutputSchema,
-		PermittedEvidence: m.PermittedEvidence,
-		PermittedOutputs:  m.PermittedOutputs,
-		AllowedRights:     m.AllowedRights,
-		Specialists:       specs,
+		ScopeOk: true, LimitsOk: true, ProfileVersion: m.ProfileVersion, InputSchema: m.InputSchema, OutputSchema: m.OutputSchema,
+		PermittedEvidence: m.PermittedEvidence, PermittedOutputs: m.PermittedOutputs, AllowedRights: m.AllowedRights, Specialists: specs,
 	})
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidProfileManifest, err)

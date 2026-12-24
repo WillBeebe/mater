@@ -4,13 +4,23 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/WillBeebe/mater"
+	"github.com/WillBeebe/mater/contracttest/internal/faricontract"
 )
+
+func checkVerdict(t *testing.T, id string, v faricontract.ContractVerdict, err error, detail ...any) {
+	t.Helper()
+	if err != nil || !v.Ok {
+		if len(detail) > 0 {
+			t.Fatalf("%s: %s (err=%v, got=%+v)", id, v.Message, err, detail)
+		}
+		t.Fatalf("%s: %s (err=%v)", id, v.Message, err)
+	}
+}
 
 // OperationHarness lets an embedding host substitute its own durable boundary
 // or ObligationHost implementations for O01-O12. Any nil field defaults to
@@ -59,124 +69,89 @@ func Operations(t *testing.T, h OperationHarness) {
 		Yield:        2 * time.Millisecond,
 		StaleRetries: 1,
 	}
+	mustOK := func(t *testing.T, msg string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", msg, err)
+		}
+	}
+	mustNew := func(t *testing.T, msg string, q ObligationHost, dec func([]int) ([]int, error)) mater.Ada {
+		t.Helper()
+		if dec == nil {
+			dec = func(in []int) ([]int, error) { return slices.Clone(in), nil }
+		}
+		a, err := mater.New(opScope, q, dec, baseLimits)
+		mustOK(t, msg, err)
+		return a
+	}
+	runAsync := func(t *testing.T, a mater.Ada) <-chan error {
+		ch := make(chan error, 1)
+		go func() { ch <- a.Run(t.Context()) }()
+		return ch
+	}
 
 	t.Run("O01", func(t *testing.T) {
 		key := mater.RequestKey{Scope: opScope, AuthSource: "peer-a", RequestID: "req-1"}
-		if err := key.Validate(); err != nil || key.Digest() == "" {
-			t.Fatalf("O01: valid RequestKey failed: err=%v", err)
-		}
-		orig := mater.RequestBinding{
-			Destination:  "room-alpha",
-			Conversation: "conv-1",
-			Purpose:      "review",
-			BodyDigest:   "sha256:body-1",
-		}
-		if got := checkReplay(nil, orig); got != mater.ReplayNew {
-			t.Fatalf("O01: first intake got %q, want %q", got, mater.ReplayNew)
-		}
-		if got := checkReplay(&orig, orig); got != mater.ReplayIdentical {
-			t.Fatalf("O01: identical replay got %q, want %q", got, mater.ReplayIdentical)
-		}
+		orig := mater.RequestBinding{Destination: "room-alpha", Conversation: "conv-1", Purpose: "review", BodyDigest: "sha256:body-1"}
 		altered := orig
 		altered.BodyDigest = "sha256:body-2"
-		if got := checkReplay(&orig, altered); got != mater.ReplayConflict {
-			t.Fatalf("O01: conflicting replay got %q, want %q", got, mater.ReplayConflict)
-		}
-		if got := checkReplay(nil, mater.RequestBinding{Destination: "  "}); got != mater.ReplayConflict {
-			t.Fatalf("O01: blank binding got %q, want %q", got, mater.ReplayConflict)
-		}
+		v, err := faricontract.TryVerifyO01ReplayVerdicts(
+			key.Validate() == nil, key.Digest() != "",
+			string(checkReplay(nil, orig)), string(checkReplay(&orig, orig)),
+			string(checkReplay(&orig, altered)), string(checkReplay(nil, mater.RequestBinding{Destination: "  "})),
+		)
+		checkVerdict(t, "O01", v, err)
 	})
 
 	t.Run("O02", func(t *testing.T) {
-		g1 := mater.Guard{Owner: mater.Owner{Scope: opScope, Epoch: 1}, Revision: 4, Trigger: "trig-1", Version: "pin-1", Step: 2}
-		g2 := mater.Guard{Owner: mater.Owner{Scope: opScope, Epoch: 9}, Revision: 40, Trigger: "trig-1", Version: "pin-1", Step: 2}
-		dk1 := mater.DecisionKeyFromGuard(g1)
-		dk2 := mater.DecisionKeyFromGuard(g2)
-		if err := dk1.Validate(); err != nil {
-			t.Fatalf("O02: valid DecisionKey failed: %v", err)
-		}
-		if dk1.Digest() != dk2.Digest() {
-			t.Fatal("O02: DecisionKey digest varied with transient owner epoch/revision")
-		}
-		op1 := mater.OperationID(dk1.Digest(), "slot-a")
-		op2 := mater.OperationID(dk1.Digest(), "slot-b")
-		if op1 == "" || op2 == "" || op1 == op2 {
-			t.Fatalf("O02: bad operation IDs: %q vs %q", op1, op2)
-		}
-		if mater.OperationID("", "slot-a") != "" || mater.OperationID(dk1.Digest(), "") != "" {
-			t.Fatal("O02: empty decision or slot did not fail closed")
-		}
+		dk1 := mater.DecisionKeyFromGuard(mater.Guard{Owner: mater.Owner{Scope: opScope, Epoch: 1}, Revision: 4, Trigger: "trig-1", Version: "pin-1", Step: 2})
+		dk2 := mater.DecisionKeyFromGuard(mater.Guard{Owner: mater.Owner{Scope: opScope, Epoch: 9}, Revision: 40, Trigger: "trig-1", Version: "pin-1", Step: 2})
+		d1, d2 := dk1.Digest(), dk2.Digest()
+		v, err := faricontract.TryVerifyO02DecisionKeys(dk1.Validate() == nil, d1, d2, mater.OperationID(d1, "slot-a"), mater.OperationID(d1, "slot-b"), mater.OperationID("", "slot-a"), mater.OperationID(d1, ""))
+		checkVerdict(t, "O02", v, err)
 	})
 
 	t.Run("O03", func(t *testing.T) {
-		a := mater.TupleDigest("op/v1", "x:y", "z")
-		b := mater.TupleDigest("op/v1", "x", "y:z")
-		c := mater.TupleDigest("op/v2", "x:y", "z")
-		if a == b || a == c || mater.TupleDigest("op/v1") == mater.TupleDigest("op/v1", "") {
-			t.Fatal("O03: TupleDigest collision across delimiter, tag, or arity")
-		}
+		v, err := faricontract.TryVerifyO03TupleDigests(mater.TupleDigest("op/v1", "x:y", "z"), mater.TupleDigest("op/v1", "x", "y:z"), mater.TupleDigest("op/v2", "x:y", "z"), mater.TupleDigest("op/v1"), mater.TupleDigest("op/v1", ""))
+		checkVerdict(t, "O03", v, err)
 	})
-
 	t.Run("O04", func(t *testing.T) {
 		exp := mater.Fence{OwnerEpoch: 3, Revision: 7, TaskGeneration: 2}
-		if err := validateFence(exp, exp); err != nil {
-			t.Fatalf("O04: matching fence failed: %v", err)
-		}
-		if err := validateFence(exp, mater.Fence{OwnerEpoch: 0, Revision: 7, TaskGeneration: 2}); !errors.Is(err, mater.ErrInvalidFence) {
-			t.Fatalf("O04: zero epoch err=%v, want ErrInvalidFence", err)
-		}
-		for _, stale := range []mater.Fence{
-			{OwnerEpoch: 2, Revision: 7, TaskGeneration: 2},
-			{OwnerEpoch: 3, Revision: 6, TaskGeneration: 2},
-			{OwnerEpoch: 3, Revision: 7, TaskGeneration: 1},
-		} {
-			if err := validateFence(exp, stale); !errors.Is(err, mater.ErrStaleFence) {
-				t.Fatalf("O04: stale %+v err=%v, want ErrStaleFence", stale, err)
-			}
-		}
+		v, err := faricontract.TryVerifyO04FenceOutcomes(
+			validateFence(exp, exp) == nil,
+			errors.Is(validateFence(exp, mater.Fence{OwnerEpoch: 0, Revision: 7, TaskGeneration: 2}), mater.ErrInvalidFence),
+			errors.Is(validateFence(exp, mater.Fence{OwnerEpoch: 2, Revision: 7, TaskGeneration: 2}), mater.ErrStaleFence),
+			errors.Is(validateFence(exp, mater.Fence{OwnerEpoch: 3, Revision: 6, TaskGeneration: 2}), mater.ErrStaleFence),
+			errors.Is(validateFence(exp, mater.Fence{OwnerEpoch: 3, Revision: 7, TaskGeneration: 1}), mater.ErrStaleFence),
+		)
+		checkVerdict(t, "O04", v, err)
 	})
-
 	t.Run("O05", func(t *testing.T) {
 		l, err := newLedger(100)
-		if err != nil {
-			t.Fatalf("O05: NewBudgetLedger: %v", err)
-		}
-		if err := l.Reserve("op-a", 40); err != nil {
-			t.Fatalf("O05: Reserve: %v", err)
-		}
+		mustOK(t, "O05: NewBudgetLedger", err)
+		mustOK(t, "O05: Reserve", l.Reserve("op-a", 40))
 		if err := l.Reserve("op-over", 61); !errors.Is(err, mater.ErrInsufficientBudget) {
 			t.Fatalf("O05: over-reserve err=%v, want ErrInsufficientBudget", err)
 		}
 		if err := l.Settle("op-a", 41); !errors.Is(err, mater.ErrBudgetOverrun) {
 			t.Fatalf("O05: overrun settle err=%v, want ErrBudgetOverrun", err)
 		}
-		if err := l.Settle("op-a", 25); err != nil {
-			t.Fatalf("O05: Settle: %v", err)
-		}
-		if l.Held() != 0 || l.Available() != 75 || l.Spent() != 25 || l.Total() != 100 {
-			t.Fatalf("O05: ledger conservation violated: total=%d avail=%d held=%d spent=%d", l.Total(), l.Available(), l.Held(), l.Spent())
-		}
+		mustOK(t, "O05: Settle", l.Settle("op-a", 25))
+		v1, verr1 := faricontract.TryVerifyO05Ledger(l.Total(), l.Held(), l.Spent(), l.Available(), 100, 0, 25)
+		checkVerdict(t, "O05", v1, verr1, l.Total(), l.Held(), l.Spent(), l.Available())
 		if err := l.Reserve("op-a", 5); !errors.Is(err, mater.ErrReservationExists) {
 			t.Fatalf("O05: re-reserve settled op err=%v", err)
 		}
-		if err := l.Reserve("op-unused", 30); err != nil {
-			t.Fatalf("O05: Reserve unused: %v", err)
-		}
-		if err := l.Release("op-unused"); err != nil {
-			t.Fatalf("O05: Release: %v", err)
-		}
+		mustOK(t, "O05: Reserve unused", l.Reserve("op-unused", 30))
+		mustOK(t, "O05: Release", l.Release("op-unused"))
 		if l.Held() != 0 || l.Available() != 75 {
 			t.Fatalf("O05: release failed to restore available: held=%d avail=%d", l.Held(), l.Available())
 		}
 		snap := l.Snapshot()
 		restored, err := mater.RestoreBudgetLedger(snap)
-		if err != nil {
-			t.Fatalf("O05: RestoreBudgetLedger: %v", err)
-		}
-		if restored.Total() != 100 || restored.Spent() != 25 || restored.Held() != 0 || restored.Available() != 75 {
-			t.Fatalf("O05: restored conservation violated: total=%d spent=%d held=%d avail=%d",
-				restored.Total(), restored.Spent(), restored.Held(), restored.Available())
-		}
+		mustOK(t, "O05: RestoreBudgetLedger", err)
+		v2, verr2 := faricontract.TryVerifyO05Ledger(restored.Total(), restored.Held(), restored.Spent(), restored.Available(), 100, 0, 25)
+		checkVerdict(t, "O05", v2, verr2, restored.Total(), restored.Spent(), restored.Held(), restored.Available())
 		if err := restored.Reserve("op-a", 5); !errors.Is(err, mater.ErrReservationExists) {
 			t.Fatalf("O05: restored settled op allowed re-reserve: %v", err)
 		}
@@ -186,98 +161,61 @@ func Operations(t *testing.T, h OperationHarness) {
 			t.Fatalf("O05: corrupt snapshot accepted: %v", err)
 		}
 	})
-
 	t.Run("O06", func(t *testing.T) {
 		errLost := errors.New("lost commit ack")
 		q := makeHost(t, baseLimits)
 		q.Enqueue(42)
 		q.SetLoseReply(true, errLost)
-
 		var decisions atomic.Int32
-		decide := func(in []int) ([]int, error) {
-			decisions.Add(1)
-			return slices.Clone(in), nil
-		}
-		a1, err := mater.New(opScope, q, decide, baseLimits)
-		if err != nil {
-			t.Fatalf("O06: mater.New: %v", err)
-		}
+		decide := func(in []int) ([]int, error) { decisions.Add(1); return slices.Clone(in), nil }
+		a1 := mustNew(t, "O06: mater.New", q, decide)
 		if err := a1.Run(t.Context()); !errors.Is(err, errLost) {
 			t.Fatalf("O06: Run err=%v, want %v", err, errLost)
 		}
 		if err := a1.Run(t.Context()); err == nil {
 			t.Fatal("O06: second Run on spent Ada succeeded")
 		}
-		if q.Attempts() != 1 || q.Active() || q.Releases() != 1 {
-			t.Fatalf("O06: ambiguous commit retried or unreleased: attempts=%d active=%v releases=%d", q.Attempts(), q.Active(), q.Releases())
-		}
+		v1, verr1 := faricontract.TryVerifyO06AmbiguousCommit(int64(q.Attempts()), q.Active(), int64(q.Releases()))
+		checkVerdict(t, "O06", v1, verr1, q.Attempts(), q.Active(), q.Releases())
 
 		q.SetLoseReply(false, nil)
-		a2, err := mater.New(opScope, q, decide, baseLimits)
-		if err != nil {
-			t.Fatalf("O06: fresh mater.New: %v", err)
-		}
-		runErr := make(chan error, 1)
-		go func() { runErr <- a2.Run(t.Context()) }()
-		waitCond(t, 2*time.Second, "O06 fresh recovery ready", func() bool {
-			return a2.State() == mater.StateReady
-		})
-		if err := a2.Drain(t.Context()); err != nil {
-			t.Fatalf("O06: drain fresh: %v", err)
-		}
-		if err := <-runErr; err != nil {
-			t.Fatalf("O06: run fresh: %v", err)
-		}
-		if q.OwnerEpoch() != 2 || decisions.Load() != 1 || !slices.Equal(q.Outbox(), []int{42}) {
-			t.Fatalf("O06: replayed or wrong epoch: epoch=%d decisions=%d outbox=%v", q.OwnerEpoch(), decisions.Load(), q.Outbox())
-		}
+		a2 := mustNew(t, "O06: fresh mater.New", q, decide)
+		runErr := runAsync(t, a2)
+		waitCond(t, 2*time.Second, "O06 fresh recovery ready", func() bool { return a2.State() == mater.StateReady })
+		mustOK(t, "O06: drain fresh", a2.Drain(t.Context()))
+		mustOK(t, "O06: run fresh", <-runErr)
+		v2, verr2 := faricontract.TryVerifyO06Recovery(q.OwnerEpoch(), int64(decisions.Load()), slices.Equal(q.Outbox(), []int{42}))
+		checkVerdict(t, "O06", v2, verr2, q.OwnerEpoch(), decisions.Load(), q.Outbox())
 	})
 
 	t.Run("O07", func(t *testing.T) {
 		q := makeHost(t, baseLimits)
 		q.Enqueue(7)
 		q.SetStale(true)
-		a, err := mater.New(opScope, q, func(in []int) ([]int, error) { return slices.Clone(in), nil }, baseLimits)
-		if err != nil {
-			t.Fatalf("O07: mater.New: %v", err)
-		}
-		runErr := make(chan error, 1)
-		go func() { runErr <- a.Run(t.Context()) }()
+		a := mustNew(t, "O07: mater.New", q, nil)
+		runErr := runAsync(t, a)
 
 		// StaleRetries=1 allows 2 fast attempts before backing off to Reconcile.
-		waitCond(t, 2*time.Second, "O07 fast stale retry budget", func() bool {
-			return q.Attempts() >= 2
-		})
+		waitCond(t, 2*time.Second, "O07 fast stale retry budget", func() bool { return q.Attempts() >= 2 })
 		time.Sleep(baseLimits.Reconcile / 3)
-		if got := q.Attempts(); got != 2 || len(q.Outbox()) != 0 {
-			t.Fatalf("O07: stale retry backoff broken: attempts=%d outbox=%v", got, q.Outbox())
-		}
+		attemptsAtPause, outboxAtPause := int64(q.Attempts()), int64(len(q.Outbox()))
 
 		q.SetStale(false)
-		waitCond(t, 2*time.Second, "O07 recovery after contention clears", func() bool {
-			return slices.Equal(q.Outbox(), []int{7})
-		})
-		if err := a.Drain(t.Context()); err != nil {
-			t.Fatalf("O07: drain: %v", err)
-		}
-		if err := <-runErr; err != nil {
-			t.Fatalf("O07: run: %v", err)
-		}
+		waitCond(t, 2*time.Second, "O07 recovery after contention clears", func() bool { return slices.Equal(q.Outbox(), []int{7}) })
+		mustOK(t, "O07: drain", a.Drain(t.Context()))
+		mustOK(t, "O07: run", <-runErr)
+		v, verr := faricontract.TryVerifyO07StaleBackoff(attemptsAtPause, outboxAtPause, slices.Equal(q.Outbox(), []int{7}))
+		checkVerdict(t, "O07", v, verr)
 	})
 
 	t.Run("O08", func(t *testing.T) {
 		q := makeHost(t, baseLimits)
 		q.Enqueue(9)
-		entered := make(chan struct{}, 1)
-		unblock := make(chan struct{})
+		entered, unblock := make(chan struct{}, 1), make(chan struct{})
 		q.SetBlockFirstRead(entered, unblock)
 
-		a, err := mater.New(opScope, q, func(in []int) ([]int, error) { return slices.Clone(in), nil }, baseLimits)
-		if err != nil {
-			t.Fatalf("O08: mater.New: %v", err)
-		}
-		runErr := make(chan error, 1)
-		go func() { runErr <- a.Run(t.Context()) }()
+		a := mustNew(t, "O08: mater.New", q, nil)
+		runErr := runAsync(t, a)
 		select {
 		case <-entered:
 		case <-time.After(2 * time.Second):
@@ -290,29 +228,18 @@ func Operations(t *testing.T, h OperationHarness) {
 			t.Fatalf("O08: premature release on drain timeout: err=%v active=%v state=%v", err, q.Active(), a.State())
 		}
 		close(unblock)
-		if err := a.Drain(t.Context()); err != nil {
-			t.Fatalf("O08: final drain: %v", err)
-		}
-		if err := <-runErr; err != nil {
-			t.Fatalf("O08: run: %v", err)
-		}
-		if q.Active() || q.Releases() != 1 || a.State() != mater.StateStopped {
+		mustOK(t, "O08: final drain", a.Drain(t.Context()))
+		mustOK(t, "O08: run", <-runErr)
+		if v, verr := faricontract.TryVerifyO08Drain(q.Active(), int64(q.Releases()), a.State() == mater.StateStopped); verr != nil || !v.Ok {
 			t.Fatalf("O08: post-drain state bad: active=%v releases=%d state=%v", q.Active(), q.Releases(), a.State())
 		}
 
 		// Release failure must propagate to both Drain and Run.
-		qRel := makeHost(t, baseLimits)
-		errRel := errors.New("checkpoint write failed")
+		qRel, errRel := makeHost(t, baseLimits), errors.New("checkpoint write failed")
 		qRel.SetReleaseErr(errRel)
-		aRel, err := mater.New(opScope, qRel, func(in []int) ([]int, error) { return slices.Clone(in), nil }, baseLimits)
-		if err != nil {
-			t.Fatalf("O08 release host: %v", err)
-		}
-		relRunErr := make(chan error, 1)
-		go func() { relRunErr <- aRel.Run(t.Context()) }()
-		waitCond(t, 2*time.Second, "O08 release host ready", func() bool {
-			return aRel.State() == mater.StateReady
-		})
+		aRel := mustNew(t, "O08 release host", qRel, nil)
+		relRunErr := runAsync(t, aRel)
+		waitCond(t, 2*time.Second, "O08 release host ready", func() bool { return aRel.State() == mater.StateReady })
 		if err := aRel.Drain(t.Context()); !errors.Is(err, errRel) {
 			t.Fatalf("O08: drain did not receive release error: %v", err)
 		}
@@ -322,160 +249,89 @@ func Operations(t *testing.T, h OperationHarness) {
 	})
 
 	t.Run("O09", func(t *testing.T) {
-		for _, tc := range []struct {
-			name       string
-			wrongOwner bool
-			oversize   bool
-			readErr    error
-		}{
-			{name: "wrong_owner", wrongOwner: true},
-			{name: "oversize_bytes", oversize: true},
-			{name: "read_error", readErr: errors.New("source unavailable")},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
+		for i := range int64(3) {
+			tc, cerr := faricontract.TryO09BadSnapshotCase(i)
+			if cerr != nil {
+				t.Fatalf("O09 case %d: %v", i, cerr)
+			}
+			t.Run(tc.Name, func(t *testing.T) {
 				q := makeHost(t, baseLimits)
 				q.Enqueue(1, 2, 3)
-				q.SetBadSnapshot(tc.wrongOwner, tc.oversize, tc.readErr)
+				var readErr error
+				if tc.HasReadErr {
+					readErr = errors.New("source unavailable")
+				}
+				q.SetBadSnapshot(tc.WrongOwner, tc.Oversize, readErr)
 				var decisions atomic.Int32
-				a, err := mater.New(opScope, q, func(in []int) ([]int, error) {
-					decisions.Add(1)
-					return in, nil
-				}, baseLimits)
-				if err != nil {
-					t.Fatalf("O09: mater.New: %v", err)
-				}
-				if err := a.Run(t.Context()); err == nil || decisions.Load() != 0 || q.Active() {
-					t.Fatalf("O09 %s: err=%v decisions=%d active=%v", tc.name, err, decisions.Load(), q.Active())
-				}
+				a := mustNew(t, "O09: mater.New", q, func(in []int) ([]int, error) { decisions.Add(1); return in, nil })
+				v, verr := faricontract.TryVerifyO09FailClosed(a.Run(t.Context()) != nil, int64(decisions.Load()), q.Active())
+				checkVerdict(t, "O09/"+tc.Name, v, verr)
 			})
 		}
 	})
 
 	t.Run("O10", func(t *testing.T) {
-		if err := mater.CheckWitnessSeparation("family-a", "family-b"); err != nil {
-			t.Fatalf("O10: distinct families failed: %v", err)
-		}
-		if err := mater.CheckWitnessSeparation("Family-A", "family-a"); !errors.Is(err, mater.ErrWitnessSeparation) {
-			t.Fatalf("O10: same family err=%v", err)
-		}
-		if err := mater.CheckWitnessSeparation("", "family-b"); !errors.Is(err, mater.ErrWitnessSeparation) {
-			t.Fatalf("O10: empty family err=%v", err)
-		}
 		norm := func(s string) string {
-			s = strings.ToLower(strings.TrimSpace(s))
-			if strings.HasPrefix(s, "fam-a/") {
-				return "family-a"
+			out, err := faricontract.TryNormalizeO10Family(s)
+			if err != nil {
+				return ""
 			}
-			return s
-		}
-		if err := mater.CheckWitnessSeparationWithNormalizer("fam-a/pro", "fam-a/flash", norm); !errors.Is(err, mater.ErrWitnessSeparation) {
-			t.Fatalf("O10: normalized same family err=%v", err)
-		}
-		if err := mater.CheckWitnessSeparationWithNormalizer("fam-a/pro", "family-b", norm); err != nil {
-			t.Fatalf("O10: normalized distinct families failed: %v", err)
+			return out
 		}
 		exp := mater.NewPurposeProof(opScope, "audit", "sha256:in")
-		if err := mater.VerifyPurpose(exp, exp); err != nil {
-			t.Fatalf("O10: valid proof failed: %v", err)
-		}
 		wrongPurpose := exp
 		wrongPurpose.Purpose = "other"
-		if err := mater.VerifyPurpose(exp, wrongPurpose); !errors.Is(err, mater.ErrPurposeMismatch) {
-			t.Fatalf("O10: wrong purpose err=%v", err)
-		}
-		if err := mater.VerifyPurpose(mater.PurposeProof{}, exp); !errors.Is(err, mater.ErrPurposeMismatch) {
-			t.Fatalf("O10: empty expected purpose err=%v", err)
-		}
+		v, err := faricontract.TryVerifyO10WitnessPurpose(
+			mater.CheckWitnessSeparation("family-a", "family-b") == nil,
+			errors.Is(mater.CheckWitnessSeparation("Family-A", "family-a"), mater.ErrWitnessSeparation),
+			errors.Is(mater.CheckWitnessSeparation("", "family-b"), mater.ErrWitnessSeparation),
+			errors.Is(mater.CheckWitnessSeparationWithNormalizer("fam-a/pro", "fam-a/flash", norm), mater.ErrWitnessSeparation),
+			mater.CheckWitnessSeparationWithNormalizer("fam-a/pro", "family-b", norm) == nil,
+			mater.VerifyPurpose(exp, exp) == nil,
+			errors.Is(mater.VerifyPurpose(exp, wrongPurpose), mater.ErrPurposeMismatch),
+			errors.Is(mater.VerifyPurpose(mater.PurposeProof{}, exp), mater.ErrPurposeMismatch),
+		)
+		checkVerdict(t, "O10", v, err)
 	})
 
 	t.Run("O11", func(t *testing.T) {
 		var zero mater.WindowGate
-		if zero.RawTracksRetained() || !errors.Is(zero.TryApply(), mater.ErrWindowIncomplete) {
-			t.Fatal("O11: zero-value WindowGate did not fail closed")
-		}
+		zeroRet, zeroInc := zero.RawTracksRetained(), errors.Is(zero.TryApply(), mater.ErrWindowIncomplete)
 		g, err := mater.NewWindowGate("audio", "frames")
-		if err != nil {
-			t.Fatalf("O11: NewWindowGate: %v", err)
-		}
-		if err := g.RecordPreview("audio"); err != nil {
-			t.Fatalf("O11: RecordPreview: %v", err)
-		}
-		if err := g.RecordFinal("frames"); err != nil {
-			t.Fatalf("O11: RecordFinal: %v", err)
-		}
-		if g.RawTracksRetained() || !errors.Is(g.TryApply(), mater.ErrWindowIncomplete) {
-			t.Fatal("O11: preview-only track authorized WindowGate")
-		}
-		if err := g.RecordFinal("audio"); err != nil {
-			t.Fatalf("O11: RecordFinal audio: %v", err)
-		}
-		if err := g.RecordPreview("audio"); err != nil {
-			t.Fatalf("O11: late preview: %v", err)
-		}
-		if !g.RawTracksRetained() || g.TryApply() != nil {
-			t.Fatal("O11: finalized WindowGate failed apply or lost raw retention")
-		}
+		mustOK(t, "O11: NewWindowGate", err)
+		mustOK(t, "O11: RecordPreview", g.RecordPreview("audio"))
+		mustOK(t, "O11: RecordFinal", g.RecordFinal("frames"))
+		prevRet, prevInc := g.RawTracksRetained(), errors.Is(g.TryApply(), mater.ErrWindowIncomplete)
+		mustOK(t, "O11: RecordFinal audio", g.RecordFinal("audio"))
+		mustOK(t, "O11: late preview", g.RecordPreview("audio"))
+		v, verr := faricontract.TryVerifyO11WindowGate(zeroRet, zeroInc, prevRet, prevInc, g.RawTracksRetained(), g.TryApply() == nil)
+		checkVerdict(t, "O11", v, verr)
 	})
 
 	t.Run("O12", func(t *testing.T) {
-		okExt := mater.CheckpointExtension{
-			IntentID:         "intent-1",
-			ObservedIntentID: "intent-1",
-			ExpectedHead:     "head-1",
-			NextHead:         "head-2",
-			ActualHead:       "head-2",
-		}
-		if err := mater.VerifyCheckpointRepair(okExt); err != nil {
-			t.Fatalf("O12: valid repair failed: %v", err)
-		}
-		if got := mater.ClassifyCheckpointRepair(okExt); got != mater.RepairCheckpoint {
-			t.Fatalf("O12: valid repair disposition=%q, want %q", got, mater.RepairCheckpoint)
-		}
+		okExt := mater.CheckpointExtension{IntentID: "intent-1", ObservedIntentID: "intent-1", ExpectedHead: "head-1", NextHead: "head-2", ActualHead: "head-2"}
 		notApplied := okExt
 		notApplied.ActualHead = notApplied.ExpectedHead
-		if err := mater.VerifyCheckpointRepair(notApplied); !errors.Is(err, mater.ErrExtensionNotApplied) {
-			t.Fatalf("O12: unapplied err=%v", err)
-		}
-		if got := mater.ClassifyCheckpointRepair(notApplied); got != mater.RetryExtension {
-			t.Fatalf("O12: unapplied disposition=%q, want %q", got, mater.RetryExtension)
-		}
 		diverged := okExt
 		diverged.ActualHead = "head-99"
-		if err := mater.VerifyCheckpointRepair(diverged); !errors.Is(err, mater.ErrCheckpointMismatch) {
-			t.Fatalf("O12: diverged err=%v", err)
-		}
-		if got := mater.ClassifyCheckpointRepair(diverged); got != mater.HoldDiverged {
-			t.Fatalf("O12: diverged disposition=%q, want %q", got, mater.HoldDiverged)
-		}
 		invalidExt := okExt
 		invalidExt.IntentID = ""
-		if got := mater.ClassifyCheckpointRepair(invalidExt); got != mater.QuarantineInvalid {
-			t.Fatalf("O12: invalid disposition=%q, want %q", got, mater.QuarantineInvalid)
-		}
-
 		manifest := mater.ProfileManifest{
-			Scope:             opScope,
-			ProfileVersion:    "v1",
-			InputSchema:       "in/v1",
-			OutputSchema:      "out/v1",
-			Limits:            baseLimits,
-			PermittedEvidence: []string{"ledger-head"},
-			AllowedRights:     []string{"read", "propose"},
-			Specialists:       []mater.SpecialistSpec{{Name: "reviewer", Version: "1.0", Purpose: "audit", MaxCost: 10}},
-		}
-		if err := mater.ValidateManifest(manifest); err != nil {
-			t.Fatalf("O12: valid manifest failed: %v", err)
+			Scope: opScope, ProfileVersion: "v1", InputSchema: "in/v1", OutputSchema: "out/v1", Limits: baseLimits,
+			PermittedEvidence: []string{"ledger-head"}, AllowedRights: []string{"read", "propose"},
+			Specialists: []mater.SpecialistSpec{{Name: "reviewer", Version: "1.0", Purpose: "audit", MaxCost: 10}},
 		}
 		bad := manifest
 		bad.PermittedEvidence = nil
-		if err := mater.ValidateManifest(bad); !errors.Is(err, mater.ErrInvalidProfileManifest) {
-			t.Fatalf("O12: missing evidence err=%v", err)
-		}
-		if got := narrowGrant([]string{"read", "propose"}, []string{"read", "propose", "admin"}); !slices.Equal(got, []string{"propose", "read"}) {
-			t.Fatalf("O12: profile widened admitted grant: %v", got)
-		}
-		if got := narrowGrant([]string{"read", "propose"}, []string{"read", "admin"}); !slices.Equal(got, []string{"read"}) {
-			t.Fatalf("O12: profile did not revoke dropped right: %v", got)
-		}
+		v, err := faricontract.TryVerifyO12CheckpointManifest(
+			mater.VerifyCheckpointRepair(okExt) == nil, string(mater.ClassifyCheckpointRepair(okExt)),
+			errors.Is(mater.VerifyCheckpointRepair(notApplied), mater.ErrExtensionNotApplied), string(mater.ClassifyCheckpointRepair(notApplied)),
+			errors.Is(mater.VerifyCheckpointRepair(diverged), mater.ErrCheckpointMismatch), string(mater.ClassifyCheckpointRepair(diverged)),
+			string(mater.ClassifyCheckpointRepair(invalidExt)),
+			mater.ValidateManifest(manifest) == nil, errors.Is(mater.ValidateManifest(bad), mater.ErrInvalidProfileManifest),
+			narrowGrant([]string{"read", "propose"}, []string{"read", "propose", "admin"}),
+			narrowGrant([]string{"read", "propose"}, []string{"read", "admin"}),
+		)
+		checkVerdict(t, "O12", v, err)
 	})
 }

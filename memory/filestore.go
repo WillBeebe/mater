@@ -10,10 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
-	"time"
+
+	"github.com/WillBeebe/mater/memory/internal/faristore"
 )
 
 var _ Engine = (*FileStore)(nil)
@@ -56,21 +55,17 @@ type FileStore struct {
 // It refuses symlinks, verifies committed generation checksums, sweeps orphaned staging files,
 // and immediately suppresses any revoked material before returning.
 func OpenFileStore(root, tenant, subject string) (*FileStore, error) {
-	if root == "" {
+	if rv, rerr := faristore.TryValidateOpenRoot(root != ""); rerr != nil || !rv.Ok {
 		return nil, fmt.Errorf("%w: empty store root", ErrPathViolation)
 	}
 	absRoot, err := filepath.Abs(filepath.Clean(root))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPathViolation, err)
 	}
-	if err := ensureDirSafe(absRoot); err != nil {
-		return nil, err
-	}
-	if err := ensureChildDir(absRoot, dirGenerations); err != nil {
-		return nil, err
-	}
-	if err := ensureChildDir(absRoot, dirStaging); err != nil {
-		return nil, err
+	for _, dir := range []string{absRoot, filepath.Join(absRoot, dirGenerations), filepath.Join(absRoot, dirStaging)} {
+		if err := ensureDirSafe(dir); err != nil {
+			return nil, err
+		}
 	}
 
 	st, err := NewStore(tenant, subject)
@@ -94,24 +89,33 @@ func OpenFileStore(root, tenant, subject string) (*FileStore, error) {
 	return fs, nil
 }
 
-// Root returns the cleaned absolute filesystem path backing this FileStore.
-func (f *FileStore) Root() string {
-	return f.root
+func (f *FileStore) Root() string                         { return f.root }
+func (f *FileStore) Identity() (string, string)           { return f.store.Identity() }
+func (f *FileStore) PolicyRevision() string               { return f.store.PolicyRevision() }
+func (f *FileStore) CurrentPin() (string, bool)           { return f.store.CurrentPin() }
+func (f *FileStore) ActiveGeneration() (Generation, bool) { return f.store.ActiveGeneration() }
+func (f *FileStore) GenerationByID(genID string) (Generation, bool) {
+	return f.store.GenerationByID(genID)
 }
-
-// Identity returns the bound (tenant, subject) identity.
-func (f *FileStore) Identity() (string, string) {
-	return f.store.Identity()
+func (f *FileStore) Ledger() (Ledger, bool) { return f.store.Ledger() }
+func (f *FileStore) QueryEvidence(a Audience, pin string) ([]Evidence, error) {
+	return f.store.QueryEvidence(a, pin)
 }
-
-// PolicyRevision returns the current policy revision.
-func (f *FileStore) PolicyRevision() string {
-	return f.store.PolicyRevision()
+func (f *FileStore) QueryEpisodes(a Audience, pin string) ([]Episode, error) {
+	return f.store.QueryEpisodes(a, pin)
 }
-
-// CurrentPin returns the active generation pin if active.
-func (f *FileStore) CurrentPin() (string, bool) {
-	return f.store.CurrentPin()
+func (f *FileStore) QueryRelationships(a Audience, pin string) ([]Relationship, error) {
+	return f.store.QueryRelationships(a, pin)
+}
+func (f *FileStore) FirstWake(a Audience, pin string, o FirstWakeOptions) (FirstWakeReading, error) {
+	return f.store.FirstWake(a, pin, o)
+}
+func (f *FileStore) GetDerivedSummary(a Audience, key, pin string) (DerivedSummary, bool, error) {
+	return f.store.GetDerivedSummary(a, key, pin)
+}
+func (f *FileStore) Revocations() []Revocation { return f.store.Revocations() }
+func (f *FileStore) Forecasts(domain string) ([]AdvisoryForecast, error) {
+	return f.store.Forecasts(domain)
 }
 
 // BuildGeneration builds and stages a generation cleanly under staging/<id>.tmp/,
@@ -119,11 +123,8 @@ func (f *FileStore) CurrentPin() (string, bool) {
 // when AutoActivate is requested and validation succeeds without conflicts.
 func (f *FileStore) BuildGeneration(ctx context.Context, manifest SourceManifest, sources map[string]PagedSource, opts BuildOptions) (Generation, error) {
 	f.store.mu.Lock()
-	tenant, subject := f.store.tenant, f.store.subject
-	seq := f.store.nextSeq + 1
+	tenant, subject, seq, startRevEpoch, revsSnap := f.store.tenant, f.store.subject, f.store.nextSeq+1, f.store.revEpoch, slices.Clone(f.store.revocations)
 	f.store.nextSeq = seq
-	startRevEpoch := f.store.revEpoch
-	revsSnap := slices.Clone(f.store.revocations)
 	var priorSnap *Generation
 	if opts.Incremental && f.store.activeID != "" {
 		if ag, ok := f.store.generations[f.store.activeID]; ok {
@@ -137,78 +138,46 @@ func (f *FileStore) BuildGeneration(ctx context.Context, manifest SourceManifest
 	if gen.ID == "" {
 		return Generation{}, buildErr
 	}
-
 	f.diskMu.Lock()
 	defer f.diskMu.Unlock()
-
 	f.store.mu.RLock()
-	revEpochNow := f.store.revEpoch
-	revsNow := slices.Clone(f.store.revocations)
+	revEpochNow, revsNow := f.store.revEpoch, slices.Clone(f.store.revocations)
 	f.store.mu.RUnlock()
-
-	if revEpochNow != startRevEpoch {
-		filterGenerationRevocations(&gen, revsNow)
-		if opts.AutoActivate && gen.Report.Status == GenerationActive {
-			gen.Report.Status = GenerationBlocked
-			gen.Report.BlockedReason = "revocation landed during build window"
-			gen.ActivatedAt = time.Time{}
-			if buildErr == nil {
-				buildErr = fmt.Errorf("%w: concurrent revocation during build", ErrRevoked)
-			}
-		}
-	}
-
+	buildErr = applyConcurrentRevocationBlock(&gen, buildErr, startRevEpoch, revEpochNow, opts.AutoActivate, revsNow)
 	if err := f.stageAndCommitGeneration(gen); err != nil {
 		return Generation{}, err
 	}
-
 	f.store.mu.Lock()
-	if gen.Report.Status == GenerationActive {
-		if f.store.activeID != "" && f.store.activeID != gen.ID {
-			if prev, ok := f.store.generations[f.store.activeID]; ok {
-				prev.Report.Status = GenerationSuperseded
-				f.store.generations[f.store.activeID] = prev
-			}
-		}
-		f.store.activeID = gen.ID
-		f.store.policyRev = gen.PolicyRevision
-	}
-	stored := cloneGeneration(gen)
-	f.store.generations[gen.ID] = stored
-	f.store.genEpoch[gen.ID] = f.store.revEpoch
+	out, cerr := f.store.commitGenerationLocked(gen)
 	f.store.mu.Unlock()
-
-	return cloneGeneration(stored), buildErr
+	if cerr != nil {
+		return Generation{}, cerr
+	}
+	return out, buildErr
 }
 
 // ActivateGeneration validates a persisted staged generation on disk and atomically flips CURRENT.
 func (f *FileStore) ActivateGeneration(ctx context.Context, genID, expectedPolicyRevision string) (Generation, error) {
-	if err := ctx.Err(); err != nil {
-		return Generation{}, err
-	}
-	f.diskMu.Lock()
-	defer f.diskMu.Unlock()
-
-	gen, err := f.store.ActivateGeneration(ctx, genID, expectedPolicyRevision)
-	if err != nil {
-		return Generation{}, err
-	}
-	if err := f.writeCurrentPointer(gen); err != nil {
-		return Generation{}, err
-	}
-	return gen, nil
+	return f.transitionCurrent(ctx, func() (Generation, error) {
+		return f.store.ActivateGeneration(ctx, genID, expectedPolicyRevision)
+	})
 }
 
 // RollbackGeneration restores an authorized generation pointer atomically on disk
 // without ever modifying or reverting the live operational Ledger.
 func (f *FileStore) RollbackGeneration(ctx context.Context, genID string) (Generation, error) {
+	return f.transitionCurrent(ctx, func() (Generation, error) {
+		return f.store.RollbackGeneration(ctx, genID)
+	})
+}
+
+func (f *FileStore) transitionCurrent(ctx context.Context, fn func() (Generation, error)) (Generation, error) {
 	if err := ctx.Err(); err != nil {
 		return Generation{}, err
 	}
 	f.diskMu.Lock()
 	defer f.diskMu.Unlock()
-
-	gen, err := f.store.RollbackGeneration(ctx, genID)
+	gen, err := fn()
 	if err != nil {
 		return Generation{}, err
 	}
@@ -216,23 +185,12 @@ func (f *FileStore) RollbackGeneration(ctx context.Context, genID string) (Gener
 		return Generation{}, err
 	}
 	return gen, nil
-}
-
-// ActiveGeneration returns a defensive copy of the active generation.
-func (f *FileStore) ActiveGeneration() (Generation, bool) {
-	return f.store.ActiveGeneration()
-}
-
-// GenerationByID returns a defensive copy of a generation by ID.
-func (f *FileStore) GenerationByID(genID string) (Generation, bool) {
-	return f.store.GenerationByID(genID)
 }
 
 // UpdateLedger atomically persists live operational duties and receipts in ledger.json.
 func (f *FileStore) UpdateLedger(ledger Ledger) error {
 	f.diskMu.Lock()
 	defer f.diskMu.Unlock()
-
 	if err := f.store.UpdateLedger(ledger); err != nil {
 		return err
 	}
@@ -240,45 +198,14 @@ func (f *FileStore) UpdateLedger(ledger Ledger) error {
 	return writeJSONAtomic(f.root, fileLedger, saved)
 }
 
-// Ledger returns a defensive copy of the live operational ledger.
-func (f *FileStore) Ledger() (Ledger, bool) {
-	return f.store.Ledger()
-}
-
-// QueryEvidence returns attributed evidence strictly isolated to audience and bound pin.
-func (f *FileStore) QueryEvidence(audience Audience, pin string) ([]Evidence, error) {
-	return f.store.QueryEvidence(audience, pin)
-}
-
-// QueryEpisodes returns coherent episodes strictly isolated to audience and bound pin.
-func (f *FileStore) QueryEpisodes(audience Audience, pin string) ([]Episode, error) {
-	return f.store.QueryEpisodes(audience, pin)
-}
-
-// QueryRelationships returns historical-only relationships isolated to audience and bound pin.
-func (f *FileStore) QueryRelationships(audience Audience, pin string) ([]Relationship, error) {
-	return f.store.QueryRelationships(audience, pin)
-}
-
-// FirstWake composes an authoritative wake reading over active generation and live ledger.
-func (f *FileStore) FirstWake(audience Audience, pin string, opts FirstWakeOptions) (FirstWakeReading, error) {
-	return f.store.FirstWake(audience, pin, opts)
-}
-
 // PutDerivedSummary atomically caches an unrevoked derived summary to disk.
 func (f *FileStore) PutDerivedSummary(summary DerivedSummary) error {
 	f.diskMu.Lock()
 	defer f.diskMu.Unlock()
-
 	if err := f.store.PutDerivedSummary(summary); err != nil {
 		return err
 	}
 	return f.persistSummariesLocked()
-}
-
-// GetDerivedSummary retrieves a cached derived summary if isolated, bound, and unrevoked.
-func (f *FileStore) GetDerivedSummary(audience Audience, key, pin string) (DerivedSummary, bool, error) {
-	return f.store.GetDerivedSummary(audience, key, pin)
 }
 
 // Revoke synchronously purges dependent excerpts, episode summaries, and cached derived
@@ -286,7 +213,6 @@ func (f *FileStore) GetDerivedSummary(audience Audience, key, pin string) (Deriv
 func (f *FileStore) Revoke(rev Revocation) error {
 	f.diskMu.Lock()
 	defer f.diskMu.Unlock()
-
 	if err := f.store.Revoke(rev); err != nil {
 		return err
 	}
@@ -296,16 +222,10 @@ func (f *FileStore) Revoke(rev Revocation) error {
 	return f.persistSummariesLocked()
 }
 
-// Revocations returns active revocations.
-func (f *FileStore) Revocations() []Revocation {
-	return f.store.Revocations()
-}
-
 // RecordForecast atomically persists an isolated advisory forecast in forecasts.json.
 func (f *FileStore) RecordForecast(fc AdvisoryForecast) error {
 	f.diskMu.Lock()
 	defer f.diskMu.Unlock()
-
 	if err := f.store.RecordForecast(fc); err != nil {
 		return err
 	}
@@ -316,22 +236,17 @@ func (f *FileStore) RecordForecast(fc AdvisoryForecast) error {
 	return writeJSONAtomic(f.root, fileForecasts, all)
 }
 
-// Forecasts returns stored advisory forecasts filtered by optional domain.
-func (f *FileStore) Forecasts(domain string) ([]AdvisoryForecast, error) {
-	return f.store.Forecasts(domain)
-}
-
 func (f *FileStore) stageAndCommitGeneration(gen Generation) error {
-	if err := validateSafeSegment(gen.ID); err != nil {
-		return err
+	sp, sperr := faristore.TryPlanStagePaths(gen.ID)
+	if sperr != nil || !sp.Ok {
+		return fmt.Errorf("%w: unsafe path segment %q", ErrPathViolation, gen.ID)
 	}
-	stagingBase := filepath.Join(f.root, dirStaging)
-	stageDir := filepath.Join(stagingBase, gen.ID+".tmp")
+	stageDir := filepath.Join(f.root, dirStaging, sp.StageName)
 	_ = os.RemoveAll(stageDir)
 	if err := os.MkdirAll(stageDir, 0o700); err != nil {
 		return err
 	}
-	committedDir := filepath.Join(f.root, dirGenerations, gen.ID)
+	committedDir := filepath.Join(f.root, dirGenerations, sp.GenName)
 	cleanup := true
 	defer func() {
 		if cleanup {
@@ -339,26 +254,21 @@ func (f *FileStore) stageAndCommitGeneration(gen Generation) error {
 		}
 	}()
 
-	rawGen, err := json.MarshalIndent(gen, "", "  ")
+	rawGen, err := writeJSONAtomicBytes(stageDir, fileGeneration, gen)
 	if err != nil {
 		return err
 	}
-	rawGen = append(rawGen, '\n')
-	if err := writeFileAtomic(stageDir, fileGeneration, rawGen); err != nil {
-		return err
-	}
-
 	sum := sha256.Sum256(rawGen)
-	manifestText := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), fileGeneration)
+	manifestText, merr := faristore.TryFormatSha256sumsLine(hex.EncodeToString(sum[:]), fileGeneration)
+	if merr != nil {
+		return merr
+	}
 	if err := writeFileAtomic(stageDir, fileSHA256SUMS, []byte(manifestText)); err != nil {
 		return err
 	}
-
 	if err := syncDir(stageDir); err != nil {
 		return err
 	}
-
-	// Atomically promote staged generation into generations/<id> without touching CURRENT.
 	if _, err := os.Lstat(committedDir); err == nil {
 		if err := os.RemoveAll(committedDir); err != nil {
 			return err
@@ -371,7 +281,6 @@ func (f *FileStore) stageAndCommitGeneration(gen Generation) error {
 	if err := syncDir(filepath.Join(f.root, dirGenerations)); err != nil {
 		return err
 	}
-
 	if gen.Report.Status == GenerationActive {
 		return f.writeCurrentPointer(gen)
 	}
@@ -379,14 +288,7 @@ func (f *FileStore) stageAndCommitGeneration(gen Generation) error {
 }
 
 func (f *FileStore) writeCurrentPointer(gen Generation) error {
-	ptr := currentPointer{
-		GenerationID:   gen.ID,
-		Pin:            gen.Pin,
-		PolicyRevision: gen.PolicyRevision,
-		LogicalDigest:  gen.Report.LogicalDigest,
-		Sequence:       gen.Sequence,
-	}
-	return writeJSONAtomic(f.root, fileCurrent, ptr)
+	return writeJSONAtomic(f.root, fileCurrent, currentPointer{gen.ID, gen.Pin, gen.PolicyRevision, gen.Report.LogicalDigest, gen.Sequence})
 }
 
 func (f *FileStore) persistSummariesLocked() error {
@@ -400,14 +302,20 @@ func (f *FileStore) persistSummariesLocked() error {
 }
 
 func (f *FileStore) sweepOrphanedStaging() error {
-	for _, dir := range []string{f.root, filepath.Join(f.root, dirGenerations), filepath.Join(f.root, dirStaging)} {
+	stagingDir := filepath.Join(f.root, dirStaging)
+	for _, dir := range []string{f.root, filepath.Join(f.root, dirGenerations), stagingDir} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return err
 		}
+		isStg := dir == stagingDir
 		for _, e := range entries {
 			name := e.Name()
-			if strings.HasPrefix(name, ".tmp-") || (dir == filepath.Join(f.root, dirStaging) && strings.HasSuffix(name, ".tmp")) {
+			ok, oerr := faristore.TryIsOrphanStagingEntry(name, isStg)
+			if oerr != nil {
+				return oerr
+			}
+			if ok {
 				if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
 					return err
 				}
@@ -433,47 +341,67 @@ func (f *FileStore) loadOrInitIdentity(tenant, subject string) error {
 	if err := json.Unmarshal(raw, &id); err != nil {
 		return fmt.Errorf("%w: corrupt identity file: %v", ErrIdentityMismatch, err)
 	}
-	if id.Tenant != tenant || id.Subject != subject {
+	if v, verr := faristore.TryValidateLoadedIdentity(fariKey(id.Tenant), fariKey(id.Subject), fariKey(tenant), fariKey(subject)); verr != nil || !v.Ok {
 		return fmt.Errorf("%w: store locked to (%s,%s), got (%s,%s)", ErrIdentityMismatch, id.Tenant, id.Subject, tenant, subject)
 	}
 	return nil
 }
 
+type jsonDecodeErr struct{ err error }
+
+func (e jsonDecodeErr) Error() string { return e.err.Error() }
+func (e jsonDecodeErr) Unwrap() error { return e.err }
+
+func readOptionalJSON[T any](path string, dst *T) (bool, error) {
+	if err := checkFileSafe(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return false, jsonDecodeErr{err}
+	}
+	return true, nil
+}
+
 func (f *FileStore) loadStateFromDisk() error {
 	// Load revocations before summaries or generations so suppressed items never surface.
-	if raw, ok, err := readOptionalSafeFile(filepath.Join(f.root, fileRevocations)); err != nil {
+	var revs []Revocation
+	if ok, err := readOptionalJSON(filepath.Join(f.root, fileRevocations), &revs); err != nil {
 		return err
 	} else if ok {
-		var revs []Revocation
-		if err := json.Unmarshal(raw, &revs); err != nil {
-			return err
-		}
 		f.store.revocations = revs
-		f.store.revEpoch = uint64(len(revs))
-		if len(revs) > 0 {
-			f.store.policyRev = "rev-" + strconv.FormatUint(f.store.revEpoch, 10)
+		rp, rperr := faristore.TryPlanRevocationLoad(uint64(len(revs)))
+		if rperr != nil {
+			return rperr
+		}
+		f.store.revEpoch = rp.RevEpoch
+		if rp.UpdatePolicy {
+			f.store.policyRev = rp.PolicyRev
 		}
 	}
 
-	if raw, ok, err := readOptionalSafeFile(filepath.Join(f.root, fileLedger)); err != nil {
+	var l Ledger
+	if ok, err := readOptionalJSON(filepath.Join(f.root, fileLedger), &l); err != nil {
 		return err
 	} else if ok {
-		var l Ledger
-		if err := json.Unmarshal(raw, &l); err != nil {
-			return err
-		}
 		if err := f.store.UpdateLedger(l); err != nil {
 			return err
 		}
 	}
 
-	if raw, ok, err := readOptionalSafeFile(filepath.Join(f.root, fileForecasts)); err != nil {
+	var fc []AdvisoryForecast
+	if ok, err := readOptionalJSON(filepath.Join(f.root, fileForecasts), &fc); err != nil {
 		return err
 	} else if ok {
-		var fc []AdvisoryForecast
-		if err := json.Unmarshal(raw, &fc); err != nil {
-			return err
-		}
 		for _, item := range fc {
 			item.Observed = false
 			if err := f.store.RecordForecast(item); err != nil {
@@ -482,13 +410,10 @@ func (f *FileStore) loadStateFromDisk() error {
 		}
 	}
 
-	if raw, ok, err := readOptionalSafeFile(filepath.Join(f.root, fileSummaries)); err != nil {
+	var list []DerivedSummary
+	if ok, err := readOptionalJSON(filepath.Join(f.root, fileSummaries), &list); err != nil {
 		return err
 	} else if ok {
-		var list []DerivedSummary
-		if err := json.Unmarshal(raw, &list); err != nil {
-			return err
-		}
 		for _, sum := range list {
 			_ = f.store.PutDerivedSummary(sum)
 		}
@@ -500,7 +425,7 @@ func (f *FileStore) loadStateFromDisk() error {
 		return err
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+		if ok, serr := faristore.TryPlanGenerationDirScan(entry.IsDir(), entry.Name()); serr != nil || !ok {
 			continue
 		}
 		gen, err := loadVerifiedGenerationDir(filepath.Join(gensDir, entry.Name()))
@@ -508,52 +433,54 @@ func (f *FileStore) loadStateFromDisk() error {
 			// Unreferenced incomplete/corrupt directory is ignored here; CURRENT check below verifies active generation strictly.
 			continue
 		}
-		if gen.Tenant != f.store.tenant || gen.Subject != f.store.subject {
+		gp, gperr := faristore.TryClassifyLoadedGenDir(fariKey(gen.Tenant), fariKey(gen.Subject), fariKey(f.store.tenant), fariKey(f.store.subject), clampEnum(string(gen.Report.Status)), gen.Sequence, f.store.nextSeq)
+		if gperr != nil || !gp.Keep {
 			continue
 		}
-		filterGenerationRevocations(&gen, f.store.revocations)
-		if gen.Report.Status == GenerationActive {
-			gen.Report.Status = GenerationSuperseded
+		if err := filterGenerationRevocations(&gen, f.store.revocations); err != nil {
+			return err
 		}
+		gen.Report.Status = GenerationStatus(gp.NormalizedStatus)
 		f.store.generations[gen.ID] = gen
 		f.store.genEpoch[gen.ID] = f.store.revEpoch
-		if gen.Sequence > f.store.nextSeq {
-			f.store.nextSeq = gen.Sequence
-		}
+		f.store.nextSeq = gp.NextSeq
 	}
 
-	if rawPtr, ok, err := readOptionalSafeFile(filepath.Join(f.root, fileCurrent)); err != nil {
-		return err
-	} else if ok {
-		var ptr currentPointer
-		if err := json.Unmarshal(rawPtr, &ptr); err != nil {
-			return fmt.Errorf("%w: corrupt CURRENT pointer: %v", ErrGenerationNotReady, err)
+	var ptr currentPointer
+	if ok, err := readOptionalJSON(filepath.Join(f.root, fileCurrent), &ptr); err != nil {
+		var jerr jsonDecodeErr
+		if errors.As(err, &jerr) {
+			return fmt.Errorf("%w: corrupt CURRENT pointer: %v", ErrGenerationNotReady, jerr.err)
 		}
-		if ptr.GenerationID != "" {
-			if err := validateSafeSegment(ptr.GenerationID); err != nil {
-				return err
-			}
-			activeGen, err := loadVerifiedGenerationDir(filepath.Join(gensDir, ptr.GenerationID))
-			if err != nil {
-				return fmt.Errorf("%w: active generation %q invalid: %v", ErrGenerationNotReady, ptr.GenerationID, err)
-			}
-			if activeGen.Tenant != f.store.tenant || activeGen.Subject != f.store.subject {
+		return err
+	} else if ok && ptr.GenerationID != "" {
+		if err := validateSafeSegment(ptr.GenerationID); err != nil {
+			return err
+		}
+		activeGen, err := loadVerifiedGenerationDir(filepath.Join(gensDir, ptr.GenerationID))
+		if err != nil {
+			return fmt.Errorf("%w: active generation %q invalid: %v", ErrGenerationNotReady, ptr.GenerationID, err)
+		}
+		pv, perr := faristore.TryValidateCurrentPointer(ptr.GenerationID, fariKey(ptr.Pin), fariKey(activeGen.Tenant), fariKey(activeGen.Subject), fariKey(f.store.tenant), fariKey(f.store.subject), fariKey(activeGen.Pin), int64(len(activeGen.Report.Conflicts)), int64(len(activeGen.Report.MissingSources)), clampEnum(string(activeGen.Report.Status)))
+		if perr != nil {
+			return fmt.Errorf("%w: %v", ErrGenerationNotReady, perr)
+		}
+		if !pv.Ok {
+			if pv.Code == "identity_mismatch" {
 				return ErrIdentityMismatch
 			}
-			if activeGen.Pin != ptr.Pin {
-				return fmt.Errorf("%w: CURRENT pin mismatch", ErrGenerationNotReady)
-			}
-			if len(activeGen.Report.Conflicts) > 0 || len(activeGen.Report.MissingSources) > 0 ||
-				activeGen.Report.Status == GenerationBlocked || activeGen.Report.Status == GenerationFailed || activeGen.Report.Status == GenerationRevoked {
-				return fmt.Errorf("%w: CURRENT points to invalid/blocked generation %q", ErrGenerationNotReady, ptr.GenerationID)
-			}
-			filterGenerationRevocations(&activeGen, f.store.revocations)
-			activeGen.Report.Status = GenerationActive
-			f.store.generations[activeGen.ID] = activeGen
-			f.store.activeID = activeGen.ID
-			if len(f.store.revocations) == 0 {
-				f.store.policyRev = activeGen.PolicyRevision
-			}
+			return fmt.Errorf("%w: %s", ErrGenerationNotReady, pv.Message)
+		}
+		if err := filterGenerationRevocations(&activeGen, f.store.revocations); err != nil {
+			return err
+		}
+		activeGen.Report.Status = GenerationActive
+		f.store.generations[activeGen.ID] = activeGen
+		f.store.activeID = activeGen.ID
+		if useActive, perr := faristore.TryUseActivePolicyRev(len(f.store.revocations) > 0); perr != nil {
+			return perr
+		} else if useActive {
+			f.store.policyRev = activeGen.PolicyRevision
 		}
 	}
 
@@ -564,13 +491,11 @@ func loadVerifiedGenerationDir(dir string) (Generation, error) {
 	if err := checkDirSafe(dir); err != nil {
 		return Generation{}, err
 	}
-	genPath := filepath.Join(dir, fileGeneration)
-	sumPath := filepath.Join(dir, fileSHA256SUMS)
-	if err := checkFileSafe(genPath); err != nil {
-		return Generation{}, err
-	}
-	if err := checkFileSafe(sumPath); err != nil {
-		return Generation{}, err
+	genPath, sumPath := filepath.Join(dir, fileGeneration), filepath.Join(dir, fileSHA256SUMS)
+	for _, p := range []string{genPath, sumPath} {
+		if err := checkFileSafe(p); err != nil {
+			return Generation{}, err
+		}
 	}
 	rawGen, err := os.ReadFile(genPath)
 	if err != nil {
@@ -580,50 +505,32 @@ func loadVerifiedGenerationDir(dir string) (Generation, error) {
 	if err != nil {
 		return Generation{}, err
 	}
-	wantHex := strings.Fields(strings.TrimSpace(string(rawSum)))
-	if len(wantHex) < 1 {
-		return Generation{}, fmt.Errorf("empty SHA256SUMS in %s", dir)
-	}
 	gotSum := sha256.Sum256(rawGen)
-	if hex.EncodeToString(gotSum[:]) != wantHex[0] {
-		return Generation{}, fmt.Errorf("checksum mismatch in %s", dir)
+	if match, merr := faristore.TryChecksumLineMatches(string(rawSum), hex.EncodeToString(gotSum[:])); merr != nil || !match {
+		return Generation{}, fmt.Errorf("checksum mismatch or invalid SHA256SUMS in %s", dir)
 	}
 	var gen Generation
-	if err := json.Unmarshal(rawGen, &gen); err != nil {
-		return Generation{}, err
-	}
-	return gen, nil
+	return gen, json.Unmarshal(rawGen, &gen)
 }
 
-func readOptionalSafeFile(path string) ([]byte, bool, error) {
-	if err := checkFileSafe(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	raw, err := os.ReadFile(path)
+func writeJSONAtomicBytes(dir, filename string, v any) ([]byte, error) {
+	raw, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
-		}
-		return nil, false, err
+		return nil, err
 	}
-	return raw, true, nil
+	raw = append(raw, '\n')
+	return raw, writeFileAtomic(dir, filename, raw)
 }
 
 func writeJSONAtomic(dir, filename string, v any) error {
-	raw, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	raw = append(raw, '\n')
-	return writeFileAtomic(dir, filename, raw)
+	_, err := writeJSONAtomicBytes(dir, filename, v)
+	return err
 }
 
 func writeFileAtomic(dir, filename string, data []byte) error {
-	if err := validateSafeSegment(filename); err != nil {
-		return err
+	aw, awerr := faristore.TryPlanAtomicWriteTarget(filename)
+	if awerr != nil || !aw.Ok {
+		return fmt.Errorf("%w: unsafe path segment %q", ErrPathViolation, filename)
 	}
 	if err := checkDirSafe(dir); err != nil {
 		return err
@@ -633,7 +540,7 @@ func writeFileAtomic(dir, filename string, data []byte) error {
 		return err
 	}
 
-	tmp, err := os.CreateTemp(dir, ".tmp-"+filename+"-*")
+	tmp, err := os.CreateTemp(dir, aw.TmpPattern)
 	if err != nil {
 		return err
 	}
@@ -678,6 +585,17 @@ func syncDir(dir string) error {
 	return d.Sync()
 }
 
+func checkNodeSafe(path string, info os.FileInfo, expectDir bool) error {
+	v, err := faristore.TryValidateFsNode(info.Mode()&os.ModeSymlink != 0, info.IsDir(), expectDir)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %v", ErrPathViolation, path, err)
+	}
+	if !v.Ok {
+		return fmt.Errorf("%w: %s: %s", ErrPathViolation, path, v.Message)
+	}
+	return nil
+}
+
 func ensureDirSafe(dir string) error {
 	info, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -686,43 +604,21 @@ func ensureDirSafe(dir string) error {
 	if err != nil {
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("%w: %s is symlink or non-directory", ErrPathViolation, dir)
-	}
-	return nil
+	return checkNodeSafe(dir, info, true)
 }
 
-func ensureChildDir(parent, child string) error {
-	if err := validateSafeSegment(child); err != nil {
-		return err
-	}
-	return ensureDirSafe(filepath.Join(parent, child))
-}
-
-func checkDirSafe(dir string) error {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("%w: %s is symlink or non-directory", ErrPathViolation, dir)
-	}
-	return nil
-}
-
-func checkFileSafe(path string) error {
+func checkDirSafe(dir string) error   { return checkPathSafe(dir, true) }
+func checkFileSafe(path string) error { return checkPathSafe(path, false) }
+func checkPathSafe(path string, expectDir bool) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
-		return fmt.Errorf("%w: %s is symlink or directory", ErrPathViolation, path)
-	}
-	return nil
+	return checkNodeSafe(path, info, expectDir)
 }
 
 func validateSafeSegment(seg string) error {
-	if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, `/\`) {
+	if ok, err := faristore.TryValidateSafeSegment(seg); err != nil || !ok {
 		return fmt.Errorf("%w: unsafe path segment %q", ErrPathViolation, seg)
 	}
 	return nil

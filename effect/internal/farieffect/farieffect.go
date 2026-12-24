@@ -2,7 +2,13 @@
 package farieffect
 
 import (
+	f5json "encoding/json"
 	f5fmt "fmt"
+	f5math "math"
+	f5bits "math/bits"
+	f5slices "slices"
+	f5sort "sort"
+	f5strings "strings"
 	f5utf8 "unicode/utf8"
 )
 
@@ -10,12 +16,12 @@ const (
 	FariABI             = "fari.application/1"
 	FariEdition         = "fari 5"
 	FariModule          = "effect_policy"
-	FariTarget          = "go_lib"
+	FariTarget          = "go_app"
 	FariSchemaVersion   = "1"
 	FariCompilerProfile = "mater_effect_policy"
-	FariSourceDigest    = "27ae95c75117068bbe479be4e099cfef2a8d7971f0b7b536336017528f49033a"
-	FariInterfaceDigest = "0136b38ef7ee25331bf32e15db53397ac98f9efe6b6b8f17de5aeec08ec39322"
-	FariPlanDigest      = "8a082445f812cf4afbfacfc03a100755773ff9bd7419bd68b4c562eedac44ce5"
+	FariSourceDigest    = "535089710507212744865e0ab5d56f94413c28483964e88e32e067802371a8aa"
+	FariInterfaceDigest = "a4eb145c5a22574ae67629618e6c49276e7292cd6102cd19f927c0711b392137"
+	FariPlanDigest      = "59816851a9476188c5ec85033d039d9dc91755f4a29c47932a79aa48215c479a"
 )
 
 type F5TrapError struct {
@@ -24,6 +30,8 @@ type F5TrapError struct {
 }
 
 func (e F5TrapError) Error() string { return f5fmt.Sprintf("%s: %s", e.Code, e.Message) }
+
+type F5Unit struct{}
 
 const f5MaxCallDepth = 16
 
@@ -35,6 +43,372 @@ func f5AssertDepth(depth int) int {
 	return next
 }
 
+type F5Option[T any] struct {
+	Some bool
+	Val  T
+}
+
+func (o F5Option[T]) IsSome() bool { return o.Some }
+func (o F5Option[T]) UnwrapOr(def T) T {
+	if o.Some {
+		return o.Val
+	}
+	return def
+}
+func (o F5Option[T]) MarshalJSON() ([]byte, error) {
+	if !o.Some {
+		return []byte(`{"some":false}`), nil
+	}
+	return f5json.Marshal(struct {
+		Some bool `json:"some"`
+		Val  T    `json:"val"`
+	}{Some: true, Val: o.Val})
+}
+
+func (o *F5Option[T]) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Some bool `json:"some"`
+		Val  T    `json:"val"`
+	}
+	if err := f5json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*o = F5Option[T]{Some: raw.Some, Val: raw.Val}
+	return nil
+}
+
+type F5Result[T any, E any] struct {
+	Ok  bool `json:"ok"`
+	Val T    `json:"val,omitempty"`
+	Err E    `json:"err,omitempty"`
+}
+
+func (r F5Result[T, E]) MarshalJSON() ([]byte, error) {
+	if r.Ok {
+		return f5json.Marshal(struct {
+			Ok  bool `json:"ok"`
+			Val T    `json:"val"`
+		}{Ok: true, Val: r.Val})
+	}
+	return f5json.Marshal(struct {
+		Ok  bool `json:"ok"`
+		Err E    `json:"err"`
+	}{Ok: false, Err: r.Err})
+}
+
+func (r *F5Result[T, E]) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Ok  bool `json:"ok"`
+		Val T    `json:"val"`
+		Err E    `json:"err"`
+	}
+	if err := f5json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*r = F5Result[T, E]{Ok: raw.Ok, Val: raw.Val, Err: raw.Err}
+	return nil
+}
+
+type F5Tuple2[T0, T1 any] struct {
+	F0 T0
+	F1 T1
+}
+
+func (t F5Tuple2[T0, T1]) MarshalJSON() ([]byte, error) {
+	return f5json.Marshal([]any{t.F0, t.F1})
+}
+
+func (t *F5Tuple2[T0, T1]) UnmarshalJSON(data []byte) error {
+	var raw []f5json.RawMessage
+	if err := f5json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if len(raw) != 2 {
+		return f5fmt.Errorf("expected 2-tuple array, got %d", len(raw))
+	}
+	if err := f5json.Unmarshal(raw[0], &t.F0); err != nil {
+		return err
+	}
+	if err := f5json.Unmarshal(raw[1], &t.F1); err != nil {
+		return err
+	}
+	return nil
+}
+
+func f5CheckFloat64(v float64, nanPol, infPol string) float64 {
+	if f5math.IsNaN(v) {
+		switch nanPol {
+		case "canonical":
+			return f5math.Float64frombits(0x7ff8000000000000)
+		case "allow":
+			return v
+		default:
+			panic(F5TrapError{Code: "F5-FLOAT", Message: "NaN rejected by Float64Policy"})
+		}
+	}
+	if f5math.IsInf(v, 0) && infPol != "allow" {
+		panic(F5TrapError{Code: "F5-FLOAT", Message: "Inf rejected by Float64Policy"})
+	}
+	return v
+}
+
+func f5SignedRange[T ~int8 | ~int16 | ~int32 | ~int64]() (int64, int64) {
+	switch any(T(0)).(type) {
+	case int8:
+		return f5math.MinInt8, f5math.MaxInt8
+	case int16:
+		return f5math.MinInt16, f5math.MaxInt16
+	case int32:
+		return f5math.MinInt32, f5math.MaxInt32
+	default:
+		return f5math.MinInt64, f5math.MaxInt64
+	}
+}
+
+func f5UIntMax[T ~uint8 | ~uint16 | ~uint32 | ~uint64]() uint64 {
+	switch any(T(0)).(type) {
+	case uint8:
+		return f5math.MaxUint8
+	case uint16:
+		return f5math.MaxUint16
+	case uint32:
+		return f5math.MaxUint32
+	default:
+		return f5math.MaxUint64
+	}
+}
+
+func f5SignedNeg[T ~int8 | ~int16 | ~int32 | ~int64](v T, pol string) T {
+	minV, maxV := f5SignedRange[T]()
+	if int64(v) == minV {
+		if pol == "saturating" {
+			return T(maxV)
+		}
+		panic(F5TrapError{Code: "F5-BOUND", Message: "signed negation overflow"})
+	}
+	return -v
+}
+
+func f5SignedAbs[T ~int8 | ~int16 | ~int32 | ~int64](v T, pol string) T {
+	if v < 0 {
+		return f5SignedNeg(v, pol)
+	}
+	return v
+}
+
+func f5ShiftOp[T ~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64](v T, sh int64, bw int, op string) T {
+	if sh < 0 || sh >= int64(bw) {
+		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("shift %d out of range [0, %d)", sh, bw)})
+	}
+	if op == "shl" {
+		return v << uint(sh)
+	}
+	return v >> uint(sh)
+}
+
+func f5SignedBinOp[T ~int8 | ~int16 | ~int32 | ~int64](op string, a, b T, pol string) T {
+	minV, maxV := f5SignedRange[T]()
+	ai, bi := int64(a), int64(b)
+	var res int64
+	overflow := false
+	switch op {
+	case "add":
+		if (bi > 0 && ai > maxV-bi) || (bi < 0 && ai < minV-bi) {
+			overflow = true
+			if ai > 0 {
+				res = maxV
+			} else {
+				res = minV
+			}
+		} else {
+			res = ai + bi
+		}
+	case "sub":
+		if (bi < 0 && ai > maxV+bi) || (bi > 0 && ai < minV+bi) {
+			overflow = true
+			if ai >= 0 {
+				res = maxV
+			} else {
+				res = minV
+			}
+		} else {
+			res = ai - bi
+		}
+	case "mul":
+		if ai != 0 && bi != 0 {
+			if ai == minV && bi == -1 || bi == minV && ai == -1 {
+				overflow = true
+				res = maxV
+			} else {
+				hi, lo := f5bits.Mul64(uint64(absInt64(ai)), uint64(absInt64(bi)))
+				neg := (ai < 0) != (bi < 0)
+				if hi != 0 || (!neg && lo > uint64(maxV)) || (neg && lo > uint64(maxV)+1) {
+					overflow = true
+					if neg {
+						res = minV
+					} else {
+						res = maxV
+					}
+				} else if neg {
+					res = -int64(lo)
+				} else {
+					res = int64(lo)
+				}
+			}
+		}
+	case "div":
+		if bi == 0 {
+			panic(F5TrapError{Code: "F5-BOUND", Message: "division by zero"})
+		}
+		if ai == minV && bi == -1 {
+			overflow = true
+			res = maxV
+		} else {
+			res = ai / bi
+		}
+	case "mod":
+		if bi == 0 {
+			panic(F5TrapError{Code: "F5-BOUND", Message: "modulo by zero"})
+		}
+		if ai == minV && bi == -1 {
+			overflow = true
+			res = 0
+		} else {
+			res = ai % bi
+		}
+	}
+	if overflow {
+		if pol == "saturating" {
+			return T(res)
+		}
+		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("signed integer %s overflow", op)})
+	}
+	return T(res)
+}
+
+func absInt64(x int64) uint64 {
+	if x < 0 {
+		return uint64(-(x + 1)) + 1
+	}
+	return uint64(x)
+}
+
+func f5UIntBinOp[T ~uint8 | ~uint16 | ~uint32 | ~uint64](op string, a, b T, pol string) T {
+	maxV := f5UIntMax[T]()
+	au, bu := uint64(a), uint64(b)
+	var res uint64
+	overflow := false
+	switch op {
+	case "add":
+		sum, c := f5bits.Add64(au, bu, 0)
+		if c != 0 || sum > maxV {
+			overflow = true
+			res = maxV
+		} else {
+			res = sum
+		}
+	case "sub":
+		diff, br := f5bits.Sub64(au, bu, 0)
+		if br != 0 {
+			overflow = true
+			res = 0
+		} else {
+			res = diff
+		}
+	case "mul":
+		hi, lo := f5bits.Mul64(au, bu)
+		if hi != 0 || lo > maxV {
+			overflow = true
+			res = maxV
+		} else {
+			res = lo
+		}
+	case "div":
+		if bu == 0 {
+			panic(F5TrapError{Code: "F5-BOUND", Message: "division by zero"})
+		}
+		res = au / bu
+	case "mod":
+		if bu == 0 {
+			panic(F5TrapError{Code: "F5-BOUND", Message: "modulo by zero"})
+		}
+		res = au % bu
+	}
+	if overflow {
+		if pol == "saturating" {
+			return T(res)
+		}
+		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("unsigned integer %s overflow", op)})
+	}
+	return T(res)
+}
+
+type F5MapEntry[K, V any] struct {
+	Key K `json:"key"`
+	Val V `json:"val"`
+}
+type F5Map[K, V any] struct {
+	Entries []F5MapEntry[K, V] `json:"entries"`
+}
+
+func f5MapHas[K, V any](m F5Map[K, V], k K, cmp func(K, K) int) bool {
+	idx := f5sort.Search(len(m.Entries), func(i int) bool { return cmp(m.Entries[i].Key, k) >= 0 })
+	return idx < len(m.Entries) && cmp(m.Entries[idx].Key, k) == 0
+}
+
+func f5MapGet[K, V any](m F5Map[K, V], k K, cmp func(K, K) int) F5Option[V] {
+	idx := f5sort.Search(len(m.Entries), func(i int) bool { return cmp(m.Entries[i].Key, k) >= 0 })
+	if idx < len(m.Entries) && cmp(m.Entries[idx].Key, k) == 0 {
+		return F5Option[V]{Some: true, Val: m.Entries[idx].Val}
+	}
+	return F5Option[V]{Some: false}
+}
+
+func f5MapPut[K, V any](m F5Map[K, V], k K, v V, cmp func(K, K) int) F5Map[K, V] {
+	idx := f5sort.Search(len(m.Entries), func(i int) bool { return cmp(m.Entries[i].Key, k) >= 0 })
+	if idx < len(m.Entries) && cmp(m.Entries[idx].Key, k) == 0 {
+		out := f5slices.Clone(m.Entries)
+		out[idx].Val = v
+		return F5Map[K, V]{Entries: out}
+	}
+	out := make([]F5MapEntry[K, V], len(m.Entries)+1)
+	copy(out[:idx], m.Entries[:idx])
+	out[idx] = F5MapEntry[K, V]{Key: k, Val: v}
+	copy(out[idx+1:], m.Entries[idx:])
+	return F5Map[K, V]{Entries: out}
+}
+
+func f5MapDelete[K, V any](m F5Map[K, V], k K, cmp func(K, K) int) F5Map[K, V] {
+	idx := f5sort.Search(len(m.Entries), func(i int) bool { return cmp(m.Entries[i].Key, k) >= 0 })
+	if idx >= len(m.Entries) || cmp(m.Entries[idx].Key, k) != 0 {
+		out := f5slices.Clone(m.Entries)
+		if out == nil {
+			out = make([]F5MapEntry[K, V], 0)
+		}
+		return F5Map[K, V]{Entries: out}
+	}
+	out := make([]F5MapEntry[K, V], len(m.Entries)-1)
+	copy(out[:idx], m.Entries[:idx])
+	copy(out[idx:], m.Entries[idx+1:])
+	return F5Map[K, V]{Entries: out}
+}
+
+func f5MapKeys[K, V any](m F5Map[K, V]) []K {
+	out := make([]K, len(m.Entries))
+	for i, e := range m.Entries {
+		out[i] = e.Key
+	}
+	return out
+}
+
+func f5MapEntries[K, V any](m F5Map[K, V]) []F5Tuple2[K, V] {
+	out := make([]F5Tuple2[K, V], len(m.Entries))
+	for i, e := range m.Entries {
+		out[i] = F5Tuple2[K, V]{F0: e.Key, F1: e.Val}
+	}
+	return out
+}
+
 type ReplayInput struct {
 	GateCurrent          bool `json:"gate_current"`
 	DurableDeduplication bool `json:"durable_deduplication"`
@@ -44,6 +418,45 @@ type ComparisonOutput struct {
 	Host    string `json:"host"`
 	Mater   string `json:"mater"`
 	Matched bool   `json:"matched"`
+}
+
+type ShadowCounterState struct {
+	Counters F5Map[string, int64] `json:"counters"`
+	Total    int64                `json:"total"`
+	Matches  int64                `json:"matches"`
+}
+
+type ShadowCounterOutcome struct {
+	Ok        bool               `json:"ok"`
+	Code      string             `json:"code"`
+	State     ShadowCounterState `json:"state"`
+	DetailI64 int64              `json:"detail_i64"`
+}
+
+type ShadowStatsOut struct {
+	Total                 int64 `json:"total"`
+	Matches               int64 `json:"matches"`
+	Disagreements         int64 `json:"disagreements"`
+	DisagreementsMeasured bool  `json:"disagreements_measured"`
+}
+
+type CounterSlot struct {
+	Present bool  `json:"present"`
+	Val     int64 `json:"val"`
+}
+
+type ShadowReportSnapshot struct {
+	DefaultContract   string      `json:"default_contract"`
+	DefaultMode       string      `json:"default_mode"`
+	Attempts          CounterSlot `json:"attempts"`
+	ReceiverChanges   CounterSlot `json:"receiver_changes"`
+	OpenReservations  CounterSlot `json:"open_reservations"`
+	Unresolved        CounterSlot `json:"unresolved"`
+	IdleModelCalls    CounterSlot `json:"idle_model_calls"`
+	StaleCommits      CounterSlot `json:"stale_commits"`
+	UnauthorizedSends CounterSlot `json:"unauthorized_sends"`
+	CrossScopeReads   CounterSlot `json:"cross_scope_reads"`
+	Disagreements     CounterSlot `json:"disagreements"`
 }
 
 func f5Valid_2(v string) error {
@@ -69,7 +482,32 @@ func f5Cmp_54(a, b int64) int {
 
 func f5Eq_55(a, b int64) bool { return f5Cmp_54(a, b) == 0 }
 
-func f5Impl_is_valid_lookup(f5Depth int, v_lookup_1 string) bool {
+func f5Valid_92(v F5Map[string, int64]) error {
+	if uint64(len(v.Entries)) > 16 {
+		return f5fmt.Errorf("map length %d exceeds max 16", len(v.Entries))
+	}
+	for _, ent := range v.Entries {
+		if err := f5Valid_2(ent.Key); err != nil {
+			return err
+		}
+	}
+	_ = v
+	return nil
+}
+
+func f5Cmp_96(a, b string) int {
+	return f5strings.Compare(a, b)
+}
+
+func f5Valid_131(v ShadowCounterState) error {
+	if err := f5Valid_92(v.Counters); err != nil {
+		return err
+	}
+	_ = v
+	return nil
+}
+
+func f5Impl_spec_is_valid_lookup(f5Depth int, v_lookup_1 string) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
 	_ = v_lookup_1
@@ -109,12 +547,12 @@ func f5Impl_is_valid_lookup(f5Depth int, v_lookup_1 string) bool {
 	return _f5Ret_3
 }
 
-func IsValidLookup(v_lookup_1 string) bool {
-	return f5Impl_is_valid_lookup(0, v_lookup_1)
+func SpecIsValidLookup(v_lookup_1 string) bool {
+	return f5Impl_spec_is_valid_lookup(0, v_lookup_1)
 }
 
-// TryIsValidLookup validates bounds before evaluation and converts runtime traps to error.
-func TryIsValidLookup(v_lookup_1 string) (ret bool, err error) {
+// TrySpecIsValidLookup validates bounds before evaluation and converts runtime traps to error.
+func TrySpecIsValidLookup(v_lookup_1 string) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -124,7 +562,7 @@ func TryIsValidLookup(v_lookup_1 string) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return IsValidLookup(v_lookup_1), nil
+	return SpecIsValidLookup(v_lookup_1), nil
 }
 
 func f5Impl_is_valid_disposition(f5Depth int, v_d_8 string) bool {
@@ -272,7 +710,7 @@ func TryRecover(v_lookup_14 string, v_replay_15 ReplayInput) (ret string, err er
 	return Recover(v_lookup_14, v_replay_15), nil
 }
 
-func f5Impl_recover_flags(f5Depth int, v_lookup_26 string, v_gate_current_27 bool, v_durable_deduplication_28 bool) string {
+func f5Impl_spec_recover_flags(f5Depth int, v_lookup_26 string, v_gate_current_27 bool, v_durable_deduplication_28 bool) string {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
 	_ = v_lookup_26
@@ -289,12 +727,12 @@ func f5Impl_recover_flags(f5Depth int, v_lookup_26 string, v_gate_current_27 boo
 	return _f5Ret_29
 }
 
-func RecoverFlags(v_lookup_26 string, v_gate_current_27 bool, v_durable_deduplication_28 bool) string {
-	return f5Impl_recover_flags(0, v_lookup_26, v_gate_current_27, v_durable_deduplication_28)
+func SpecRecoverFlags(v_lookup_26 string, v_gate_current_27 bool, v_durable_deduplication_28 bool) string {
+	return f5Impl_spec_recover_flags(0, v_lookup_26, v_gate_current_27, v_durable_deduplication_28)
 }
 
-// TryRecoverFlags validates bounds before evaluation and converts runtime traps to error.
-func TryRecoverFlags(v_lookup_26 string, v_gate_current_27 bool, v_durable_deduplication_28 bool) (ret string, err error) {
+// TrySpecRecoverFlags validates bounds before evaluation and converts runtime traps to error.
+func TrySpecRecoverFlags(v_lookup_26 string, v_gate_current_27 bool, v_durable_deduplication_28 bool) (ret string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -304,7 +742,7 @@ func TryRecoverFlags(v_lookup_26 string, v_gate_current_27 bool, v_durable_dedup
 			panic(r)
 		}
 	}()
-	return RecoverFlags(v_lookup_26, v_gate_current_27, v_durable_deduplication_28), nil
+	return SpecRecoverFlags(v_lookup_26, v_gate_current_27, v_durable_deduplication_28), nil
 }
 
 func f5Impl_compare_dispositions(f5Depth int, v_host_31 string, v_mater_32 string) ComparisonOutput {
@@ -400,7 +838,7 @@ func TryCompareRecovery(v_host_38 string, v_lookup_39 string, v_replay_40 Replay
 	return CompareRecovery(v_host_38, v_lookup_39, v_replay_40), nil
 }
 
-func f5Impl_recover_matches(f5Depth int, v_lookup_44 string, v_gate_current_45 bool, v_durable_deduplication_46 bool, v_expected_47 string) bool {
+func f5Impl_spec_recover_matches(f5Depth int, v_lookup_44 string, v_gate_current_45 bool, v_durable_deduplication_46 bool, v_expected_47 string) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
 	_ = v_lookup_44
@@ -416,17 +854,17 @@ func f5Impl_recover_matches(f5Depth int, v_lookup_44 string, v_gate_current_45 b
 	var _f5Ret_48 bool
 	var _tmp_49 string
 	_ = _tmp_49
-	_tmp_49 = f5Impl_recover_flags(f5Depth, v_lookup_44, v_gate_current_45, v_durable_deduplication_46)
+	_tmp_49 = f5Impl_spec_recover_flags(f5Depth, v_lookup_44, v_gate_current_45, v_durable_deduplication_46)
 	_f5Ret_48 = (_tmp_49 == v_expected_47)
 	return _f5Ret_48
 }
 
-func RecoverMatches(v_lookup_44 string, v_gate_current_45 bool, v_durable_deduplication_46 bool, v_expected_47 string) bool {
-	return f5Impl_recover_matches(0, v_lookup_44, v_gate_current_45, v_durable_deduplication_46, v_expected_47)
+func SpecRecoverMatches(v_lookup_44 string, v_gate_current_45 bool, v_durable_deduplication_46 bool, v_expected_47 string) bool {
+	return f5Impl_spec_recover_matches(0, v_lookup_44, v_gate_current_45, v_durable_deduplication_46, v_expected_47)
 }
 
-// TryRecoverMatches validates bounds before evaluation and converts runtime traps to error.
-func TryRecoverMatches(v_lookup_44 string, v_gate_current_45 bool, v_durable_deduplication_46 bool, v_expected_47 string) (ret bool, err error) {
+// TrySpecRecoverMatches validates bounds before evaluation and converts runtime traps to error.
+func TrySpecRecoverMatches(v_lookup_44 string, v_gate_current_45 bool, v_durable_deduplication_46 bool, v_expected_47 string) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -436,10 +874,10 @@ func TryRecoverMatches(v_lookup_44 string, v_gate_current_45 bool, v_durable_ded
 			panic(r)
 		}
 	}()
-	return RecoverMatches(v_lookup_44, v_gate_current_45, v_durable_deduplication_46, v_expected_47), nil
+	return SpecRecoverMatches(v_lookup_44, v_gate_current_45, v_durable_deduplication_46, v_expected_47), nil
 }
 
-func f5Impl_uncertain_invariant_ok(f5Depth int, v_mode_50 int64) bool {
+func f5Impl_spec_uncertain_invariant_ok(f5Depth int, v_mode_50 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
 	_ = v_mode_50
@@ -471,7 +909,7 @@ func f5Impl_uncertain_invariant_ok(f5Depth int, v_mode_50 int64) bool {
 		_ = v_durable_dedup_59
 		var _tmp_60 string
 		_ = _tmp_60
-		_tmp_60 = f5Impl_recover_flags(f5Depth, "uncertain", v_gate_current_56, v_durable_dedup_59)
+		_tmp_60 = f5Impl_spec_recover_flags(f5Depth, "uncertain", v_gate_current_56, v_durable_dedup_59)
 		var v_got_61 string = _tmp_60
 		_ = v_got_61
 		var _tmp_62 bool
@@ -490,12 +928,12 @@ func f5Impl_uncertain_invariant_ok(f5Depth int, v_mode_50 int64) bool {
 	return _f5Ret_51
 }
 
-func UncertainInvariantOk(v_mode_50 int64) bool {
-	return f5Impl_uncertain_invariant_ok(0, v_mode_50)
+func SpecUncertainInvariantOk(v_mode_50 int64) bool {
+	return f5Impl_spec_uncertain_invariant_ok(0, v_mode_50)
 }
 
-// TryUncertainInvariantOk validates bounds before evaluation and converts runtime traps to error.
-func TryUncertainInvariantOk(v_mode_50 int64) (ret bool, err error) {
+// TrySpecUncertainInvariantOk validates bounds before evaluation and converts runtime traps to error.
+func TrySpecUncertainInvariantOk(v_mode_50 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -505,10 +943,10 @@ func TryUncertainInvariantOk(v_mode_50 int64) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return UncertainInvariantOk(v_mode_50), nil
+	return SpecUncertainInvariantOk(v_mode_50), nil
 }
 
-func f5Impl_compare_matched(f5Depth int, v_host_63 string, v_mater_64 string) bool {
+func f5Impl_spec_compare_matched(f5Depth int, v_host_63 string, v_mater_64 string) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
 	_ = v_host_63
@@ -527,12 +965,12 @@ func f5Impl_compare_matched(f5Depth int, v_host_63 string, v_mater_64 string) bo
 	return _f5Ret_65
 }
 
-func CompareMatched(v_host_63 string, v_mater_64 string) bool {
-	return f5Impl_compare_matched(0, v_host_63, v_mater_64)
+func SpecCompareMatched(v_host_63 string, v_mater_64 string) bool {
+	return f5Impl_spec_compare_matched(0, v_host_63, v_mater_64)
 }
 
-// TryCompareMatched validates bounds before evaluation and converts runtime traps to error.
-func TryCompareMatched(v_host_63 string, v_mater_64 string) (ret bool, err error) {
+// TrySpecCompareMatched validates bounds before evaluation and converts runtime traps to error.
+func TrySpecCompareMatched(v_host_63 string, v_mater_64 string) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -542,10 +980,10 @@ func TryCompareMatched(v_host_63 string, v_mater_64 string) (ret bool, err error
 			panic(r)
 		}
 	}()
-	return CompareMatched(v_host_63, v_mater_64), nil
+	return SpecCompareMatched(v_host_63, v_mater_64), nil
 }
 
-func f5Impl_compare_recovery_matched(f5Depth int, v_host_67 string, v_lookup_68 string, v_gate_current_69 bool, v_durable_dedup_70 bool) bool {
+func f5Impl_spec_compare_recovery_matched(f5Depth int, v_host_67 string, v_lookup_68 string, v_gate_current_69 bool, v_durable_dedup_70 bool) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
 	_ = v_host_67
@@ -569,12 +1007,12 @@ func f5Impl_compare_recovery_matched(f5Depth int, v_host_67 string, v_lookup_68 
 	return _f5Ret_71
 }
 
-func CompareRecoveryMatched(v_host_67 string, v_lookup_68 string, v_gate_current_69 bool, v_durable_dedup_70 bool) bool {
-	return f5Impl_compare_recovery_matched(0, v_host_67, v_lookup_68, v_gate_current_69, v_durable_dedup_70)
+func SpecCompareRecoveryMatched(v_host_67 string, v_lookup_68 string, v_gate_current_69 bool, v_durable_dedup_70 bool) bool {
+	return f5Impl_spec_compare_recovery_matched(0, v_host_67, v_lookup_68, v_gate_current_69, v_durable_dedup_70)
 }
 
-// TryCompareRecoveryMatched validates bounds before evaluation and converts runtime traps to error.
-func TryCompareRecoveryMatched(v_host_67 string, v_lookup_68 string, v_gate_current_69 bool, v_durable_dedup_70 bool) (ret bool, err error) {
+// TrySpecCompareRecoveryMatched validates bounds before evaluation and converts runtime traps to error.
+func TrySpecCompareRecoveryMatched(v_host_67 string, v_lookup_68 string, v_gate_current_69 bool, v_durable_dedup_70 bool) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -584,5 +1022,1230 @@ func TryCompareRecoveryMatched(v_host_67 string, v_lookup_68 string, v_gate_curr
 			panic(r)
 		}
 	}()
-	return CompareRecoveryMatched(v_host_67, v_lookup_68, v_gate_current_69, v_durable_dedup_70), nil
+	return SpecCompareRecoveryMatched(v_host_67, v_lookup_68, v_gate_current_69, v_durable_dedup_70), nil
+}
+
+func f5Impl_is_valid_shadow_counter(f5Depth int, v_counter_74 string) bool {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	_ = v_counter_74
+	if err := f5Valid_2(v_counter_74); err != nil {
+		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	}
+	var _f5Ret_75 bool
+	{
+		var _tmp_76 bool
+		_ = _tmp_76
+		var _tmp_77 bool
+		_ = _tmp_77
+		var _tmp_78 bool
+		_ = _tmp_78
+		_tmp_78 = (v_counter_74 == "attempts")
+		if _tmp_78 {
+			_tmp_77 = true
+		} else {
+			_tmp_77 = (v_counter_74 == "receiverChanges")
+		}
+		if _tmp_77 {
+			_tmp_76 = true
+		} else {
+			_tmp_76 = (v_counter_74 == "openReservations")
+		}
+		var v_c1_79 bool = _tmp_76
+		_ = v_c1_79
+		var _tmp_80 bool
+		_ = _tmp_80
+		var _tmp_81 bool
+		_ = _tmp_81
+		var _tmp_82 bool
+		_ = _tmp_82
+		_tmp_82 = (v_counter_74 == "unresolved")
+		if _tmp_82 {
+			_tmp_81 = true
+		} else {
+			_tmp_81 = (v_counter_74 == "idleModelCalls")
+		}
+		if _tmp_81 {
+			_tmp_80 = true
+		} else {
+			_tmp_80 = (v_counter_74 == "staleCommits")
+		}
+		var v_c2_83 bool = _tmp_80
+		_ = v_c2_83
+		var _tmp_84 bool
+		_ = _tmp_84
+		var _tmp_85 bool
+		_ = _tmp_85
+		var _tmp_86 bool
+		_ = _tmp_86
+		_tmp_86 = (v_counter_74 == "unauthorizedSends")
+		if _tmp_86 {
+			_tmp_85 = true
+		} else {
+			_tmp_85 = (v_counter_74 == "crossScopeReads")
+		}
+		if _tmp_85 {
+			_tmp_84 = true
+		} else {
+			_tmp_84 = (v_counter_74 == "disagreements")
+		}
+		var v_c3_87 bool = _tmp_84
+		_ = v_c3_87
+		var _tmp_88 bool
+		_ = _tmp_88
+		if v_c1_79 {
+			_tmp_88 = true
+		} else {
+			_tmp_88 = v_c2_83
+		}
+		if _tmp_88 {
+			_f5Ret_75 = true
+		} else {
+			_f5Ret_75 = v_c3_87
+		}
+	}
+	return _f5Ret_75
+}
+
+func fn_is_valid_shadow_counter(v_counter_74 string) bool {
+	return f5Impl_is_valid_shadow_counter(0, v_counter_74)
+}
+
+func f5Impl_shadow_map_put(f5Depth int, v_m_89 F5Map[string, int64], v_k_90 string, v_v_91 int64) F5Tuple2[bool, F5Map[string, int64]] {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	_ = v_m_89
+	if err := f5Valid_92(v_m_89); err != nil {
+		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	}
+	_ = v_k_90
+	if err := f5Valid_2(v_k_90); err != nil {
+		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	}
+	_ = v_v_91
+	var _f5Ret_93 F5Tuple2[bool, F5Map[string, int64]]
+	{
+		var _tmp_94 F5Result[F5Map[string, int64], F5Unit]
+		_ = _tmp_94
+		_mp_95 := f5MapPut(v_m_89, v_k_90, v_v_91, f5Cmp_96)
+		if uint64(len(_mp_95.Entries)) > uint64(16) {
+			_tmp_94 = F5Result[F5Map[string, int64], F5Unit]{Ok: false, Err: F5Unit{}}
+		} else {
+			_tmp_94 = F5Result[F5Map[string, int64], F5Unit]{Ok: true, Val: _mp_95}
+		}
+		var v_r_97 F5Result[F5Map[string, int64], F5Unit] = _tmp_94
+		_ = v_r_97
+		_scrut_98 := v_r_97
+		_ = _scrut_98
+		_matched_99 := false
+		if !_matched_99 {
+			if _scrut_98.Ok {
+				_okV_100 := _scrut_98.Val
+				_ = _okV_100
+				var v_nv_101 F5Map[string, int64] = _okV_100
+				_ = v_nv_101
+				_matched_99 = true
+				_f5Ret_93 = F5Tuple2[bool, F5Map[string, int64]]{F0: true, F1: v_nv_101}
+			}
+		}
+		if !_matched_99 {
+			if !_scrut_98.Ok {
+				_errV_102 := _scrut_98.Err
+				_ = _errV_102
+				_matched_99 = true
+				_f5Ret_93 = F5Tuple2[bool, F5Map[string, int64]]{F0: false, F1: v_m_89}
+			}
+		}
+		if !_matched_99 {
+			panic(F5TrapError{Code: "F5-COVER", Message: "non-exhaustive match"})
+		}
+	}
+	return _f5Ret_93
+}
+
+func fn_shadow_map_put(v_m_89 F5Map[string, int64], v_k_90 string, v_v_91 int64) F5Tuple2[bool, F5Map[string, int64]] {
+	return f5Impl_shadow_map_put(0, v_m_89, v_k_90, v_v_91)
+}
+
+func f5Impl_shadow_init(f5Depth int) ShadowCounterState {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	var _f5Ret_103 ShadowCounterState
+	var _tmp_104 F5Map[string, int64]
+	_ = _tmp_104
+	_tmp_104 = F5Map[string, int64]{Entries: make([]F5MapEntry[string, int64], 0)}
+	_f5Ret_103 = ShadowCounterState{Counters: _tmp_104, Total: int64(0), Matches: int64(0)}
+	return _f5Ret_103
+}
+
+func ShadowInit() ShadowCounterState {
+	return f5Impl_shadow_init(0)
+}
+
+// TryShadowInit validates bounds before evaluation and converts runtime traps to error.
+func TryShadowInit() (ret ShadowCounterState, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if te, ok := r.(F5TrapError); ok {
+				err = te
+				return
+			}
+			panic(r)
+		}
+	}()
+	return ShadowInit(), nil
+}
+
+func f5Impl_shadow_all_measured(f5Depth int, v_has_attempts_105 bool, v_has_receiver_changes_106 bool, v_has_open_reservations_107 bool, v_has_unresolved_108 bool, v_has_idle_model_calls_109 bool, v_has_stale_commits_110 bool, v_has_unauthorized_sends_111 bool, v_has_cross_scope_reads_112 bool, v_has_disagreements_113 bool) bool {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	_ = v_has_attempts_105
+	_ = v_has_receiver_changes_106
+	_ = v_has_open_reservations_107
+	_ = v_has_unresolved_108
+	_ = v_has_idle_model_calls_109
+	_ = v_has_stale_commits_110
+	_ = v_has_unauthorized_sends_111
+	_ = v_has_cross_scope_reads_112
+	_ = v_has_disagreements_113
+	var _f5Ret_114 bool
+	{
+		var _tmp_115 bool
+		_ = _tmp_115
+		var _tmp_116 bool
+		_ = _tmp_116
+		if v_has_attempts_105 {
+			_tmp_116 = v_has_receiver_changes_106
+		} else {
+			_tmp_116 = false
+		}
+		if _tmp_116 {
+			_tmp_115 = v_has_open_reservations_107
+		} else {
+			_tmp_115 = false
+		}
+		var v_a_117 bool = _tmp_115
+		_ = v_a_117
+		var _tmp_118 bool
+		_ = _tmp_118
+		var _tmp_119 bool
+		_ = _tmp_119
+		if v_has_unresolved_108 {
+			_tmp_119 = v_has_idle_model_calls_109
+		} else {
+			_tmp_119 = false
+		}
+		if _tmp_119 {
+			_tmp_118 = v_has_stale_commits_110
+		} else {
+			_tmp_118 = false
+		}
+		var v_b_120 bool = _tmp_118
+		_ = v_b_120
+		var _tmp_121 bool
+		_ = _tmp_121
+		var _tmp_122 bool
+		_ = _tmp_122
+		if v_has_unauthorized_sends_111 {
+			_tmp_122 = v_has_cross_scope_reads_112
+		} else {
+			_tmp_122 = false
+		}
+		if _tmp_122 {
+			_tmp_121 = v_has_disagreements_113
+		} else {
+			_tmp_121 = false
+		}
+		var v_c_123 bool = _tmp_121
+		_ = v_c_123
+		var _tmp_124 bool
+		_ = _tmp_124
+		if v_a_117 {
+			_tmp_124 = v_b_120
+		} else {
+			_tmp_124 = false
+		}
+		if _tmp_124 {
+			_f5Ret_114 = v_c_123
+		} else {
+			_f5Ret_114 = false
+		}
+	}
+	return _f5Ret_114
+}
+
+func ShadowAllMeasured(v_has_attempts_105 bool, v_has_receiver_changes_106 bool, v_has_open_reservations_107 bool, v_has_unresolved_108 bool, v_has_idle_model_calls_109 bool, v_has_stale_commits_110 bool, v_has_unauthorized_sends_111 bool, v_has_cross_scope_reads_112 bool, v_has_disagreements_113 bool) bool {
+	return f5Impl_shadow_all_measured(0, v_has_attempts_105, v_has_receiver_changes_106, v_has_open_reservations_107, v_has_unresolved_108, v_has_idle_model_calls_109, v_has_stale_commits_110, v_has_unauthorized_sends_111, v_has_cross_scope_reads_112, v_has_disagreements_113)
+}
+
+// TryShadowAllMeasured validates bounds before evaluation and converts runtime traps to error.
+func TryShadowAllMeasured(v_has_attempts_105 bool, v_has_receiver_changes_106 bool, v_has_open_reservations_107 bool, v_has_unresolved_108 bool, v_has_idle_model_calls_109 bool, v_has_stale_commits_110 bool, v_has_unauthorized_sends_111 bool, v_has_cross_scope_reads_112 bool, v_has_disagreements_113 bool) (ret bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if te, ok := r.(F5TrapError); ok {
+				err = te
+				return
+			}
+			panic(r)
+		}
+	}()
+	return ShadowAllMeasured(v_has_attempts_105, v_has_receiver_changes_106, v_has_open_reservations_107, v_has_unresolved_108, v_has_idle_model_calls_109, v_has_stale_commits_110, v_has_unauthorized_sends_111, v_has_cross_scope_reads_112, v_has_disagreements_113), nil
+}
+
+func f5Impl_shadow_has_disagreements(f5Depth int, v_has_disagreements_125 bool, v_disagreements_126 int64) bool {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	_ = v_has_disagreements_125
+	_ = v_disagreements_126
+	var _f5Ret_127 bool
+	if v_has_disagreements_125 {
+		_f5Ret_127 = f5Cmp_54(v_disagreements_126, int64(0)) > 0
+	} else {
+		_f5Ret_127 = false
+	}
+	return _f5Ret_127
+}
+
+func ShadowHasDisagreements(v_has_disagreements_125 bool, v_disagreements_126 int64) bool {
+	return f5Impl_shadow_has_disagreements(0, v_has_disagreements_125, v_disagreements_126)
+}
+
+// TryShadowHasDisagreements validates bounds before evaluation and converts runtime traps to error.
+func TryShadowHasDisagreements(v_has_disagreements_125 bool, v_disagreements_126 int64) (ret bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if te, ok := r.(F5TrapError); ok {
+				err = te
+				return
+			}
+			panic(r)
+		}
+	}()
+	return ShadowHasDisagreements(v_has_disagreements_125, v_disagreements_126), nil
+}
+
+func f5Impl_shadow_set(f5Depth int, v_st_128 ShadowCounterState, v_counter_129 string, v_value_130 int64) ShadowCounterOutcome {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	_ = v_st_128
+	if err := f5Valid_131(v_st_128); err != nil {
+		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	}
+	_ = v_counter_129
+	if err := f5Valid_2(v_counter_129); err != nil {
+		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	}
+	_ = v_value_130
+	var _f5Ret_132 ShadowCounterOutcome
+	var _tmp_133 bool
+	_ = _tmp_133
+	_tmp_133 = f5Cmp_54(v_value_130, int64(0)) < 0
+	if _tmp_133 {
+		_f5Ret_132 = ShadowCounterOutcome{Ok: false, Code: "negative_count", State: v_st_128, DetailI64: v_value_130}
+	} else {
+		var _tmp_134 bool
+		_ = _tmp_134
+		var _tmp_135 bool
+		_ = _tmp_135
+		_tmp_135 = f5Impl_is_valid_shadow_counter(f5Depth, v_counter_129)
+		_tmp_134 = !_tmp_135
+		if _tmp_134 {
+			_f5Ret_132 = ShadowCounterOutcome{Ok: false, Code: "unknown_counter", State: v_st_128, DetailI64: int64(0)}
+		} else {
+			{
+				var _tmp_136 F5Tuple2[bool, F5Map[string, int64]]
+				_ = _tmp_136
+				var _tmp_137 F5Map[string, int64]
+				_ = _tmp_137
+				_tmp_137 = v_st_128.Counters
+				_tmp_136 = f5Impl_shadow_map_put(f5Depth, _tmp_137, v_counter_129, v_value_130)
+				var v_put_res_138 F5Tuple2[bool, F5Map[string, int64]] = _tmp_136
+				_ = v_put_res_138
+				var _tmp_139 bool
+				_ = _tmp_139
+				var _tmp_140 bool
+				_ = _tmp_140
+				_tmp_140 = v_put_res_138.F0
+				_tmp_139 = !_tmp_140
+				if _tmp_139 {
+					_f5Ret_132 = ShadowCounterOutcome{Ok: false, Code: "capacity_exceeded", State: v_st_128, DetailI64: int64(0)}
+				} else {
+					var _tmp_141 ShadowCounterState
+					_ = _tmp_141
+					_rec_142 := v_st_128
+					var _tmp_143 F5Map[string, int64]
+					_ = _tmp_143
+					_tmp_143 = v_put_res_138.F1
+					_rec_142.Counters = _tmp_143
+					_tmp_141 = _rec_142
+					_f5Ret_132 = ShadowCounterOutcome{Ok: true, Code: "ok", State: _tmp_141, DetailI64: v_value_130}
+				}
+			}
+		}
+	}
+	return _f5Ret_132
+}
+
+func ShadowSet(v_st_128 ShadowCounterState, v_counter_129 string, v_value_130 int64) ShadowCounterOutcome {
+	return f5Impl_shadow_set(0, v_st_128, v_counter_129, v_value_130)
+}
+
+// TryShadowSet validates bounds before evaluation and converts runtime traps to error.
+func TryShadowSet(v_st_128 ShadowCounterState, v_counter_129 string, v_value_130 int64) (ret ShadowCounterOutcome, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if te, ok := r.(F5TrapError); ok {
+				err = te
+				return
+			}
+			panic(r)
+		}
+	}()
+	return ShadowSet(v_st_128, v_counter_129, v_value_130), nil
+}
+
+func f5Impl_shadow_add(f5Depth int, v_st_144 ShadowCounterState, v_counter_145 string, v_delta_146 int64) ShadowCounterOutcome {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	_ = v_st_144
+	if err := f5Valid_131(v_st_144); err != nil {
+		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	}
+	_ = v_counter_145
+	if err := f5Valid_2(v_counter_145); err != nil {
+		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	}
+	_ = v_delta_146
+	var _f5Ret_147 ShadowCounterOutcome
+	var _tmp_148 bool
+	_ = _tmp_148
+	_tmp_148 = f5Cmp_54(v_delta_146, int64(0)) < 0
+	if _tmp_148 {
+		_f5Ret_147 = ShadowCounterOutcome{Ok: false, Code: "negative_count", State: v_st_144, DetailI64: v_delta_146}
+	} else {
+		var _tmp_149 bool
+		_ = _tmp_149
+		var _tmp_150 bool
+		_ = _tmp_150
+		_tmp_150 = f5Impl_is_valid_shadow_counter(f5Depth, v_counter_145)
+		_tmp_149 = !_tmp_150
+		if _tmp_149 {
+			_f5Ret_147 = ShadowCounterOutcome{Ok: false, Code: "unknown_counter", State: v_st_144, DetailI64: int64(0)}
+		} else {
+			{
+				var _tmp_151 int64
+				_ = _tmp_151
+				var _tmp_152 F5Option[int64]
+				_ = _tmp_152
+				var _tmp_153 F5Map[string, int64]
+				_ = _tmp_153
+				_tmp_153 = v_st_144.Counters
+				_tmp_152 = f5MapGet(_tmp_153, v_counter_145, f5Cmp_96)
+				if _tmp_152.Some {
+					_tmp_151 = _tmp_152.Val
+				} else {
+					_tmp_151 = int64(0)
+				}
+				var v_cur_154 int64 = _tmp_151
+				_ = v_cur_154
+				var _tmp_155 int64
+				_ = _tmp_155
+				_tmp_155 = f5SignedBinOp("add", v_cur_154, v_delta_146, "checked")
+				var v_next_val_156 int64 = _tmp_155
+				_ = v_next_val_156
+				var _tmp_157 F5Tuple2[bool, F5Map[string, int64]]
+				_ = _tmp_157
+				var _tmp_158 F5Map[string, int64]
+				_ = _tmp_158
+				_tmp_158 = v_st_144.Counters
+				_tmp_157 = f5Impl_shadow_map_put(f5Depth, _tmp_158, v_counter_145, v_next_val_156)
+				var v_put_res_159 F5Tuple2[bool, F5Map[string, int64]] = _tmp_157
+				_ = v_put_res_159
+				var _tmp_160 bool
+				_ = _tmp_160
+				var _tmp_161 bool
+				_ = _tmp_161
+				_tmp_161 = v_put_res_159.F0
+				_tmp_160 = !_tmp_161
+				if _tmp_160 {
+					_f5Ret_147 = ShadowCounterOutcome{Ok: false, Code: "capacity_exceeded", State: v_st_144, DetailI64: v_cur_154}
+				} else {
+					var _tmp_162 ShadowCounterState
+					_ = _tmp_162
+					_rec_163 := v_st_144
+					var _tmp_164 F5Map[string, int64]
+					_ = _tmp_164
+					_tmp_164 = v_put_res_159.F1
+					_rec_163.Counters = _tmp_164
+					_tmp_162 = _rec_163
+					_f5Ret_147 = ShadowCounterOutcome{Ok: true, Code: "ok", State: _tmp_162, DetailI64: v_next_val_156}
+				}
+			}
+		}
+	}
+	return _f5Ret_147
+}
+
+func ShadowAdd(v_st_144 ShadowCounterState, v_counter_145 string, v_delta_146 int64) ShadowCounterOutcome {
+	return f5Impl_shadow_add(0, v_st_144, v_counter_145, v_delta_146)
+}
+
+// TryShadowAdd validates bounds before evaluation and converts runtime traps to error.
+func TryShadowAdd(v_st_144 ShadowCounterState, v_counter_145 string, v_delta_146 int64) (ret ShadowCounterOutcome, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if te, ok := r.(F5TrapError); ok {
+				err = te
+				return
+			}
+			panic(r)
+		}
+	}()
+	return ShadowAdd(v_st_144, v_counter_145, v_delta_146), nil
+}
+
+func f5Impl_shadow_record(f5Depth int, v_st_165 ShadowCounterState, v_matched_166 bool) ShadowCounterState {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	_ = v_st_165
+	if err := f5Valid_131(v_st_165); err != nil {
+		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	}
+	_ = v_matched_166
+	var _f5Ret_167 ShadowCounterState
+	{
+		var _tmp_168 int64
+		_ = _tmp_168
+		var _tmp_169 F5Option[int64]
+		_ = _tmp_169
+		var _tmp_170 F5Map[string, int64]
+		_ = _tmp_170
+		_tmp_170 = v_st_165.Counters
+		_tmp_169 = f5MapGet(_tmp_170, "disagreements", f5Cmp_96)
+		if _tmp_169.Some {
+			_tmp_168 = _tmp_169.Val
+		} else {
+			_tmp_168 = int64(0)
+		}
+		var v_cur_dis_171 int64 = _tmp_168
+		_ = v_cur_dis_171
+		var _tmp_172 int64
+		_ = _tmp_172
+		if v_matched_166 {
+			_tmp_172 = v_cur_dis_171
+		} else {
+			_tmp_172 = f5SignedBinOp("add", v_cur_dis_171, int64(1), "checked")
+		}
+		var v_next_dis_173 int64 = _tmp_172
+		_ = v_next_dis_173
+		var _tmp_174 F5Tuple2[bool, F5Map[string, int64]]
+		_ = _tmp_174
+		var _tmp_175 F5Map[string, int64]
+		_ = _tmp_175
+		_tmp_175 = v_st_165.Counters
+		_tmp_174 = f5Impl_shadow_map_put(f5Depth, _tmp_175, "disagreements", v_next_dis_173)
+		var v_put_res_176 F5Tuple2[bool, F5Map[string, int64]] = _tmp_174
+		_ = v_put_res_176
+		var _tmp_177 int64
+		_ = _tmp_177
+		if v_matched_166 {
+			var _tmp_178 int64
+			_ = _tmp_178
+			_tmp_178 = v_st_165.Matches
+			_tmp_177 = f5SignedBinOp("add", _tmp_178, int64(1), "checked")
+		} else {
+			_tmp_177 = v_st_165.Matches
+		}
+		var v_next_matches_179 int64 = _tmp_177
+		_ = v_next_matches_179
+		var _tmp_180 F5Map[string, int64]
+		_ = _tmp_180
+		_tmp_180 = v_put_res_176.F1
+		var _tmp_181 int64
+		_ = _tmp_181
+		var _tmp_182 int64
+		_ = _tmp_182
+		_tmp_182 = v_st_165.Total
+		_tmp_181 = f5SignedBinOp("add", _tmp_182, int64(1), "checked")
+		_f5Ret_167 = ShadowCounterState{Counters: _tmp_180, Total: _tmp_181, Matches: v_next_matches_179}
+	}
+	return _f5Ret_167
+}
+
+func ShadowRecord(v_st_165 ShadowCounterState, v_matched_166 bool) ShadowCounterState {
+	return f5Impl_shadow_record(0, v_st_165, v_matched_166)
+}
+
+// TryShadowRecord validates bounds before evaluation and converts runtime traps to error.
+func TryShadowRecord(v_st_165 ShadowCounterState, v_matched_166 bool) (ret ShadowCounterState, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if te, ok := r.(F5TrapError); ok {
+				err = te
+				return
+			}
+			panic(r)
+		}
+	}()
+	return ShadowRecord(v_st_165, v_matched_166), nil
+}
+
+func f5Impl_shadow_stats(f5Depth int, v_st_183 ShadowCounterState) ShadowStatsOut {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	_ = v_st_183
+	if err := f5Valid_131(v_st_183); err != nil {
+		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	}
+	var _f5Ret_184 ShadowStatsOut
+	{
+		var _tmp_185 bool
+		_ = _tmp_185
+		var _tmp_186 F5Map[string, int64]
+		_ = _tmp_186
+		_tmp_186 = v_st_183.Counters
+		_tmp_185 = f5MapHas(_tmp_186, "disagreements", f5Cmp_96)
+		var v_measured_187 bool = _tmp_185
+		_ = v_measured_187
+		var _tmp_188 int64
+		_ = _tmp_188
+		if v_measured_187 {
+			var _tmp_189 F5Option[int64]
+			_ = _tmp_189
+			var _tmp_190 F5Map[string, int64]
+			_ = _tmp_190
+			_tmp_190 = v_st_183.Counters
+			_tmp_189 = f5MapGet(_tmp_190, "disagreements", f5Cmp_96)
+			if _tmp_189.Some {
+				_tmp_188 = _tmp_189.Val
+			} else {
+				_tmp_188 = int64(0)
+			}
+		} else {
+			_tmp_188 = int64(0)
+		}
+		var v_dis_191 int64 = _tmp_188
+		_ = v_dis_191
+		var _tmp_192 int64
+		_ = _tmp_192
+		_tmp_192 = v_st_183.Total
+		var _tmp_193 int64
+		_ = _tmp_193
+		_tmp_193 = v_st_183.Matches
+		_f5Ret_184 = ShadowStatsOut{Total: _tmp_192, Matches: _tmp_193, Disagreements: v_dis_191, DisagreementsMeasured: v_measured_187}
+	}
+	return _f5Ret_184
+}
+
+func ShadowStats(v_st_183 ShadowCounterState) ShadowStatsOut {
+	return f5Impl_shadow_stats(0, v_st_183)
+}
+
+// TryShadowStats validates bounds before evaluation and converts runtime traps to error.
+func TryShadowStats(v_st_183 ShadowCounterState) (ret ShadowStatsOut, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if te, ok := r.(F5TrapError); ok {
+				err = te
+				return
+			}
+			panic(r)
+		}
+	}()
+	return ShadowStats(v_st_183), nil
+}
+
+func f5Impl_counter_slot_of(f5Depth int, v_m_194 F5Map[string, int64], v_key_195 string) CounterSlot {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	_ = v_m_194
+	if err := f5Valid_92(v_m_194); err != nil {
+		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	}
+	_ = v_key_195
+	if err := f5Valid_2(v_key_195); err != nil {
+		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	}
+	var _f5Ret_196 CounterSlot
+	var _tmp_197 bool
+	_ = _tmp_197
+	_tmp_197 = f5MapHas(v_m_194, v_key_195, f5Cmp_96)
+	if _tmp_197 {
+		var _tmp_198 int64
+		_ = _tmp_198
+		var _tmp_199 F5Option[int64]
+		_ = _tmp_199
+		_tmp_199 = f5MapGet(v_m_194, v_key_195, f5Cmp_96)
+		if _tmp_199.Some {
+			_tmp_198 = _tmp_199.Val
+		} else {
+			_tmp_198 = int64(0)
+		}
+		_f5Ret_196 = CounterSlot{Present: true, Val: _tmp_198}
+	} else {
+		_f5Ret_196 = CounterSlot{Present: false, Val: int64(0)}
+	}
+	return _f5Ret_196
+}
+
+func fn_counter_slot_of(v_m_194 F5Map[string, int64], v_key_195 string) CounterSlot {
+	return f5Impl_counter_slot_of(0, v_m_194, v_key_195)
+}
+
+func f5Impl_build_shadow_report_snapshot(f5Depth int, v_st_200 ShadowCounterState) ShadowReportSnapshot {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	_ = v_st_200
+	if err := f5Valid_131(v_st_200); err != nil {
+		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	}
+	var _f5Ret_201 ShadowReportSnapshot
+	var _tmp_202 CounterSlot
+	_ = _tmp_202
+	var _tmp_203 F5Map[string, int64]
+	_ = _tmp_203
+	_tmp_203 = v_st_200.Counters
+	_tmp_202 = f5Impl_counter_slot_of(f5Depth, _tmp_203, "attempts")
+	var _tmp_204 CounterSlot
+	_ = _tmp_204
+	var _tmp_205 F5Map[string, int64]
+	_ = _tmp_205
+	_tmp_205 = v_st_200.Counters
+	_tmp_204 = f5Impl_counter_slot_of(f5Depth, _tmp_205, "receiverChanges")
+	var _tmp_206 CounterSlot
+	_ = _tmp_206
+	var _tmp_207 F5Map[string, int64]
+	_ = _tmp_207
+	_tmp_207 = v_st_200.Counters
+	_tmp_206 = f5Impl_counter_slot_of(f5Depth, _tmp_207, "openReservations")
+	var _tmp_208 CounterSlot
+	_ = _tmp_208
+	var _tmp_209 F5Map[string, int64]
+	_ = _tmp_209
+	_tmp_209 = v_st_200.Counters
+	_tmp_208 = f5Impl_counter_slot_of(f5Depth, _tmp_209, "unresolved")
+	var _tmp_210 CounterSlot
+	_ = _tmp_210
+	var _tmp_211 F5Map[string, int64]
+	_ = _tmp_211
+	_tmp_211 = v_st_200.Counters
+	_tmp_210 = f5Impl_counter_slot_of(f5Depth, _tmp_211, "idleModelCalls")
+	var _tmp_212 CounterSlot
+	_ = _tmp_212
+	var _tmp_213 F5Map[string, int64]
+	_ = _tmp_213
+	_tmp_213 = v_st_200.Counters
+	_tmp_212 = f5Impl_counter_slot_of(f5Depth, _tmp_213, "staleCommits")
+	var _tmp_214 CounterSlot
+	_ = _tmp_214
+	var _tmp_215 F5Map[string, int64]
+	_ = _tmp_215
+	_tmp_215 = v_st_200.Counters
+	_tmp_214 = f5Impl_counter_slot_of(f5Depth, _tmp_215, "unauthorizedSends")
+	var _tmp_216 CounterSlot
+	_ = _tmp_216
+	var _tmp_217 F5Map[string, int64]
+	_ = _tmp_217
+	_tmp_217 = v_st_200.Counters
+	_tmp_216 = f5Impl_counter_slot_of(f5Depth, _tmp_217, "crossScopeReads")
+	var _tmp_218 CounterSlot
+	_ = _tmp_218
+	var _tmp_219 F5Map[string, int64]
+	_ = _tmp_219
+	_tmp_219 = v_st_200.Counters
+	_tmp_218 = f5Impl_counter_slot_of(f5Depth, _tmp_219, "disagreements")
+	_f5Ret_201 = ShadowReportSnapshot{DefaultContract: "mater/v0.1", DefaultMode: "shadow", Attempts: _tmp_202, ReceiverChanges: _tmp_204, OpenReservations: _tmp_206, Unresolved: _tmp_208, IdleModelCalls: _tmp_210, StaleCommits: _tmp_212, UnauthorizedSends: _tmp_214, CrossScopeReads: _tmp_216, Disagreements: _tmp_218}
+	return _f5Ret_201
+}
+
+func BuildShadowReportSnapshot(v_st_200 ShadowCounterState) ShadowReportSnapshot {
+	return f5Impl_build_shadow_report_snapshot(0, v_st_200)
+}
+
+// TryBuildShadowReportSnapshot validates bounds before evaluation and converts runtime traps to error.
+func TryBuildShadowReportSnapshot(v_st_200 ShadowCounterState) (ret ShadowReportSnapshot, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if te, ok := r.(F5TrapError); ok {
+				err = te
+				return
+			}
+			panic(r)
+		}
+	}()
+	return BuildShadowReportSnapshot(v_st_200), nil
+}
+
+func f5Impl_spec_shadow_lifecycle_ok(f5Depth int) bool {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	var _f5Ret_220 bool
+	{
+		var _tmp_221 ShadowCounterState
+		_ = _tmp_221
+		_tmp_221 = f5Impl_shadow_init(f5Depth)
+		var v_s0_222 ShadowCounterState = _tmp_221
+		_ = v_s0_222
+		var _tmp_223 ShadowCounterOutcome
+		_ = _tmp_223
+		_tmp_223 = f5Impl_shadow_set(f5Depth, v_s0_222, "attempts", int64(-1))
+		var v_neg_224 ShadowCounterOutcome = _tmp_223
+		_ = v_neg_224
+		var _tmp_225 ShadowCounterOutcome
+		_ = _tmp_225
+		_tmp_225 = f5Impl_shadow_set(f5Depth, v_s0_222, "bogus", int64(1))
+		var v_unk_226 ShadowCounterOutcome = _tmp_225
+		_ = v_unk_226
+		var _tmp_227 ShadowCounterOutcome
+		_ = _tmp_227
+		_tmp_227 = f5Impl_shadow_set(f5Depth, v_s0_222, "attempts", int64(2))
+		var v_o1_228 ShadowCounterOutcome = _tmp_227
+		_ = v_o1_228
+		var _tmp_229 ShadowCounterOutcome
+		_ = _tmp_229
+		var _tmp_230 ShadowCounterState
+		_ = _tmp_230
+		_tmp_230 = v_o1_228.State
+		_tmp_229 = f5Impl_shadow_add(f5Depth, _tmp_230, "attempts", int64(3))
+		var v_o2_231 ShadowCounterOutcome = _tmp_229
+		_ = v_o2_231
+		var _tmp_232 ShadowCounterState
+		_ = _tmp_232
+		var _tmp_233 ShadowCounterState
+		_ = _tmp_233
+		_tmp_233 = v_o2_231.State
+		_tmp_232 = f5Impl_shadow_record(f5Depth, _tmp_233, true)
+		var v_r1_234 ShadowCounterState = _tmp_232
+		_ = v_r1_234
+		var _tmp_235 ShadowCounterState
+		_ = _tmp_235
+		_tmp_235 = f5Impl_shadow_record(f5Depth, v_r1_234, false)
+		var v_r2_236 ShadowCounterState = _tmp_235
+		_ = v_r2_236
+		var _tmp_237 ShadowStatsOut
+		_ = _tmp_237
+		_tmp_237 = f5Impl_shadow_stats(f5Depth, v_r2_236)
+		var v_st_238 ShadowStatsOut = _tmp_237
+		_ = v_st_238
+		var _tmp_239 ShadowReportSnapshot
+		_ = _tmp_239
+		_tmp_239 = f5Impl_build_shadow_report_snapshot(f5Depth, v_r2_236)
+		var v_snap_240 ShadowReportSnapshot = _tmp_239
+		_ = v_snap_240
+		var _tmp_241 bool
+		_ = _tmp_241
+		var _tmp_242 bool
+		_ = _tmp_242
+		var _tmp_243 bool
+		_ = _tmp_243
+		var _tmp_244 bool
+		_ = _tmp_244
+		var _tmp_245 bool
+		_ = _tmp_245
+		var _tmp_246 bool
+		_ = _tmp_246
+		var _tmp_247 bool
+		_ = _tmp_247
+		var _tmp_248 bool
+		_ = _tmp_248
+		var _tmp_249 bool
+		_ = _tmp_249
+		var _tmp_250 bool
+		_ = _tmp_250
+		var _tmp_251 bool
+		_ = _tmp_251
+		var _tmp_252 bool
+		_ = _tmp_252
+		var _tmp_253 bool
+		_ = _tmp_253
+		var _tmp_254 bool
+		_ = _tmp_254
+		var _tmp_255 bool
+		_ = _tmp_255
+		_tmp_255 = v_neg_224.Ok
+		_tmp_254 = !_tmp_255
+		if _tmp_254 {
+			var _tmp_256 bool
+			_ = _tmp_256
+			_tmp_256 = v_unk_226.Ok
+			_tmp_253 = !_tmp_256
+		} else {
+			_tmp_253 = false
+		}
+		if _tmp_253 {
+			_tmp_252 = v_o2_231.Ok
+		} else {
+			_tmp_252 = false
+		}
+		if _tmp_252 {
+			var _tmp_257 int64
+			_ = _tmp_257
+			_tmp_257 = v_o2_231.DetailI64
+			_tmp_251 = f5Eq_55(_tmp_257, int64(5))
+		} else {
+			_tmp_251 = false
+		}
+		if _tmp_251 {
+			var _tmp_258 int64
+			_ = _tmp_258
+			_tmp_258 = v_st_238.Total
+			_tmp_250 = f5Eq_55(_tmp_258, int64(2))
+		} else {
+			_tmp_250 = false
+		}
+		if _tmp_250 {
+			var _tmp_259 int64
+			_ = _tmp_259
+			_tmp_259 = v_st_238.Matches
+			_tmp_249 = f5Eq_55(_tmp_259, int64(1))
+		} else {
+			_tmp_249 = false
+		}
+		if _tmp_249 {
+			var _tmp_260 int64
+			_ = _tmp_260
+			_tmp_260 = v_st_238.Disagreements
+			_tmp_248 = f5Eq_55(_tmp_260, int64(1))
+		} else {
+			_tmp_248 = false
+		}
+		if _tmp_248 {
+			_tmp_247 = v_st_238.DisagreementsMeasured
+		} else {
+			_tmp_247 = false
+		}
+		if _tmp_247 {
+			var _tmp_261 bool
+			_ = _tmp_261
+			var _tmp_262 CounterSlot
+			_ = _tmp_262
+			_tmp_262 = v_snap_240.Disagreements
+			_tmp_261 = _tmp_262.Present
+			var _tmp_263 int64
+			_ = _tmp_263
+			var _tmp_264 CounterSlot
+			_ = _tmp_264
+			_tmp_264 = v_snap_240.Disagreements
+			_tmp_263 = _tmp_264.Val
+			_tmp_246 = f5Impl_shadow_has_disagreements(f5Depth, _tmp_261, _tmp_263)
+		} else {
+			_tmp_246 = false
+		}
+		if _tmp_246 {
+			var _tmp_265 bool
+			_ = _tmp_265
+			var _tmp_266 bool
+			_ = _tmp_266
+			var _tmp_267 CounterSlot
+			_ = _tmp_267
+			_tmp_267 = v_snap_240.Attempts
+			_tmp_266 = _tmp_267.Present
+			var _tmp_268 bool
+			_ = _tmp_268
+			var _tmp_269 CounterSlot
+			_ = _tmp_269
+			_tmp_269 = v_snap_240.ReceiverChanges
+			_tmp_268 = _tmp_269.Present
+			var _tmp_270 bool
+			_ = _tmp_270
+			var _tmp_271 CounterSlot
+			_ = _tmp_271
+			_tmp_271 = v_snap_240.OpenReservations
+			_tmp_270 = _tmp_271.Present
+			var _tmp_272 bool
+			_ = _tmp_272
+			var _tmp_273 CounterSlot
+			_ = _tmp_273
+			_tmp_273 = v_snap_240.Unresolved
+			_tmp_272 = _tmp_273.Present
+			var _tmp_274 bool
+			_ = _tmp_274
+			var _tmp_275 CounterSlot
+			_ = _tmp_275
+			_tmp_275 = v_snap_240.IdleModelCalls
+			_tmp_274 = _tmp_275.Present
+			var _tmp_276 bool
+			_ = _tmp_276
+			var _tmp_277 CounterSlot
+			_ = _tmp_277
+			_tmp_277 = v_snap_240.StaleCommits
+			_tmp_276 = _tmp_277.Present
+			var _tmp_278 bool
+			_ = _tmp_278
+			var _tmp_279 CounterSlot
+			_ = _tmp_279
+			_tmp_279 = v_snap_240.UnauthorizedSends
+			_tmp_278 = _tmp_279.Present
+			var _tmp_280 bool
+			_ = _tmp_280
+			var _tmp_281 CounterSlot
+			_ = _tmp_281
+			_tmp_281 = v_snap_240.CrossScopeReads
+			_tmp_280 = _tmp_281.Present
+			var _tmp_282 bool
+			_ = _tmp_282
+			var _tmp_283 CounterSlot
+			_ = _tmp_283
+			_tmp_283 = v_snap_240.Disagreements
+			_tmp_282 = _tmp_283.Present
+			_tmp_265 = f5Impl_shadow_all_measured(f5Depth, _tmp_266, _tmp_268, _tmp_270, _tmp_272, _tmp_274, _tmp_276, _tmp_278, _tmp_280, _tmp_282)
+			_tmp_245 = !_tmp_265
+		} else {
+			_tmp_245 = false
+		}
+		if _tmp_245 {
+			var _tmp_284 CounterSlot
+			_ = _tmp_284
+			_tmp_284 = v_snap_240.Attempts
+			_tmp_244 = _tmp_284.Present
+		} else {
+			_tmp_244 = false
+		}
+		if _tmp_244 {
+			var _tmp_285 int64
+			_ = _tmp_285
+			var _tmp_286 CounterSlot
+			_ = _tmp_286
+			_tmp_286 = v_snap_240.Attempts
+			_tmp_285 = _tmp_286.Val
+			_tmp_243 = f5Eq_55(_tmp_285, int64(5))
+		} else {
+			_tmp_243 = false
+		}
+		if _tmp_243 {
+			var _tmp_287 bool
+			_ = _tmp_287
+			var _tmp_288 CounterSlot
+			_ = _tmp_288
+			_tmp_288 = v_snap_240.Unresolved
+			_tmp_287 = _tmp_288.Present
+			_tmp_242 = !_tmp_287
+		} else {
+			_tmp_242 = false
+		}
+		if _tmp_242 {
+			var _tmp_289 CounterSlot
+			_ = _tmp_289
+			_tmp_289 = v_snap_240.Disagreements
+			_tmp_241 = _tmp_289.Present
+		} else {
+			_tmp_241 = false
+		}
+		if _tmp_241 {
+			var _tmp_290 int64
+			_ = _tmp_290
+			var _tmp_291 CounterSlot
+			_ = _tmp_291
+			_tmp_291 = v_snap_240.Disagreements
+			_tmp_290 = _tmp_291.Val
+			_f5Ret_220 = f5Eq_55(_tmp_290, int64(1))
+		} else {
+			_f5Ret_220 = false
+		}
+	}
+	return _f5Ret_220
+}
+
+func SpecShadowLifecycleOk() bool {
+	return f5Impl_spec_shadow_lifecycle_ok(0)
+}
+
+// TrySpecShadowLifecycleOk validates bounds before evaluation and converts runtime traps to error.
+func TrySpecShadowLifecycleOk() (ret bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if te, ok := r.(F5TrapError); ok {
+				err = te
+				return
+			}
+			panic(r)
+		}
+	}()
+	return SpecShadowLifecycleOk(), nil
+}
+
+func f5Impl_spec_shadow_all_measured_ok(f5Depth int) bool {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	var _f5Ret_292 bool
+	{
+		var _tmp_293 ShadowCounterState
+		_ = _tmp_293
+		_tmp_293 = f5Impl_shadow_init(f5Depth)
+		var v_s0_294 ShadowCounterState = _tmp_293
+		_ = v_s0_294
+		var _tmp_295 ShadowCounterState
+		_ = _tmp_295
+		var _tmp_296 ShadowCounterOutcome
+		_ = _tmp_296
+		_tmp_296 = f5Impl_shadow_set(f5Depth, v_s0_294, "attempts", int64(0))
+		_tmp_295 = _tmp_296.State
+		var v_s1_297 ShadowCounterState = _tmp_295
+		_ = v_s1_297
+		var _tmp_298 ShadowCounterState
+		_ = _tmp_298
+		var _tmp_299 ShadowCounterOutcome
+		_ = _tmp_299
+		_tmp_299 = f5Impl_shadow_set(f5Depth, v_s1_297, "receiverChanges", int64(0))
+		_tmp_298 = _tmp_299.State
+		var v_s2_300 ShadowCounterState = _tmp_298
+		_ = v_s2_300
+		var _tmp_301 ShadowCounterState
+		_ = _tmp_301
+		var _tmp_302 ShadowCounterOutcome
+		_ = _tmp_302
+		_tmp_302 = f5Impl_shadow_set(f5Depth, v_s2_300, "openReservations", int64(0))
+		_tmp_301 = _tmp_302.State
+		var v_s3_303 ShadowCounterState = _tmp_301
+		_ = v_s3_303
+		var _tmp_304 ShadowCounterState
+		_ = _tmp_304
+		var _tmp_305 ShadowCounterOutcome
+		_ = _tmp_305
+		_tmp_305 = f5Impl_shadow_set(f5Depth, v_s3_303, "unresolved", int64(0))
+		_tmp_304 = _tmp_305.State
+		var v_s4_306 ShadowCounterState = _tmp_304
+		_ = v_s4_306
+		var _tmp_307 ShadowCounterState
+		_ = _tmp_307
+		var _tmp_308 ShadowCounterOutcome
+		_ = _tmp_308
+		_tmp_308 = f5Impl_shadow_set(f5Depth, v_s4_306, "idleModelCalls", int64(0))
+		_tmp_307 = _tmp_308.State
+		var v_s5_309 ShadowCounterState = _tmp_307
+		_ = v_s5_309
+		var _tmp_310 ShadowCounterState
+		_ = _tmp_310
+		var _tmp_311 ShadowCounterOutcome
+		_ = _tmp_311
+		_tmp_311 = f5Impl_shadow_set(f5Depth, v_s5_309, "staleCommits", int64(0))
+		_tmp_310 = _tmp_311.State
+		var v_s6_312 ShadowCounterState = _tmp_310
+		_ = v_s6_312
+		var _tmp_313 ShadowCounterState
+		_ = _tmp_313
+		var _tmp_314 ShadowCounterOutcome
+		_ = _tmp_314
+		_tmp_314 = f5Impl_shadow_set(f5Depth, v_s6_312, "unauthorizedSends", int64(0))
+		_tmp_313 = _tmp_314.State
+		var v_s7_315 ShadowCounterState = _tmp_313
+		_ = v_s7_315
+		var _tmp_316 ShadowCounterState
+		_ = _tmp_316
+		var _tmp_317 ShadowCounterOutcome
+		_ = _tmp_317
+		_tmp_317 = f5Impl_shadow_set(f5Depth, v_s7_315, "crossScopeReads", int64(0))
+		_tmp_316 = _tmp_317.State
+		var v_s8_318 ShadowCounterState = _tmp_316
+		_ = v_s8_318
+		var _tmp_319 ShadowCounterState
+		_ = _tmp_319
+		var _tmp_320 ShadowCounterOutcome
+		_ = _tmp_320
+		_tmp_320 = f5Impl_shadow_set(f5Depth, v_s8_318, "disagreements", int64(0))
+		_tmp_319 = _tmp_320.State
+		var v_s9_321 ShadowCounterState = _tmp_319
+		_ = v_s9_321
+		var _tmp_322 ShadowReportSnapshot
+		_ = _tmp_322
+		_tmp_322 = f5Impl_build_shadow_report_snapshot(f5Depth, v_s9_321)
+		var v_snap_323 ShadowReportSnapshot = _tmp_322
+		_ = v_snap_323
+		var _tmp_324 bool
+		_ = _tmp_324
+		var _tmp_325 bool
+		_ = _tmp_325
+		var _tmp_326 CounterSlot
+		_ = _tmp_326
+		_tmp_326 = v_snap_323.Attempts
+		_tmp_325 = _tmp_326.Present
+		var _tmp_327 bool
+		_ = _tmp_327
+		var _tmp_328 CounterSlot
+		_ = _tmp_328
+		_tmp_328 = v_snap_323.ReceiverChanges
+		_tmp_327 = _tmp_328.Present
+		var _tmp_329 bool
+		_ = _tmp_329
+		var _tmp_330 CounterSlot
+		_ = _tmp_330
+		_tmp_330 = v_snap_323.OpenReservations
+		_tmp_329 = _tmp_330.Present
+		var _tmp_331 bool
+		_ = _tmp_331
+		var _tmp_332 CounterSlot
+		_ = _tmp_332
+		_tmp_332 = v_snap_323.Unresolved
+		_tmp_331 = _tmp_332.Present
+		var _tmp_333 bool
+		_ = _tmp_333
+		var _tmp_334 CounterSlot
+		_ = _tmp_334
+		_tmp_334 = v_snap_323.IdleModelCalls
+		_tmp_333 = _tmp_334.Present
+		var _tmp_335 bool
+		_ = _tmp_335
+		var _tmp_336 CounterSlot
+		_ = _tmp_336
+		_tmp_336 = v_snap_323.StaleCommits
+		_tmp_335 = _tmp_336.Present
+		var _tmp_337 bool
+		_ = _tmp_337
+		var _tmp_338 CounterSlot
+		_ = _tmp_338
+		_tmp_338 = v_snap_323.UnauthorizedSends
+		_tmp_337 = _tmp_338.Present
+		var _tmp_339 bool
+		_ = _tmp_339
+		var _tmp_340 CounterSlot
+		_ = _tmp_340
+		_tmp_340 = v_snap_323.CrossScopeReads
+		_tmp_339 = _tmp_340.Present
+		var _tmp_341 bool
+		_ = _tmp_341
+		var _tmp_342 CounterSlot
+		_ = _tmp_342
+		_tmp_342 = v_snap_323.Disagreements
+		_tmp_341 = _tmp_342.Present
+		_tmp_324 = f5Impl_shadow_all_measured(f5Depth, _tmp_325, _tmp_327, _tmp_329, _tmp_331, _tmp_333, _tmp_335, _tmp_337, _tmp_339, _tmp_341)
+		if _tmp_324 {
+			var _tmp_343 bool
+			_ = _tmp_343
+			var _tmp_344 bool
+			_ = _tmp_344
+			var _tmp_345 CounterSlot
+			_ = _tmp_345
+			_tmp_345 = v_snap_323.Disagreements
+			_tmp_344 = _tmp_345.Present
+			var _tmp_346 int64
+			_ = _tmp_346
+			var _tmp_347 CounterSlot
+			_ = _tmp_347
+			_tmp_347 = v_snap_323.Disagreements
+			_tmp_346 = _tmp_347.Val
+			_tmp_343 = f5Impl_shadow_has_disagreements(f5Depth, _tmp_344, _tmp_346)
+			_f5Ret_292 = !_tmp_343
+		} else {
+			_f5Ret_292 = false
+		}
+	}
+	return _f5Ret_292
+}
+
+func SpecShadowAllMeasuredOk() bool {
+	return f5Impl_spec_shadow_all_measured_ok(0)
+}
+
+// TrySpecShadowAllMeasuredOk validates bounds before evaluation and converts runtime traps to error.
+func TrySpecShadowAllMeasuredOk() (ret bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if te, ok := r.(F5TrapError); ok {
+				err = te
+				return
+			}
+			panic(r)
+		}
+	}()
+	return SpecShadowAllMeasuredOk(), nil
 }

@@ -2,7 +2,11 @@
 // Limits belong to the caller. Neither a clock nor a session is shared across tasks.
 package taskpoll
 
-import "time"
+import (
+	"time"
+
+	"github.com/WillBeebe/mater/taskpoll/internal/faripoll"
+)
 
 type Progress struct {
 	Streaming    bool
@@ -18,8 +22,8 @@ func (p Progress) Live() bool {
 		in.Streaming = []uint16{1}
 	}
 	if p.FirstTokenAt != "" {
-		if len(p.FirstTokenAt) <= 2048 && isPrintableASCIIPoll(p.FirstTokenAt) {
-			in.FirstTokenAt = p.FirstTokenAt
+		if norm, err := faripoll.TryNormalizeFirstTokenAt(p.FirstTokenAt); err == nil {
+			in.FirstTokenAt = norm
 		} else {
 			in.FirstTokenAt = "nonempty"
 		}
@@ -28,23 +32,14 @@ func (p Progress) Live() bool {
 	return err == nil && res == "yes"
 }
 
-func isPrintableASCIIPoll(s string) bool {
-	for i := range len(s) {
-		if s[i] < 0x20 || s[i] > 0x7e {
-			return false
-		}
-	}
-	return true
-}
-
 type Limits struct {
 	SilentMax time.Duration
 	LiveMax   time.Duration
 }
 
 func (l Limits) Cap(p Progress) time.Duration {
-	if p.Live() {
-		return l.LiveMax
+	if ns, err := faripoll.TryLimitCapNs(p.Live(), int64(l.SilentMax), int64(l.LiveMax)); err == nil {
+		return time.Duration(ns)
 	}
 	return l.SilentMax
 }
@@ -58,15 +53,17 @@ type Clock struct {
 }
 
 func (c *Clock) Observe(now time.Time, p Progress) {
-	if c.Start.IsZero() {
+	act, err := faripoll.TryObserveClockActions(c.Start.IsZero(), p.Active.After(c.LastActive), p.Live())
+	if err != nil {
+		return
+	}
+	if act.SetStart {
 		c.Start = now
-		c.LastProgress = now
 	}
-	if p.Active.After(c.LastActive) {
+	if act.SetLastActive {
 		c.LastActive = p.Active
-		c.LastProgress = now
 	}
-	if p.Live() {
+	if act.SetLastProgress {
 		c.LastProgress = now
 	}
 }
@@ -74,18 +71,10 @@ func (c *Clock) Observe(now time.Time, p Progress) {
 // TimedOut enforces the hard limit even while tokens stream. Set LiveMax
 // to the host's outer timebox when first-token evidence suppresses silence.
 func (c Clock) TimedOut(now time.Time, p Progress, l Limits) bool {
-	if c.Start.IsZero() || now.Before(c.Start) {
-		return false
-	}
-	if !now.Before(c.Start.Add(l.LiveMax)) {
-		return true
-	}
-	if p.Live() {
-		return false
-	}
-	since := c.LastProgress
-	if since.IsZero() {
-		since = c.Start
-	}
-	return !now.Before(since.Add(l.SilentMax))
+	to, err := faripoll.TryClockTimedOut(
+		!c.Start.IsZero(), now.Before(c.Start), !c.LastProgress.IsZero(),
+		int64(now.Sub(c.Start)), int64(now.Sub(c.LastProgress)),
+		p.Live(), int64(l.SilentMax), int64(l.LiveMax),
+	)
+	return err == nil && to
 }

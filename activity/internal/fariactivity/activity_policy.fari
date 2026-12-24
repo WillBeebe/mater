@@ -1,0 +1,31 @@
+fari 5
+
+export application activity_policy
+
+profile
+    name "mater_activity_policy"
+    max_loop_steps 4096
+    max_alloc_bytes 1048576
+    max_call_depth 16
+end
+
+export pure fn validate_loop_config(has_pending: Bool, every_ns: Int64, has_handler: Bool) -> Bool
+    has_pending && every_ns > 0i64 && has_handler
+end
+
+export pure fn should_rearm_custom_clock(cause: UInt8, has_custom_clock: Bool) -> Bool
+    cause == 1u8 && has_custom_clock
+end
+
+export pure fn spec_loop_config_matches(every_ns: Int64) -> Bool
+    validate_loop_config(true, every_ns, true) == (every_ns > 0i64)
+end
+
+export pure fn spec_activity_checks_ok() -> Bool
+    let c_ok: Bool = validate_loop_config(true, 10i64, true)
+    let c_bad_pending: Bool = !validate_loop_config(false, 10i64, true)
+    let c_bad_every: Bool = !validate_loop_config(true, 0i64, true)
+    let c_bad_handle: Bool = !validate_loop_config(true, 10i64, false)
+    let r1: Bool = should_rearm_custom_clock(1u8, true) && !should_rearm_custom_clock(0u8, true) && !should_rearm_custom_clock(1u8, false)
+    c_ok && c_bad_pending && c_bad_every && c_bad_handle && r1
+end

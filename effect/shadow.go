@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/WillBeebe/mater/effect/internal/farieffect"
 )
 
 const (
@@ -59,20 +61,22 @@ type ShadowReport struct {
 // AllMeasured reports whether every aggregate counter in r has been measured
 // (non-nil). Per INTEGRATION.md, an unavailable counter cannot pass a gate.
 func (r ShadowReport) AllMeasured() bool {
-	return r.Attempts != nil &&
-		r.ReceiverChanges != nil &&
-		r.OpenReservations != nil &&
-		r.Unresolved != nil &&
-		r.IdleModelCalls != nil &&
-		r.StaleCommits != nil &&
-		r.UnauthorizedSends != nil &&
-		r.CrossScopeReads != nil &&
-		r.Disagreements != nil
+	ok, err := farieffect.TryShadowAllMeasured(
+		r.Attempts != nil, r.ReceiverChanges != nil, r.OpenReservations != nil,
+		r.Unresolved != nil, r.IdleModelCalls != nil, r.StaleCommits != nil,
+		r.UnauthorizedSends != nil, r.CrossScopeReads != nil, r.Disagreements != nil,
+	)
+	return err == nil && ok
 }
 
 // HasDisagreements reports whether Disagreements was measured and exceeds zero.
 func (r ShadowReport) HasDisagreements() bool {
-	return r.Disagreements != nil && *r.Disagreements > 0
+	var val int64
+	if r.Disagreements != nil {
+		val = *r.Disagreements
+	}
+	ok, err := farieffect.TryShadowHasDisagreements(r.Disagreements != nil, val)
+	return err == nil && ok
 }
 
 // ShadowStats summarizes in-memory Compare / CompareRecovery observations
@@ -92,9 +96,7 @@ type ShadowRecorder struct {
 	contract    string
 	mode        string
 	caseName    string
-	report      ShadowReport
-	total       int64
-	matches     int64
+	state       farieffect.ShadowCounterState
 	comparisons []Comparison
 }
 
@@ -111,71 +113,50 @@ func NewShadowRecorderWithMode(mode, caseName string) *ShadowRecorder {
 	if m == "" {
 		m = ShadowModeDefault
 	}
+	st, _ := farieffect.TryShadowInit()
 	return &ShadowRecorder{
 		contract: ShadowContractVersion,
 		mode:     m,
 		caseName: strings.TrimSpace(caseName),
+		state:    st,
 	}
 }
 
-func (r *ShadowRecorder) counterSlotLocked(counter ShadowCounter) (**int64, error) {
-	switch counter {
-	case CounterAttempts:
-		return &r.report.Attempts, nil
-	case CounterReceiverChanges:
-		return &r.report.ReceiverChanges, nil
-	case CounterOpenReservations:
-		return &r.report.OpenReservations, nil
-	case CounterUnresolved:
-		return &r.report.Unresolved, nil
-	case CounterIdleModelCalls:
-		return &r.report.IdleModelCalls, nil
-	case CounterStaleCommits:
-		return &r.report.StaleCommits, nil
-	case CounterUnauthorizedSends:
-		return &r.report.UnauthorizedSends, nil
-	case CounterCrossScopeReads:
-		return &r.report.CrossScopeReads, nil
-	case CounterDisagreements:
-		return &r.report.Disagreements, nil
-	default:
-		return nil, fmt.Errorf("%w: %q", ErrUnknownCounter, counter)
+func mapShadowOutcomeErr(counter ShadowCounter, op string, val int64, out farieffect.ShadowCounterOutcome, err error) error {
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnknownCounter, err)
 	}
+	if out.Ok {
+		return nil
+	}
+	if out.Code == "negative_count" {
+		return fmt.Errorf("%w: %s%s%d", ErrNegativeCount, counter, op, val)
+	}
+	return fmt.Errorf("%w: %q", ErrUnknownCounter, counter)
 }
 
 // Set marks counter as measured and assigns it to value (>= 0).
 func (r *ShadowRecorder) Set(counter ShadowCounter, value int64) error {
-	if value < 0 {
-		return fmt.Errorf("%w: %s=%d", ErrNegativeCount, counter, value)
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	slot, err := r.counterSlotLocked(counter)
-	if err != nil {
-		return err
-	}
-	v := value
-	*slot = &v
-	return nil
+	return r.mutateCounter(counter, "=", value, func() (farieffect.ShadowCounterOutcome, error) {
+		return farieffect.TryShadowSet(r.state, string(counter), value)
+	})
 }
 
 // Add marks counter as measured (initializing nil to 0) and adds delta (>= 0).
 func (r *ShadowRecorder) Add(counter ShadowCounter, delta int64) error {
-	if delta < 0 {
-		return fmt.Errorf("%w: %s+=%d", ErrNegativeCount, counter, delta)
-	}
+	return r.mutateCounter(counter, "+=", delta, func() (farieffect.ShadowCounterOutcome, error) {
+		return farieffect.TryShadowAdd(r.state, string(counter), delta)
+	})
+}
+
+func (r *ShadowRecorder) mutateCounter(counter ShadowCounter, op string, val int64, fn func() (farieffect.ShadowCounterOutcome, error)) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	slot, err := r.counterSlotLocked(counter)
-	if err != nil {
-		return err
+	out, err := fn()
+	if merr := mapShadowOutcomeErr(counter, op, val, out, err); merr != nil {
+		return merr
 	}
-	if *slot == nil {
-		v := delta
-		*slot = &v
-		return nil
-	}
-	**slot += delta
+	r.state = out.State
 	return nil
 }
 
@@ -184,15 +165,8 @@ func (r *ShadowRecorder) Add(counter ShadowCounter, delta int64) error {
 func (r *ShadowRecorder) Record(c Comparison) Comparison {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.report.Disagreements == nil {
-		var zero int64
-		r.report.Disagreements = &zero
-	}
-	r.total++
-	if c.Match {
-		r.matches++
-	} else {
-		*r.report.Disagreements++
+	if next, err := farieffect.TryShadowRecord(r.state, c.Match); err == nil {
+		r.state = next
 	}
 	r.comparisons = append(r.comparisons, c)
 	return c
@@ -213,17 +187,11 @@ func (r *ShadowRecorder) CompareRecovery(host Disposition, lookup Lookup, replay
 func (r *ShadowRecorder) Stats() ShadowStats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var dis int64
-	measured := r.report.Disagreements != nil
-	if measured {
-		dis = *r.report.Disagreements
+	st, err := farieffect.TryShadowStats(r.state)
+	if err != nil {
+		return ShadowStats{}
 	}
-	return ShadowStats{
-		Total:                 r.total,
-		Matches:               r.matches,
-		Disagreements:         dis,
-		DisagreementsMeasured: measured,
-	}
+	return ShadowStats{Total: st.Total, Matches: st.Matches, Disagreements: st.Disagreements, DisagreementsMeasured: st.DisagreementsMeasured}
 }
 
 // Comparisons returns a defensive copy of all recorded comparisons.
@@ -233,11 +201,11 @@ func (r *ShadowRecorder) Comparisons() []Comparison {
 	return slices.Clone(r.comparisons)
 }
 
-func cloneInt64Ptr(p *int64) *int64 {
-	if p == nil {
+func slotPtr(s farieffect.CounterSlot) *int64 {
+	if !s.Present {
 		return nil
 	}
-	v := *p
+	v := s.Val
 	return &v
 }
 
@@ -245,27 +213,22 @@ func cloneInt64Ptr(p *int64) *int64 {
 func (r *ShadowRecorder) Report() ShadowReport {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	contract := r.contract
-	if contract == "" {
-		contract = ShadowContractVersion
+	snap, err := farieffect.TryBuildShadowReportSnapshot(r.state)
+	if err != nil {
+		return ShadowReport{Contract: ShadowContractVersion, Mode: ShadowModeDefault, Case: r.caseName}
 	}
-	mode := r.mode
+	contract, mode := r.contract, r.mode
+	if contract == "" {
+		contract = snap.DefaultContract
+	}
 	if mode == "" {
-		mode = ShadowModeDefault
+		mode = snap.DefaultMode
 	}
 	return ShadowReport{
-		Contract:          contract,
-		Mode:              mode,
-		Case:              r.caseName,
-		Attempts:          cloneInt64Ptr(r.report.Attempts),
-		ReceiverChanges:   cloneInt64Ptr(r.report.ReceiverChanges),
-		OpenReservations:  cloneInt64Ptr(r.report.OpenReservations),
-		Unresolved:        cloneInt64Ptr(r.report.Unresolved),
-		IdleModelCalls:    cloneInt64Ptr(r.report.IdleModelCalls),
-		StaleCommits:      cloneInt64Ptr(r.report.StaleCommits),
-		UnauthorizedSends: cloneInt64Ptr(r.report.UnauthorizedSends),
-		CrossScopeReads:   cloneInt64Ptr(r.report.CrossScopeReads),
-		Disagreements:     cloneInt64Ptr(r.report.Disagreements),
+		Contract: contract, Mode: mode, Case: r.caseName,
+		Attempts: slotPtr(snap.Attempts), ReceiverChanges: slotPtr(snap.ReceiverChanges), OpenReservations: slotPtr(snap.OpenReservations),
+		Unresolved: slotPtr(snap.Unresolved), IdleModelCalls: slotPtr(snap.IdleModelCalls), StaleCommits: slotPtr(snap.StaleCommits),
+		UnauthorizedSends: slotPtr(snap.UnauthorizedSends), CrossScopeReads: slotPtr(snap.CrossScopeReads), Disagreements: slotPtr(snap.Disagreements),
 	}
 }
 

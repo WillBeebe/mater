@@ -1,0 +1,309 @@
+fari 5
+
+export application mater_runtime
+
+profile
+    name "mater_runtime"
+    max_loop_steps 4096
+    max_alloc_bytes 1048576
+    max_call_depth 16
+end
+
+export record ScopeInput
+    has_tenant: Bool
+    has_application: Bool
+    has_subject: Bool
+    kind: UInt8
+end
+
+export record LimitsInput
+    max_items: Int64
+    max_bytes: Int64
+    pass_timeout_ns: Int64
+    reconcile_ns: Int64
+    yield_ns: Int64
+    stale_retries: Int64
+end
+
+export record PassGuardInput
+    owner_matches: Bool
+    has_trigger: Bool
+    has_version: Bool
+    items: Int64
+    max_items: Int64
+    bytes: Int64
+    max_bytes: Int64
+end
+
+export record PassFollowup
+    should_sleep: Bool
+    next_stales: Int64
+    sleep_ns: Int64
+end
+
+export record RunnerConfigVerdict
+    ok: Bool
+    code: Utf8<0, 64>
+    message: Utf8<0, 256>
+end
+
+export record RecoverOutcome
+    action: Utf8<0, 32>
+    needs_release: Bool
+    drain_state: Bool
+    message: Utf8<0, 64>
+end
+
+export record NextOutcome
+    action: Utf8<0, 32>
+    message: Utf8<0, 64>
+end
+
+export record CommitOutcome
+    ok: Bool
+    code: Utf8<0, 32>
+    message: Utf8<0, 64>
+end
+
+export pure fn kind_name(k: UInt8) -> Utf8<0, 32>
+    if k == 1u8 then
+        "projection"
+    else
+        if k == 2u8 then
+            "obligation"
+        else
+            "unknown"
+        end
+    end
+end
+
+pure fn is_valid_kind(k: UInt8) -> Bool
+    k == 1u8 || k == 2u8
+end
+
+export pure fn validate_scope(s: ScopeInput) -> Bool
+    s.has_tenant && s.has_application && s.has_subject && is_valid_kind(s.kind)
+end
+
+export pure fn validate_limits(l: LimitsInput) -> Bool
+    let pos_sizes: Bool = l.max_items > 0i64 && l.max_bytes > 0i64
+    let pos_times: Bool = l.pass_timeout_ns > 0i64 && l.reconcile_ns > 0i64 && l.yield_ns > 0i64
+    pos_sizes && pos_times && l.stale_retries >= 0i64
+end
+
+export pure fn validate_runner_init(s: ScopeInput, has_host: Bool, has_decide: Bool, l: LimitsInput) -> RunnerConfigVerdict
+    if !validate_scope(s) then
+        RunnerConfigVerdict { ok: false, code: "invalid_scope", message: "mater: invalid scope" }
+    else
+        if !has_host || !has_decide || !validate_limits(l) then
+            RunnerConfigVerdict { ok: false, code: "invalid_config", message: "mater: missing host, reducer or explicit limits" }
+        else
+            RunnerConfigVerdict { ok: true, code: "ok", message: "" }
+        end
+    end
+end
+
+export pure fn lifecycle_state_name(state: UInt8) -> Utf8<0, 32>
+    if state == 0u8 then
+        "idle"
+    else
+        if state == 1u8 then
+            "recovering"
+        else
+            if state == 2u8 then
+                "ready"
+            else
+                if state == 3u8 then
+                    "draining"
+                else
+                    if state == 4u8 then
+                        "stopped"
+                    else
+                        "unknown"
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn seq_contains_u8(xs: Seq<UInt8, 0, 16>, target: UInt8) -> Bool
+    fold xs init false max_steps 16 |found, v|
+        if found then
+            fold_break(true)
+        else
+            if v == target then fold_break(true) else fold_continue(false) end
+        end
+    end
+end
+
+export pure fn can_transition_state(cur: UInt8, next: UInt8, allowed_from: Seq<UInt8, 0, 16>) -> Bool
+    if cur == next || cur == 4u8 || next > 4u8 then
+        false
+    else
+        if allowed_from.len() > 0u64 && !seq_contains_u8(allowed_from, cur) then
+            false
+        else
+            true
+        end
+    end
+end
+
+pure fn validate_pass_snapshot(g: PassGuardInput) -> Bool
+    let ids_ok: Bool = g.owner_matches && g.has_trigger && g.has_version
+    let items_ok: Bool = g.items >= 1i64 && g.items <= g.max_items
+    let bytes_ok: Bool = g.bytes >= 0i64 && g.bytes <= g.max_bytes
+    ids_ok && items_ok && bytes_ok
+end
+
+pure fn is_valid_commit_status(status: UInt8) -> Bool
+    status == 1u8 || status == 2u8 || status == 3u8
+end
+
+export pure fn eval_recover_outcome(has_err: Bool, epoch: UInt64, deadline_exceeded: Bool, wake_canceled: Bool) -> RecoverOutcome
+    if has_err then
+        RecoverOutcome { action: "recover_err", needs_release: false, drain_state: false, message: "mater: recover" }
+    else
+        if epoch == 0u64 then
+            RecoverOutcome { action: "zero_epoch", needs_release: false, drain_state: false, message: "mater: invalid owner epoch" }
+        else
+            if deadline_exceeded then
+                RecoverOutcome { action: "late_deadline", needs_release: true, drain_state: false, message: "mater: late recovery" }
+            else
+                if wake_canceled then
+                    RecoverOutcome { action: "wake_canceled", needs_release: true, drain_state: true, message: "" }
+                else
+                    RecoverOutcome { action: "ready", needs_release: true, drain_state: false, message: "" }
+                end
+            end
+        end
+    end
+end
+
+export pure fn classify_loop_exit(has_pass_err: Bool, is_ctx_canceled: Bool) -> Utf8<0, 32>
+    if has_pass_err then
+        "pass_err"
+    else
+        if is_ctx_canceled then "ctx_err" else "loop_err" end
+    end
+end
+
+export pure fn eval_next_outcome(has_err: Bool, ctx_canceled: Bool, ready: Bool, guard: PassGuardInput) -> NextOutcome
+    if has_err then
+        NextOutcome { action: "next_err", message: "mater: next" }
+    else
+        if ctx_canceled then
+            NextOutcome { action: "ctx_err", message: "" }
+        else
+            if !ready then
+                NextOutcome { action: "idle", message: "" }
+            else
+                if !validate_pass_snapshot(guard) then
+                    NextOutcome { action: "bad_snapshot", message: "mater: invalid snapshot guard or batch size" }
+                else
+                    NextOutcome { action: "ok", message: "" }
+                end
+            end
+        end
+    end
+end
+
+export pure fn eval_commit_outcome(has_err: Bool, status: UInt8) -> CommitOutcome
+    if has_err then
+        CommitOutcome { ok: false, code: "commit_err", message: "mater: commit" }
+    else
+        if !is_valid_commit_status(status) then
+            CommitOutcome { ok: false, code: "unknown_status", message: "mater: unknown commit outcome" }
+        else
+            CommitOutcome { ok: true, code: "ok", message: "" }
+        end
+    end
+end
+
+export pure fn eval_pass_followup(status: UInt8, more: Bool, stales: Int64, stale_retries: Int64, yield_ns: Int64, reconcile_ns: Int64) -> PassFollowup
+    if status == 3u8 then
+        let bumped: Int64 = stales + 1i64
+        if bumped > stale_retries then
+            let pause: Int64 = if yield_ns > reconcile_ns then yield_ns else reconcile_ns end
+            PassFollowup { should_sleep: true, next_stales: 0i64, sleep_ns: pause }
+        else
+            PassFollowup { should_sleep: true, next_stales: bumped, sleep_ns: yield_ns }
+        end
+    else
+        if !more then
+            PassFollowup { should_sleep: false, next_stales: 0i64, sleep_ns: 0i64 }
+        else
+            PassFollowup { should_sleep: true, next_stales: 0i64, sleep_ns: yield_ns }
+        end
+    end
+end
+
+export pure fn spec_scope_valid(kind: Int64) -> Bool
+    validate_scope(ScopeInput { has_tenant: true, has_application: true, has_subject: true, kind: kind as UInt8 })
+end
+
+export pure fn spec_limits_valid(stale_retries: Int64, max_items: Int64) -> Bool
+    validate_limits(LimitsInput {
+        max_items: max_items,
+        max_bytes: 1024i64,
+        pass_timeout_ns: 1000i64,
+        reconcile_ns: 5000i64,
+        yield_ns: 100i64,
+        stale_retries: stale_retries,
+    })
+end
+
+export pure fn spec_kind_name_is(k: Int64, want: Utf8<0, 32>) -> Bool
+    str_eq(kind_name(k as UInt8), want)
+end
+
+export pure fn spec_state_name_is(state: Int64, want: Utf8<0, 32>) -> Bool
+    str_eq(lifecycle_state_name(state as UInt8), want)
+end
+
+export pure fn spec_transition_ok(cur: Int64, next: Int64, restrict_idle_only: Bool) -> Bool
+    let allowed: Seq<UInt8, 0, 16> = if restrict_idle_only then [0u8] else [0u8, 1u8, 2u8, 3u8] end
+    can_transition_state(cur as UInt8, next as UInt8, allowed)
+end
+
+export pure fn spec_pass_followup_stale_matches(stales: Int64) -> Bool
+    let got: Int64 = eval_pass_followup(3u8, false, stales, 2i64, 100i64, 1000i64).sleep_ns
+    let want: Int64 = if (stales + 1i64) > 2i64 then 1000i64 else 100i64 end
+    got == want
+end
+
+export pure fn spec_pass_followup_sleep(status: Int64, more: Bool) -> Bool
+    eval_pass_followup(status as UInt8, more, 0i64, 2i64, 100i64, 1000i64).should_sleep
+end
+
+export pure fn spec_commit_valid(status: Int64) -> Bool
+    is_valid_commit_status(status as UInt8)
+end
+
+export pure fn spec_init_valid(tenant: Utf8<0, 64>, has_host: Bool) -> Bool
+    validate_runner_init(
+        ScopeInput { has_tenant: !str_eq(tenant, ""), has_application: true, has_subject: true, kind: 1u8 },
+        has_host,
+        true,
+        LimitsInput { max_items: 1i64, max_bytes: 1i64, pass_timeout_ns: 1i64, reconcile_ns: 1i64, yield_ns: 1i64, stale_retries: 0i64 },
+    ).ok
+end
+
+export pure fn spec_pass_snapshot_ok(items: Int64, bytes: Int64) -> Bool
+    let g: PassGuardInput = PassGuardInput {
+        owner_matches: true,
+        has_trigger: true,
+        has_version: true,
+        items: items,
+        max_items: 10i64,
+        bytes: bytes,
+        max_bytes: 2048i64,
+    }
+    let nx: NextOutcome = eval_next_outcome(false, false, true, g)
+    let r_ok: RecoverOutcome = eval_recover_outcome(false, 1u64, false, false)
+    let r_zero: RecoverOutcome = eval_recover_outcome(false, 0u64, false, false)
+    let c_ok: CommitOutcome = eval_commit_outcome(false, 1u8)
+    let c_bad: CommitOutcome = eval_commit_outcome(false, 9u8)
+    let l_exit: Utf8<0, 32> = classify_loop_exit(false, true)
+    str_eq(nx.action, "ok") && str_eq(r_ok.action, "ready") && str_eq(r_zero.action, "zero_epoch") && c_ok.ok && !c_bad.ok && str_eq(l_exit, "ctx_err")
+end

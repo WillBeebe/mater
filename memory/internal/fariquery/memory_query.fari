@@ -1,0 +1,474 @@
+fari 5
+
+export application memory_query
+
+profile
+    name "mater_memory_query"
+    max_loop_steps 131072
+    max_alloc_bytes 33554432
+    max_call_depth 24
+end
+
+export record AudienceInput
+    tenant: Utf8<0, 64>
+    subject: Utf8<0, 64>
+    principal: Utf8<0, 64>
+    conversation: Utf8<0, 64>
+    purpose: Utf8<0, 64>
+    task: Utf8<0, 64>
+end
+
+export record RevocationInput
+    tenant: Utf8<0, 64>
+    subject: Utf8<0, 64>
+    principal: Utf8<0, 64>
+    conversation: Utf8<0, 64>
+    purpose: Utf8<0, 64>
+    source_id: Utf8<0, 64>
+    record_key: Utf8<0, 64>
+    evidence_id: Utf8<0, 64>
+    access_label: Utf8<0, 64>
+end
+
+export record ReceiptInput
+    receipt_ref: Utf8<0, 64>
+    receipt_for: Utf8<0, 64>
+    task: Utf8<0, 64>
+    purpose: Utf8<0, 64>
+end
+
+export record StaticReadMetaOut
+    status: Utf8<0, 32>
+    eff_page_size: Int64
+end
+
+export record StaticRecordMeta
+    orig_idx: Int64
+    seq: UInt64
+    in_open_set: Bool
+end
+
+export record PageWindowOut
+    start_idx: Int64
+    end_idx: Int64
+    next_offset: Int64
+    has_more: Bool
+end
+
+export record RevFilterEvInput
+    orig_idx: Int64
+    id: Utf8<0, 64>
+    tenant: Utf8<0, 64>
+    subject: Utf8<0, 64>
+    principal: Utf8<0, 64>
+    conversation: Utf8<0, 64>
+    purpose: Utf8<0, 64>
+    source_id: Utf8<0, 64>
+    record_key: Utf8<0, 64>
+    access_labels: Seq<Utf8<0, 64>, 0, 128>
+end
+
+export record EvRevChunkOut
+    changed: Bool
+    kept_indices: Seq<Int64, 0, 256>
+    revoked_indices: Seq<Int64, 0, 256>
+end
+
+export record RelEvFlag
+    orig_idx: Int64
+    revoked: Bool
+end
+
+export record WakeHeaderVerdict
+    ok: Bool
+    error_kind: Utf8<0, 32>
+    error_msg: Utf8<0, 128>
+end
+
+export record WakeEvClassifyInput
+    ev: RevFilterEvInput
+    task: Utf8<0, 64>
+    has_claim_ref: Bool
+    verdict: Utf8<0, 64>
+    veto: Bool
+    veto_msg_hash: Utf8<0, 64>
+    question_hash: Utf8<0, 64>
+end
+
+export record WakeDedupState
+    veto_set: Set<Utf8<0, 64>, 256>
+    veto_overflow: Bool
+    q_set: Set<Utf8<0, 64>, 256>
+    q_overflow: Bool
+end
+
+export record WakeChunkOut
+    claim_indices: Seq<Int64, 0, 256>
+    disagreement_indices: Seq<Int64, 0, 256>
+    excerpt_indices: Seq<Int64, 0, 256>
+    veto_indices: Seq<Int64, 0, 256>
+    question_indices: Seq<Int64, 0, 256>
+    dedup: WakeDedupState
+end
+
+export record ClaimChainStepInput
+    claim_ref: Utf8<0, 64>
+    supersedes: Utf8<0, 64>
+    has_author: Bool
+    build: Int64
+    dup_seen: Bool
+end
+
+export record ClaimChainChunkOut
+    ok: Bool
+    error_msg: Utf8<0, 128>
+    last_claim: Utf8<0, 64>
+end
+
+export record WakeReceiptsOut
+    acceptance_status: Utf8<0, 32>
+    review_status: Utf8<0, 32>
+end
+
+pure fn seq_append_i64_256(xs: Seq<Int64, 0, 256>, x: Int64) -> Seq<Int64, 0, 256>
+    let r: Result<Seq<Int64, 0, 256>, Unit> = xs.append(x)
+    match r
+        Ok(v) -> v
+        Err(_) -> xs
+    end
+end
+
+pure fn set_add_64_256(s: Set<Utf8<0, 64>, 256>, x: Utf8<0, 64>) -> (Bool, Set<Utf8<0, 64>, 256>)
+    let r: Result<Set<Utf8<0, 64>, 256>, Unit> = s.add(x)
+    match r
+        Ok(v) -> (true, v)
+        Err(_) -> (false, s)
+    end
+end
+
+export pure fn eval_static_read_meta(
+    has_err: Bool,
+    missing: Bool,
+    inaccessible: Bool,
+    page_size: Int64,
+    default_page_size: Int64
+) -> StaticReadMetaOut
+    let eff: Int64 = if page_size <= 0i64 then default_page_size else page_size end
+    if has_err then
+        StaticReadMetaOut { status: "error", eff_page_size: eff }
+    else
+        if missing then
+            StaticReadMetaOut { status: "missing", eff_page_size: eff }
+        else
+            if inaccessible then
+                StaticReadMetaOut { status: "inaccessible", eff_page_size: eff }
+            else
+                StaticReadMetaOut { status: "ok", eff_page_size: eff }
+            end
+        end
+    end
+end
+
+export pure fn filter_static_records_chunk(
+    records: Seq<StaticRecordMeta, 0, 256>,
+    high_water: UInt64,
+    cursor_match: Bool
+) -> Seq<Int64, 0, 256>
+    let out0: Seq<Int64, 0, 256> = []
+    fold records init out0 max_steps 256 |acc, r|
+        if high_water == 0u64 || r.seq > high_water || (cursor_match && r.in_open_set) then
+            fold_continue(seq_append_i64_256(acc, r.orig_idx))
+        else
+            fold_continue(acc)
+        end
+    end
+end
+
+export pure fn compare_static_record(a_seq: UInt64, b_seq: UInt64, c_record_key: Int8) -> Int8
+    if a_seq < b_seq then
+        -1i8
+    else
+        if a_seq > b_seq then 1i8 else c_record_key end
+    end
+end
+
+export pure fn compute_page_window(total: Int64, offset: Int64, eff_page_size: Int64) -> PageWindowOut
+    if offset >= total then
+        PageWindowOut { start_idx: total, end_idx: total, next_offset: total, has_more: false }
+    else
+        let start: Int64 = if offset < 0i64 then 0i64 else offset end
+        let raw_end: Int64 = start + eff_page_size
+        let end_idx: Int64 = if raw_end > total then total else raw_end end
+        PageWindowOut { start_idx: start, end_idx: end_idx, next_offset: end_idx, has_more: end_idx < total }
+    end
+end
+
+pure fn seq_contains_64_128(xs: Seq<Utf8<0, 64>, 0, 128>, target: Utf8<0, 64>) -> Bool
+    fold xs init false max_steps 128 |found, item|
+        if found then fold_break(true) else if str_eq(item, target) then fold_break(true) else fold_continue(false) end end
+    end
+end
+
+pure fn scope_matches_rev(tenant: Utf8<0, 64>, subject: Utf8<0, 64>, principal: Utf8<0, 64>, conversation: Utf8<0, 64>, purpose: Utf8<0, 64>, r: RevocationInput) -> Bool
+    let id_ok: Bool = str_eq(r.tenant, tenant) && str_eq(r.subject, subject)
+    let p_ok: Bool = str_eq(r.principal, "") || str_eq(r.principal, principal)
+    let c_ok: Bool = str_eq(r.conversation, "") || str_eq(r.conversation, conversation)
+    let purp_ok: Bool = str_eq(r.purpose, "") || str_eq(purpose, "") || str_eq(r.purpose, purpose)
+    id_ok && p_ok && c_ok && purp_ok
+end
+
+pure fn rev_ev_matches_revocations(ev: RevFilterEvInput, revs: Seq<RevocationInput, 0, 256>) -> Bool
+    fold revs init false max_steps 256 |matched, r|
+        if matched then
+            fold_break(true)
+        else
+            if !scope_matches_rev(ev.tenant, ev.subject, ev.principal, ev.conversation, ev.purpose, r) then
+                fold_continue(false)
+            else
+                let s_ok: Bool = str_eq(r.source_id, "") || str_eq(r.source_id, ev.source_id)
+                let k_ok: Bool = str_eq(r.record_key, "") || str_eq(r.record_key, ev.record_key)
+                let e_ok: Bool = str_eq(r.evidence_id, "") || str_eq(r.evidence_id, ev.id)
+                let l_ok: Bool = str_eq(r.access_label, "") || seq_contains_64_128(ev.access_labels, r.access_label)
+                if s_ok && k_ok && e_ok && l_ok then fold_break(true) else fold_continue(false) end
+            end
+        end
+    end
+end
+
+export pure fn filter_ev_revocations_chunk(evidences: Seq<RevFilterEvInput, 0, 256>, revs: Seq<RevocationInput, 0, 256>) -> EvRevChunkOut
+    if revs.len() == 0u64 then
+        let all0: Seq<Int64, 0, 256> = []
+        let all_kept: Seq<Int64, 0, 256> = fold evidences init all0 max_steps 256 |acc, ev|
+            fold_continue(seq_append_i64_256(acc, ev.orig_idx))
+        end
+        EvRevChunkOut { changed: false, kept_indices: all_kept, revoked_indices: [] }
+    else
+        let ki0: Seq<Int64, 0, 256> = []
+        let ri0: Seq<Int64, 0, 256> = []
+        let res: (Seq<Int64, 0, 256>, Seq<Int64, 0, 256>) = fold evidences init (ki0, ri0) max_steps 256 |cur, ev|
+            if rev_ev_matches_revocations(ev, revs) then
+                fold_continue((cur.0, seq_append_i64_256(cur.1, ev.orig_idx)))
+            else
+                fold_continue((seq_append_i64_256(cur.0, ev.orig_idx), cur.1))
+            end
+        end
+        EvRevChunkOut { changed: res.1.len() > 0u64, kept_indices: res.0, revoked_indices: res.1 }
+    end
+end
+
+export pure fn filter_rel_ev_chunk(items: Seq<RelEvFlag, 0, 256>) -> Seq<Int64, 0, 256>
+    let out0: Seq<Int64, 0, 256> = []
+    fold items init out0 max_steps 256 |acc, it|
+        if !it.revoked then fold_continue(seq_append_i64_256(acc, it.orig_idx)) else fold_continue(acc) end
+    end
+end
+
+export pure fn check_wake_header(
+    has_ledger: Bool,
+    ledger_cp: Utf8<0, 64>,
+    acc_ref: Utf8<0, 64>,
+    rev_ref: Utf8<0, 64>
+) -> WakeHeaderVerdict
+    if !has_ledger || str_eq(ledger_cp, "") then
+        WakeHeaderVerdict { ok: false, error_kind: "missing_checkpoint", error_msg: "missing live ledger checkpoint" }
+    else
+        if !str_eq(acc_ref, "") && str_eq(acc_ref, rev_ref) then
+            WakeHeaderVerdict { ok: false, error_kind: "receipt_collision", error_msg: "delivery receipt cannot count as review" }
+        else
+            WakeHeaderVerdict { ok: true, error_kind: "ok", error_msg: "" }
+        end
+    end
+end
+
+export pure fn wake_audience_revoked_chunk(a: AudienceInput, revs: Seq<RevocationInput, 0, 256>) -> Bool
+    fold revs init false max_steps 256 |revoked, r|
+        if revoked then
+            fold_break(true)
+        else
+            let id_ok: Bool = str_eq(r.tenant, a.tenant) && str_eq(r.subject, a.subject)
+            let p_ok: Bool = str_eq(r.principal, "") || str_eq(r.principal, a.principal)
+            let c_ok: Bool = str_eq(r.conversation, "") || str_eq(r.conversation, a.conversation)
+            let purp_ok: Bool = str_eq(r.purpose, "") || str_eq(r.purpose, a.purpose)
+            let broad: Bool = str_eq(r.source_id, "") && str_eq(r.record_key, "") && str_eq(r.evidence_id, "") && str_eq(r.access_label, "")
+            if id_ok && p_ok && c_ok && purp_ok && broad then fold_break(true) else fold_continue(false) end
+        end
+    end
+end
+
+pure fn audience_scope_ok(ev: WakeEvClassifyInput, a: AudienceInput) -> Bool
+    let base: Bool = str_eq(ev.ev.tenant, a.tenant) && str_eq(ev.ev.subject, a.subject) && str_eq(ev.ev.principal, a.principal) && str_eq(ev.ev.conversation, a.conversation)
+    let purp: Bool = str_eq(ev.ev.purpose, "") || str_eq(ev.ev.purpose, a.purpose)
+    let task_ok: Bool = str_eq(a.task, "") || str_eq(ev.task, "") || str_eq(ev.task, a.task)
+    base && purp && task_ok
+end
+
+export pure fn init_wake_dedup() -> WakeDedupState
+    WakeDedupState {
+        veto_set: set_new<Utf8<0, 64>, 256>(),
+        veto_overflow: false,
+        q_set: set_new<Utf8<0, 64>, 256>(),
+        q_overflow: false,
+    }
+end
+
+export pure fn classify_wake_chunk(
+    evidences: Seq<WakeEvClassifyInput, 0, 256>,
+    a: AudienceInput,
+    revs: Seq<RevocationInput, 0, 256>,
+    dedup0: WakeDedupState
+) -> WakeChunkOut
+    let acc0: WakeChunkOut = WakeChunkOut {
+        claim_indices: [],
+        disagreement_indices: [],
+        excerpt_indices: [],
+        veto_indices: [],
+        question_indices: [],
+        dedup: dedup0,
+    }
+    fold evidences init acc0 max_steps 256 |cur, item|
+        let revoked: Bool = revs.len() > 0u64 && rev_ev_matches_revocations(item.ev, revs)
+        if !audience_scope_ok(item, a) || revoked then
+            fold_continue(cur)
+        else
+            let idx: Int64 = item.ev.orig_idx
+            let need_v: Bool = item.veto && (cur.dedup.veto_overflow || !cur.dedup.veto_set.has(item.veto_msg_hash))
+            let v_add: (Bool, Set<Utf8<0, 64>, 256>) = if need_v && !cur.dedup.veto_overflow then set_add_64_256(cur.dedup.veto_set, item.veto_msg_hash) else (true, cur.dedup.veto_set) end
+            let v_ovf: Bool = cur.dedup.veto_overflow || (need_v && !v_add.0)
+            let vetoes2: Seq<Int64, 0, 256> = if need_v then seq_append_i64_256(cur.veto_indices, idx) else cur.veto_indices end
+            let has_q: Bool = !str_eq(item.question_hash, "")
+            let need_q: Bool = has_q && (cur.dedup.q_overflow || !cur.dedup.q_set.has(item.question_hash))
+            let q_add: (Bool, Set<Utf8<0, 64>, 256>) = if need_q && !cur.dedup.q_overflow then set_add_64_256(cur.dedup.q_set, item.question_hash) else (true, cur.dedup.q_set) end
+            let q_ovf: Bool = cur.dedup.q_overflow || (need_q && !q_add.0)
+            let qs2: Seq<Int64, 0, 256> = if need_q then seq_append_i64_256(cur.question_indices, idx) else cur.question_indices end
+            let claims2: Seq<Int64, 0, 256> = if item.has_claim_ref then seq_append_i64_256(cur.claim_indices, idx) else cur.claim_indices end
+            let is_dis: Bool = !item.has_claim_ref && (str_eq(item.verdict, "disputed") || str_eq(item.verdict, "disagree"))
+            let is_ex: Bool = !item.has_claim_ref && !is_dis
+            let dis2: Seq<Int64, 0, 256> = if is_dis then seq_append_i64_256(cur.disagreement_indices, idx) else cur.disagreement_indices end
+            let ex2: Seq<Int64, 0, 256> = if is_ex then seq_append_i64_256(cur.excerpt_indices, idx) else cur.excerpt_indices end
+            fold_continue(WakeChunkOut {
+                claim_indices: claims2,
+                disagreement_indices: dis2,
+                excerpt_indices: ex2,
+                veto_indices: vetoes2,
+                question_indices: qs2,
+                dedup: WakeDedupState {
+                    veto_set: v_add.1,
+                    veto_overflow: v_ovf,
+                    q_set: q_add.1,
+                    q_overflow: q_ovf,
+                },
+            })
+        end
+    end
+end
+
+export pure fn compare_claim_node_order(a_build: Int64, b_build: Int64, a_seq: UInt64, b_seq: UInt64, c_claim: Int8) -> Int8
+    if a_build < b_build then
+        -1i8
+    else
+        if a_build > b_build then
+            1i8
+        else
+            if a_seq < b_seq then
+                -1i8
+            else
+                if a_seq > b_seq then 1i8 else c_claim end
+            end
+        end
+    end
+end
+
+export pure fn validate_claim_chain_chunk(
+    prev_claim: Utf8<0, 64>,
+    nodes: Seq<ClaimChainStepInput, 0, 256>
+) -> ClaimChainChunkOut
+    let seen0: Set<Utf8<0, 64>, 256> = set_new<Utf8<0, 64>, 256>()
+    let res: (Bool, Utf8<0, 128>, Utf8<0, 64>, Set<Utf8<0, 64>, 256>) = fold nodes init (true, "", prev_claim, seen0) max_steps 256 |st, node|
+        if !st.0 then
+            fold_break(st)
+        else
+            if str_eq(node.claim_ref, "") || !node.has_author || node.build < 1i64 then
+                fold_break((false, "claim missing ref, author, or build", st.2, st.3))
+            else
+                if node.dup_seen || st.3.has(node.claim_ref) then
+                    fold_break((false, "duplicate claim", st.2, st.3))
+                else
+                    if !str_eq(node.supersedes, st.2) then
+                        fold_break((false, "correction chain gap or fork", st.2, st.3))
+                    else
+                        fold_continue((true, "", node.claim_ref, set_add_64_256(st.3, node.claim_ref).1))
+                    end
+                end
+            end
+        end
+    end
+    ClaimChainChunkOut { ok: res.0, error_msg: res.1, last_claim: res.2 }
+end
+
+pure fn receipt_matches(rec: ReceiptInput, a: AudienceInput, head_claim: Utf8<0, 64>) -> Bool
+    let base: Bool = !str_eq(rec.receipt_ref, "") && !str_eq(head_claim, "") && str_eq(rec.receipt_for, head_claim)
+    let task_ok: Bool = str_eq(rec.task, "") || str_eq(a.task, "") || str_eq(rec.task, a.task)
+    let purp_ok: Bool = str_eq(rec.purpose, "") || str_eq(rec.purpose, a.purpose)
+    base && task_ok && purp_ok
+end
+
+export pure fn eval_wake_receipts(
+    acc_rec: ReceiptInput,
+    rev_rec: ReceiptInput,
+    a: AudienceInput,
+    head_claim: Utf8<0, 64>
+) -> WakeReceiptsOut
+    WakeReceiptsOut {
+        acceptance_status: if receipt_matches(acc_rec, a, head_claim) then "confirmed" else "unknown" end,
+        review_status: if receipt_matches(rev_rec, a, head_claim) then "verified" else "unknown" end,
+    }
+end
+
+export pure fn check_wake_fit(byte_size: Int64, max_bytes: Int64, item_count: Int64, max_items: Int64) -> Bool
+    let items_ok: Bool = max_items <= 0i64 || item_count <= max_items
+    let bytes_ok: Bool = max_bytes <= 0i64 || byte_size <= max_bytes
+    items_ok && bytes_ok
+end
+
+export pure fn spec_static_page_ok() -> Bool
+    let meta: StaticReadMetaOut = eval_static_read_meta(false, false, false, 1i64, 64i64)
+    let matched: Seq<Int64, 0, 256> = filter_static_records_chunk([
+        StaticRecordMeta { orig_idx: 2i64, seq: 5u64, in_open_set: false },
+        StaticRecordMeta { orig_idx: 0i64, seq: 1u64, in_open_set: true },
+        StaticRecordMeta { orig_idx: 1i64, seq: 2u64, in_open_set: false },
+    ], 3u64, true)
+    let win: PageWindowOut = compute_page_window(2i64, 0i64, meta.eff_page_size)
+    str_eq(meta.status, "ok") && matched.len() == 2u64 && compare_static_record(1u64, 5u64, 0i8) == -1i8 && win.next_offset == 1i64 && win.has_more
+end
+
+export pure fn spec_wake_fit_ok(size: Int64) -> Bool
+    check_wake_fit(size, 100i64, 2i64, 5i64) == (size <= 100i64)
+end
+
+export pure fn spec_wake_plan_ok() -> Bool
+    let aud: AudienceInput = AudienceInput { tenant: "demo", subject: "obs", principal: "seat-a", conversation: "c1", purpose: "review", task: "" }
+    let hdr: WakeHeaderVerdict = check_wake_header(true, "cp-1", "acc-1", "rev-1")
+    let rev_ev1: RevFilterEvInput = RevFilterEvInput { orig_idx: 0i64, id: "e1", tenant: "demo", subject: "obs", principal: "seat-a", conversation: "c1", purpose: "review", source_id: "s1", record_key: "k1", access_labels: ["sec"] }
+    let rev_ev2: RevFilterEvInput = RevFilterEvInput { orig_idx: 1i64, id: "e2", tenant: "demo", subject: "obs", principal: "seat-a", conversation: "c1", purpose: "review", source_id: "s1", record_key: "k2", access_labels: [] }
+    let wk: WakeChunkOut = classify_wake_chunk([
+        WakeEvClassifyInput { ev: rev_ev1, task: "", has_claim_ref: true, verdict: "", veto: true, veto_msg_hash: "vh1", question_hash: "qh1" },
+        WakeEvClassifyInput { ev: rev_ev2, task: "", has_claim_ref: true, verdict: "", veto: true, veto_msg_hash: "vh1", question_hash: "qh1" },
+    ], aud, [], init_wake_dedup())
+    let cc: ClaimChainChunkOut = validate_claim_chain_chunk("", [
+        ClaimChainStepInput { claim_ref: "c1", supersedes: "", has_author: true, build: 1i64, dup_seen: false },
+        ClaimChainStepInput { claim_ref: "c2", supersedes: "c1", has_author: true, build: 2i64, dup_seen: false },
+    ])
+    let rc: WakeReceiptsOut = eval_wake_receipts(
+        ReceiptInput { receipt_ref: "acc-1", receipt_for: "c2", task: "", purpose: "review" },
+        ReceiptInput { receipt_ref: "rev-1", receipt_for: "c2", task: "", purpose: "review" },
+        aud,
+        cc.last_claim,
+    )
+    let rchunk: EvRevChunkOut = filter_ev_revocations_chunk([rev_ev1, rev_ev2], [
+        RevocationInput { tenant: "demo", subject: "obs", principal: "", conversation: "", purpose: "", source_id: "", record_key: "", evidence_id: "", access_label: "sec" },
+    ])
+    let rrels: Seq<Int64, 0, 256> = filter_rel_ev_chunk([RelEvFlag { orig_idx: 0i64, revoked: true }, RelEvFlag { orig_idx: 1i64, revoked: false }])
+    let ok1: Bool = hdr.ok && !wake_audience_revoked_chunk(aud, []) && wk.claim_indices.len() == 2u64 && wk.veto_indices.len() == 1u64 && wk.question_indices.len() == 1u64
+    let ok2: Bool = cc.ok && str_eq(rc.acceptance_status, "confirmed") && str_eq(rc.review_status, "verified") && rchunk.changed && rchunk.kept_indices.len() == 1u64 && rrels.len() == 1u64 && compare_claim_node_order(1i64, 2i64, 1u64, 1u64, 0i8) == -1i8
+    ok1 && ok2
+end

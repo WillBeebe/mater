@@ -203,7 +203,11 @@ func TestStylesheetsMatchFari(t *testing.T) {
 			t.Fatalf("%s.fari is not a Fari 4 module", name)
 		}
 		var css strings.Builder
-		css.WriteString(sheetHeader(name))
+		hdr, err := sheetHeader(name)
+		if err != nil {
+			t.Fatalf("sheetHeader(%s): %v", name, err)
+		}
+		css.WriteString(hdr)
 		for i, raw := range lines[1 : len(lines)-1] {
 			line := strings.TrimLeft(raw, " ")
 			if line == "" || strings.HasPrefix(line, "#") || line == "export stylesheet mater_"+name {
