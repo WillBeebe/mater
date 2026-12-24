@@ -156,7 +156,7 @@ func TestReadmeExample(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	mod := fmt.Sprintf("module example\n\ngo 1.25.0\n\nrequire github.com/WillBeebe/mater v0.1.0\n\nreplace github.com/WillBeebe/mater => %q\n", root)
+	mod := fmt.Sprintf("module example\n\ngo 1.25.0\n\nrequire github.com/WillBeebe/mater v0.3.0\n\nreplace github.com/WillBeebe/mater => %q\n", root)
 	for name, text := range map[string]string{"main.go": code[1], "go.mod": mod} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
 			t.Fatal(err)
