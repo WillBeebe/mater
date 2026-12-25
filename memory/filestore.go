@@ -10,24 +10,33 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
+	"strconv"
 	"sync"
+	"time"
 
+	"github.com/WillBeebe/mater/durable"
+	"github.com/WillBeebe/mater/memory/internal/farimemory"
 	"github.com/WillBeebe/mater/memory/internal/faristore"
 )
 
-var _ Engine = (*FileStore)(nil)
+var (
+	_ Engine               = (*FileStore)(nil)
+	_ RevocationObservable = (*FileStore)(nil)
+)
 
 const (
-	fileIdentity    = "identity.json"
-	fileCurrent     = "CURRENT"
-	fileLedger      = "ledger.json"
-	fileRevocations = "revocations.json"
-	fileSummaries   = "summaries.json"
-	fileForecasts   = "forecasts.json"
-	fileGeneration  = "generation.json"
-	fileSHA256SUMS  = "SHA256SUMS"
-	dirGenerations  = "generations"
-	dirStaging      = "staging"
+	fileIdentity      = "identity.json"
+	fileCurrent       = "CURRENT"
+	fileLedger        = "ledger.json"
+	fileRevocations   = "revocations.json"
+	filePendingRevoke = "revocations.pending.json"
+	fileSummaries     = "summaries.json"
+	fileForecasts     = "forecasts.json"
+	fileGeneration    = "generation.json"
+	fileSHA256SUMS    = "SHA256SUMS"
+	dirGenerations    = "generations"
+	dirStaging        = "staging"
 )
 
 type identityRecord struct {
@@ -44,17 +53,24 @@ type currentPointer struct {
 }
 
 // FileStore persists identity-bound generations, revocations, summaries, live ledger,
-// and advisory forecasts on disk using temp-file write + fsync + atomic rename.
+// and advisory forecasts on disk using mater/durable.Replacer (temp-file write +
+// chmod 0600 + fsync + close + atomic rename + parent directory fsync).
 type FileStore struct {
-	root   string
-	diskMu sync.Mutex
-	store  *Store
+	root           string
+	diskMu         sync.Mutex
+	store          *Store
+	replacer       *durable.Replacer
+	revSyncPending bool
 }
 
 // OpenFileStore opens or initializes a crash-safe FileStore under root bound to (tenant, subject).
 // It refuses symlinks, verifies committed generation checksums, sweeps orphaned staging files,
 // and immediately suppresses any revoked material before returning.
 func OpenFileStore(root, tenant, subject string) (*FileStore, error) {
+	return openFileStoreWithReplacer(root, tenant, subject, nil)
+}
+
+func openFileStoreWithReplacer(root, tenant, subject string, replacer *durable.Replacer) (*FileStore, error) {
 	if rv, rerr := faristore.TryValidateOpenRoot(root != ""); rerr != nil || !rv.Ok {
 		return nil, fmt.Errorf("%w: empty store root", ErrPathViolation)
 	}
@@ -73,8 +89,9 @@ func OpenFileStore(root, tenant, subject string) (*FileStore, error) {
 		return nil, err
 	}
 	fs := &FileStore{
-		root:  absRoot,
-		store: st,
+		root:     absRoot,
+		store:    st,
+		replacer: replacer,
 	}
 
 	if err := fs.sweepOrphanedStaging(); err != nil {
@@ -87,6 +104,19 @@ func OpenFileStore(root, tenant, subject string) (*FileStore, error) {
 		return nil, err
 	}
 	return fs, nil
+}
+
+func (f *FileStore) setReplacer(r *durable.Replacer) {
+	f.diskMu.Lock()
+	f.replacer = r
+	f.diskMu.Unlock()
+}
+
+func (f *FileStore) replacerFS() durable.FS {
+	if f.replacer != nil && f.replacer.FS != nil {
+		return f.replacer.FS
+	}
+	return durable.OSFS{}
 }
 
 func (f *FileStore) Root() string                         { return f.root }
@@ -114,6 +144,13 @@ func (f *FileStore) GetDerivedSummary(a Audience, key, pin string) (DerivedSumma
 	return f.store.GetDerivedSummary(a, key, pin)
 }
 func (f *FileStore) Revocations() []Revocation { return f.store.Revocations() }
+func (f *FileStore) RevocationEpoch() uint64   { return f.store.RevocationEpoch() }
+func (f *FileStore) SubscribeRevocation(scope Audience, onInvalidate func()) (epoch func() uint64, detach func()) {
+	return f.store.SubscribeRevocation(scope, onInvalidate)
+}
+func (f *FileStore) RevocationSubscriberCount() int {
+	return f.store.RevocationSubscriberCount()
+}
 func (f *FileStore) Forecasts(domain string) ([]AdvisoryForecast, error) {
 	return f.store.Forecasts(domain)
 }
@@ -144,7 +181,15 @@ func (f *FileStore) BuildGeneration(ctx context.Context, manifest SourceManifest
 	revEpochNow, revsNow := f.store.revEpoch, slices.Clone(f.store.revocations)
 	f.store.mu.RUnlock()
 	buildErr = applyConcurrentRevocationBlock(&gen, buildErr, startRevEpoch, revEpochNow, opts.AutoActivate, revsNow)
-	if err := f.stageAndCommitGeneration(gen); err != nil {
+	currentReplaced, err := f.stageAndCommitGeneration(gen)
+	if err != nil {
+		if currentReplaced {
+			// CURRENT was already replaced on disk before dir sync failed; synchronize
+			// live active generation so reads never continue serving superseded/revoked state.
+			f.store.mu.Lock()
+			_, _ = f.store.commitGenerationLocked(gen)
+			f.store.mu.Unlock()
+		}
 		return Generation{}, err
 	}
 	f.store.mu.Lock()
@@ -158,95 +203,477 @@ func (f *FileStore) BuildGeneration(ctx context.Context, manifest SourceManifest
 
 // ActivateGeneration validates a persisted staged generation on disk and atomically flips CURRENT.
 func (f *FileStore) ActivateGeneration(ctx context.Context, genID, expectedPolicyRevision string) (Generation, error) {
-	return f.transitionCurrent(ctx, func() (Generation, error) {
-		return f.store.ActivateGeneration(ctx, genID, expectedPolicyRevision)
-	})
-}
-
-// RollbackGeneration restores an authorized generation pointer atomically on disk
-// without ever modifying or reverting the live operational Ledger.
-func (f *FileStore) RollbackGeneration(ctx context.Context, genID string) (Generation, error) {
-	return f.transitionCurrent(ctx, func() (Generation, error) {
-		return f.store.RollbackGeneration(ctx, genID)
-	})
-}
-
-func (f *FileStore) transitionCurrent(ctx context.Context, fn func() (Generation, error)) (Generation, error) {
 	if err := ctx.Err(); err != nil {
 		return Generation{}, err
 	}
 	f.diskMu.Lock()
 	defer f.diskMu.Unlock()
-	gen, err := fn()
+
+	f.store.mu.RLock()
+	gen, ok := f.store.generations[genID]
+	v, verr := farimemory.TryCheckActivateGeneration(ok, clampEnum(string(gen.Report.Status)), int64(len(gen.Report.Conflicts)),
+		int64(len(gen.Report.MissingSources)), fariKey(gen.PolicyRevision), fariKey(expectedPolicyRevision), f.store.genEpoch[genID], f.store.revEpoch)
+	if err := mapStoreVerdict(v, ErrGenerationNotReady, verr); err != nil {
+		f.store.mu.RUnlock()
+		return Generation{}, err
+	}
+	_, hasPrev := f.store.generations[f.store.activeID]
+	ap, aerr := faristore.TryPlanActivateTransition(fariKey(f.store.activeID), fariKey(genID), hasPrev)
+	f.store.mu.RUnlock()
+	if aerr != nil {
+		return Generation{}, aerr
+	}
+	candidate := cloneGeneration(gen)
+	candidate.Report.Status, candidate.ActivatedAt = GenerationActive, time.Now().UTC()
+	return f.commitCurrentTransitionLocked(candidate, ap, false)
+}
+
+// RollbackGeneration restores an authorized generation pointer atomically on disk
+// without ever modifying or reverting the live operational Ledger.
+func (f *FileStore) RollbackGeneration(ctx context.Context, genID string) (Generation, error) {
+	if err := ctx.Err(); err != nil {
+		return Generation{}, err
+	}
+	f.diskMu.Lock()
+	defer f.diskMu.Unlock()
+
+	f.store.mu.RLock()
+	gen, ok := f.store.generations[genID]
+	v, verr := farimemory.TryCheckRollbackGeneration(ok, fariKey(gen.Tenant), fariKey(gen.Subject),
+		fariKey(f.store.tenant), fariKey(f.store.subject), clampEnum(string(gen.Report.Status)), int64(len(gen.Report.Conflicts)))
+	if err := mapStoreVerdict(v, ErrGenerationNotReady, verr); err != nil {
+		f.store.mu.RUnlock()
+		return Generation{}, err
+	}
+	candidate := cloneGeneration(gen)
+	if err := filterGenerationRevocations(&candidate, f.store.revocations); err != nil {
+		f.store.mu.RUnlock()
+		return Generation{}, err
+	}
+	_, hasPrev := f.store.generations[f.store.activeID]
+	rp, rerr := faristore.TryPlanRollbackTransition(fariKey(f.store.activeID), fariKey(genID), hasPrev, len(f.store.revocations) > 0)
+	f.store.mu.RUnlock()
+	if rerr != nil {
+		return Generation{}, rerr
+	}
+	candidate.Report.Status, candidate.ActivatedAt = GenerationActive, time.Now().UTC()
+	return f.commitCurrentTransitionLocked(candidate, rp, true)
+}
+
+func (f *FileStore) commitCurrentTransitionLocked(candidate Generation, plan faristore.BuildCommitPlan, setEpoch bool) (Generation, error) {
+	outcome, err := f.writeCurrentPointer(candidate)
+	if err != nil && outcome == durable.OutcomeNotReplaced {
+		return Generation{}, err
+	}
+	f.store.mu.Lock()
+	out := f.store.applyCommitPlanLocked(candidate, plan, setEpoch)
+	f.store.mu.Unlock()
 	if err != nil {
 		return Generation{}, err
 	}
-	if err := f.writeCurrentPointer(gen); err != nil {
-		return Generation{}, err
-	}
-	return gen, nil
+	return out, nil
 }
 
 // UpdateLedger atomically persists live operational duties and receipts in ledger.json.
 func (f *FileStore) UpdateLedger(ledger Ledger) error {
-	f.diskMu.Lock()
-	defer f.diskMu.Unlock()
-	if err := f.store.UpdateLedger(ledger); err != nil {
+	v, err := farimemory.TryValidateLedger(true, fariKey(ledger.Checkpoint), fariKey(ledger.Acceptance.Ref), fariKey(ledger.Review.Ref))
+	if err := mapStoreVerdict(v, ErrInvalidLedger, err); err != nil {
 		return err
 	}
-	saved, _ := f.store.Ledger()
-	return writeJSONAtomic(f.root, fileLedger, saved)
+	saved := cloneLedger(ledger)
+
+	f.diskMu.Lock()
+	defer f.diskMu.Unlock()
+	outcome, _, werr := f.writeJSONWithOutcome(f.root, fileLedger, saved)
+	if werr != nil && outcome == durable.OutcomeNotReplaced {
+		return werr
+	}
+	if err := f.store.UpdateLedger(saved); err != nil {
+		return err
+	}
+	return werr
 }
 
 // PutDerivedSummary atomically caches an unrevoked derived summary to disk.
 func (f *FileStore) PutDerivedSummary(summary DerivedSummary) error {
 	f.diskMu.Lock()
 	defer f.diskMu.Unlock()
-	if err := f.store.PutDerivedSummary(summary); err != nil {
+
+	f.store.mu.RLock()
+	v, err := farimemory.TryCheckPutDerivedSummary(fariKey(summary.Key), toFariAudience(summary.Audience),
+		fariKey(f.store.tenant), fariKey(f.store.subject), fariKey(summary.Pin), summaryMatchesRevocationsChunked(summary, f.store.revocations))
+	if err := mapStoreVerdict(v, ErrAudienceMismatch, err); err != nil {
+		f.store.mu.RUnlock()
 		return err
 	}
-	return f.persistSummariesLocked()
+	cp := cloneSummary(summary)
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	sumKey := derivedSummaryMapKey(summary.Audience, summary.Key)
+	list := make([]DerivedSummary, 0, len(f.store.summaries)+1)
+	for k, s := range f.store.summaries {
+		if k == sumKey {
+			continue
+		}
+		list = append(list, cloneSummary(s))
+	}
+	list = append(list, cloneSummary(cp))
+	f.store.mu.RUnlock()
+
+	outcome, _, werr := f.writeJSONWithOutcome(f.root, fileSummaries, list)
+	if werr != nil && outcome == durable.OutcomeNotReplaced {
+		return werr
+	}
+	f.store.mu.Lock()
+	// Re-check against revocations under Lock in case of any intervening state change.
+	if !summaryMatchesRevocationsChunked(cp, f.store.revocations) {
+		f.store.summaries[sumKey] = cp
+	}
+	f.store.mu.Unlock()
+	return werr
+}
+
+func (f *FileStore) prepareRevocationLocked(rev Revocation) (norm Revocation, nextRevs []Revocation, alreadyPresent bool, err error) {
+	f.store.mu.RLock()
+	defer f.store.mu.RUnlock()
+	if err := validateRevocation(f.store.tenant, f.store.subject, rev); err != nil {
+		return Revocation{}, nil, false, err
+	}
+	if rev.ID != "" {
+		for _, existing := range f.store.revocations {
+			if existing.ID == rev.ID {
+				if sameRevocationScope(existing, rev) {
+					return existing, nil, true, nil
+				}
+				return Revocation{}, nil, false, fmt.Errorf("%w: conflicting revocation id %q", ErrAudienceMismatch, rev.ID)
+			}
+		}
+	}
+	if f.store.revEpoch == ^uint64(0) {
+		return Revocation{}, nil, false, fmt.Errorf("%w: revocation epoch overflow", ErrRevoked)
+	}
+	if rev.RevokedAt.IsZero() {
+		rev.RevokedAt = time.Now().UTC()
+	} else {
+		rev.RevokedAt = rev.RevokedAt.UTC()
+	}
+	if rev.ID == "" {
+		rev.ID = tupleDigest("rev/v1", f.store.tenant, f.store.subject, rev.SourceID, rev.RecordKey, rev.EvidenceID, rev.Principal, rev.Conversation, rev.AccessLabel, strconv.FormatUint(f.store.revEpoch+1, 10))[:20]
+	}
+	if _, err := faristore.TryRevocationPolicyRevision(f.store.revEpoch + 1); err != nil {
+		return Revocation{}, nil, false, err
+	}
+	nextRevs = append(slices.Clone(f.store.revocations), rev)
+	return rev, nextRevs, false, nil
+}
+
+func mergeRevocations(base []Revocation, extra []Revocation, tenant, subject string) ([]Revocation, error) {
+	merged := slices.Clone(base)
+	for _, r := range extra {
+		if err := validateRevocation(tenant, subject, r); err != nil {
+			return nil, err
+		}
+		if r.RevokedAt.IsZero() {
+			r.RevokedAt = time.Now().UTC()
+		} else {
+			r.RevokedAt = r.RevokedAt.UTC()
+		}
+		matched := false
+		if r.ID != "" {
+			for _, existing := range merged {
+				if existing.ID == r.ID {
+					if !sameRevocationScope(existing, r) {
+						return nil, fmt.Errorf("%w: conflicting revocation id %q", ErrAudienceMismatch, r.ID)
+					}
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			merged = append(merged, r)
+		}
+	}
+	return merged, nil
+}
+
+func (f *FileStore) restorePendingRevokesLocked(prev []Revocation) (mutatedDir bool, err error) {
+	pendingPath := filepath.Join(f.root, filePendingRevoke)
+	if len(prev) == 0 {
+		if err := checkFileSafe(pendingPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return true, nil
+			}
+			return false, err
+		}
+		if err := f.replacerFS().Remove(pendingPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return true, nil
+			}
+			return false, err
+		}
+		if err := f.syncDirUnknown(f.root); err != nil {
+			return true, err
+		}
+		return true, nil
+	}
+	outcome, _, err := f.writeJSONWithOutcome(f.root, filePendingRevoke, prev)
+	if err != nil {
+		return outcome != durable.OutcomeNotReplaced, err
+	}
+	return true, nil
+}
+
+func composeDispatch(a, b func()) func() {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	return func() {
+		a()
+		b()
+	}
+}
+
+func (f *FileStore) reconcilePendingWALLocked() (func(), error) {
+	var pending []Revocation
+	hasPending, err := readOptionalJSON(filepath.Join(f.root, filePendingRevoke), &pending)
+	if err != nil {
+		return nil, err
+	}
+	if !hasPending {
+		return nil, nil
+	}
+	if len(pending) == 0 {
+		return nil, fmt.Errorf("%w: empty pending revocation intent %s", ErrAudienceMismatch, filePendingRevoke)
+	}
+
+	baseRevs := f.store.Revocations()
+	mergedRevs, err := mergeRevocations(baseRevs, pending, f.store.tenant, f.store.subject)
+	if err != nil {
+		return nil, err
+	}
+	missingRevs := mergedRevs[len(baseRevs):]
+	if len(missingRevs) == 0 {
+		return nil, nil
+	}
+
+	f.store.mu.RLock()
+	curEpoch := f.store.revEpoch
+	f.store.mu.RUnlock()
+	need := uint64(len(missingRevs))
+	if curEpoch > ^uint64(0)-need {
+		return nil, fmt.Errorf("%w: revocation epoch overflow", ErrRevoked)
+	}
+	if _, err := faristore.TryRevocationPolicyRevision(curEpoch + need); err != nil {
+		return nil, err
+	}
+
+	// Confirm directory durability of revocations.pending.json before mutating
+	// revocations.json or in-memory state. Preserve the pending file on failure.
+	if _, _, pendErr := f.writeJSONWithOutcome(f.root, filePendingRevoke, mergedRevs); pendErr != nil {
+		return nil, pendErr
+	}
+
+	revOutcome, _, revErr := f.writeJSONWithOutcome(f.root, fileRevocations, mergedRevs)
+	if revErr != nil && revOutcome == durable.OutcomeNotReplaced {
+		return nil, revErr
+	}
+
+	var recDispatch func()
+	for _, m := range missingRevs {
+		d, cerr := f.store.revokeAndCollect(m)
+		if cerr != nil {
+			if revErr != nil {
+				return recDispatch, errors.Join(revErr, cerr)
+			}
+			return recDispatch, cerr
+		}
+		recDispatch = composeDispatch(recDispatch, d)
+	}
+
+	if revErr != nil {
+		f.revSyncPending = true
+		return recDispatch, revErr
+	}
+	f.revSyncPending = false
+	if _, sumErr := f.persistSummariesLocked(); sumErr != nil {
+		return recDispatch, sumErr
+	}
+	if _, clrErr := f.restorePendingRevokesLocked(nil); clrErr != nil {
+		return recDispatch, clrErr
+	}
+	return recDispatch, nil
 }
 
 // Revoke synchronously purges dependent excerpts, episode summaries, and cached derived
-// summaries in memory AND atomically persists revocations.json + summaries.json on disk.
+// summaries in memory, propagates scoped RevocationObservable invalidation, and
+// atomically persists a durable pending-revoke intent, revocations.json, and summaries.json.
+//
+// Any prior unresolved pending-only entries in revocations.pending.json are replayed into
+// live and durable state before handling subsequent revokes (including idempotent retries
+// of already-committed revocations), preventing cleanup or nextRevs writes from dropping
+// an ambiguous WAL entry. Pre-sync pending WAL faults leave memory untouched so
+// old-directory-image power loss cannot lose committed state, and confirmed pre-rename
+// revocations.json failures roll back pending WAL cleanly (never applying after unlink).
 func (f *FileStore) Revoke(rev Revocation) error {
+	dispatch := func() {}
+	defer func() { dispatch() }()
+
 	f.diskMu.Lock()
 	defer f.diskMu.Unlock()
-	if err := f.store.Revoke(rev); err != nil {
+
+	recDispatch, recErr := f.reconcilePendingWALLocked()
+	dispatch = composeDispatch(dispatch, recDispatch)
+	if recErr != nil {
+		return recErr
+	}
+
+	normRev, nextRevs, alreadyPresent, err := f.prepareRevocationLocked(rev)
+	if err != nil {
 		return err
 	}
-	if err := writeJSONAtomic(f.root, fileRevocations, f.store.Revocations()); err != nil {
-		return err
+	if alreadyPresent {
+		if f.revSyncPending {
+			if _, _, rerr := f.writeJSONWithOutcome(f.root, fileRevocations, f.store.Revocations()); rerr != nil {
+				return rerr
+			}
+			f.revSyncPending = false
+		}
+		if _, sumErr := f.persistSummariesLocked(); sumErr != nil {
+			return sumErr
+		}
+		_, rerr := f.restorePendingRevokesLocked(nil)
+		return rerr
 	}
-	return f.persistSummariesLocked()
+
+	var prevPending []Revocation
+	if ok, perr := readOptionalJSON(filepath.Join(f.root, filePendingRevoke), &prevPending); perr != nil {
+		return perr
+	} else if !ok {
+		prevPending = nil
+	}
+	nextPending, merr := mergeRevocations(prevPending, []Revocation{normRev}, f.store.tenant, f.store.subject)
+	if merr != nil {
+		return merr
+	}
+	if _, _, pendErr := f.writeJSONWithOutcome(f.root, filePendingRevoke, nextPending); pendErr != nil {
+		// Pending directory sync has not confirmed; leave memory and subscribers
+		// untouched so old-directory-image power loss cannot drop a committed revoke.
+		return pendErr
+	}
+
+	revOutcome, _, revErr := f.writeJSONWithOutcome(f.root, fileRevocations, nextRevs)
+	if revErr != nil && revOutcome == durable.OutcomeNotReplaced {
+		mutatedDir, rerr := f.restorePendingRevokesLocked(prevPending)
+		if rerr != nil {
+			if mutatedDir {
+				// Rollback already removed/replaced revocations.pending.json in the
+				// directory while revocations.json remained untouched; do not apply or
+				// dispatch in memory so immediate reopen does not resurrect state.
+				return errors.Join(rerr, revErr)
+			}
+			// Pending intent could not be removed/replaced and stays durably synced
+			// on disk; fail closed with in-memory revocation + invalidation.
+			d, cerr := f.store.revokeAndCollect(normRev)
+			if cerr == nil {
+				dispatch = composeDispatch(dispatch, d)
+				f.revSyncPending = true
+			}
+			if !durable.IsDurabilityUnknown(rerr) {
+				rerr = &durable.Error{
+					Outcome: durable.OutcomeDurabilityUnknown,
+					Phase:   durable.Phase("remove"),
+					Target:  filepath.Join(f.root, filePendingRevoke),
+					Dir:     f.root,
+					Err:     rerr,
+				}
+			}
+			return errors.Join(rerr, revErr, cerr)
+		}
+		return revErr
+	}
+
+	d, cerr := f.store.revokeAndCollect(normRev)
+	if cerr != nil {
+		if revErr != nil {
+			return errors.Join(revErr, cerr)
+		}
+		return cerr
+	}
+	dispatch = composeDispatch(dispatch, d)
+
+	if revErr != nil {
+		f.revSyncPending = true
+		return revErr
+	}
+	f.revSyncPending = false
+	if _, sumErr := f.persistSummariesLocked(); sumErr != nil {
+		return sumErr
+	}
+	_, rerr := f.restorePendingRevokesLocked(nil)
+	return rerr
 }
 
 // RecordForecast atomically persists an isolated advisory forecast in forecasts.json.
 func (f *FileStore) RecordForecast(fc AdvisoryForecast) error {
 	f.diskMu.Lock()
 	defer f.diskMu.Unlock()
-	if err := f.store.RecordForecast(fc); err != nil {
+
+	f.store.mu.RLock()
+	v, err := farimemory.TryValidateForecast(fariKey(fc.ID), fariKey(fc.Tenant), fariKey(fc.Subject), fariKey(fc.Domain), fc.Observed, fariKey(f.store.tenant), fariKey(f.store.subject))
+	f.store.mu.RUnlock()
+	if err := mapStoreVerdict(v, ErrInvalidForecast, err); err != nil {
 		return err
 	}
-	all, err := f.store.Forecasts("")
+	cp := fc
+	cp.Counts, cp.Observed, cp.Promotable = slices.Clone(fc.Counts), false, false
+	if cp.RecordedAt.IsZero() {
+		cp.RecordedAt = time.Now().UTC()
+	}
+
+	cur, err := f.store.Forecasts("")
 	if err != nil {
 		return err
 	}
-	return writeJSONAtomic(f.root, fileForecasts, all)
-}
+	all := append(cur, cp)
+	sort.Slice(all, func(i, j int) bool {
+		c, cerr := faristore.TryCompareForecastOrder(cmpStr(all[i].Domain, all[j].Domain), cmpStr(all[i].ID, all[j].ID))
+		return cerr == nil && c < 0
+	})
 
-func (f *FileStore) stageAndCommitGeneration(gen Generation) error {
-	sp, sperr := faristore.TryPlanStagePaths(gen.ID)
-	if sperr != nil || !sp.Ok {
-		return fmt.Errorf("%w: unsafe path segment %q", ErrPathViolation, gen.ID)
+	outcome, _, werr := f.writeJSONWithOutcome(f.root, fileForecasts, all)
+	if werr != nil && outcome == durable.OutcomeNotReplaced {
+		return werr
 	}
-	stageDir := filepath.Join(f.root, dirStaging, sp.StageName)
-	_ = os.RemoveAll(stageDir)
-	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+	if err := f.store.RecordForecast(cp); err != nil {
 		return err
 	}
-	committedDir := filepath.Join(f.root, dirGenerations, sp.GenName)
+	return werr
+}
+
+func (f *FileStore) stageAndCommitGeneration(gen Generation) (currentReplaced bool, err error) {
+	sp, sperr := faristore.TryPlanStagePaths(gen.ID)
+	if sperr != nil || !sp.Ok {
+		return false, fmt.Errorf("%w: unsafe path segment %q", ErrPathViolation, gen.ID)
+	}
+	stagingRoot := filepath.Join(f.root, dirStaging)
+	if err := checkDirSafe(stagingRoot); err != nil {
+		return false, err
+	}
+	gensRoot := filepath.Join(f.root, dirGenerations)
+	if err := checkDirSafe(gensRoot); err != nil {
+		return false, err
+	}
+	stageDir := filepath.Join(stagingRoot, sp.StageName)
+	_ = os.RemoveAll(stageDir)
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		return false, err
+	}
+	committedDir := filepath.Join(gensRoot, sp.GenName)
 	cleanup := true
 	defer func() {
 		if cleanup {
@@ -254,51 +681,62 @@ func (f *FileStore) stageAndCommitGeneration(gen Generation) error {
 		}
 	}()
 
-	rawGen, err := writeJSONAtomicBytes(stageDir, fileGeneration, gen)
+	_, rawGen, err := f.writeJSONWithOutcome(stageDir, fileGeneration, gen)
 	if err != nil {
-		return err
+		return false, err
 	}
 	sum := sha256.Sum256(rawGen)
 	manifestText, merr := faristore.TryFormatSha256sumsLine(hex.EncodeToString(sum[:]), fileGeneration)
 	if merr != nil {
-		return merr
+		return false, merr
 	}
-	if err := writeFileAtomic(stageDir, fileSHA256SUMS, []byte(manifestText)); err != nil {
-		return err
+	if _, err := f.writeFileWithOutcome(stageDir, fileSHA256SUMS, []byte(manifestText)); err != nil {
+		return false, err
 	}
-	if err := syncDir(stageDir); err != nil {
-		return err
+	if err := f.replacer.SyncDir(stageDir); err != nil {
+		return false, err
 	}
-	if _, err := os.Lstat(committedDir); err == nil {
-		if err := os.RemoveAll(committedDir); err != nil {
-			return err
+	if info, lerr := os.Lstat(committedDir); lerr == nil {
+		if cerr := checkNodeSafe(committedDir, info, true); cerr != nil {
+			return false, cerr
 		}
+		if rerr := os.RemoveAll(committedDir); rerr != nil {
+			return false, rerr
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return false, lerr
 	}
-	if err := os.Rename(stageDir, committedDir); err != nil {
-		return err
+	if err := f.replacerFS().Rename(stageDir, committedDir); err != nil {
+		return false, err
 	}
 	cleanup = false
-	if err := syncDir(filepath.Join(f.root, dirGenerations)); err != nil {
-		return err
+	if err := f.syncDirUnknown(gensRoot); err != nil {
+		return false, err
 	}
 	if gen.Report.Status == GenerationActive {
-		return f.writeCurrentPointer(gen)
+		outcome, cerr := f.writeCurrentPointer(gen)
+		if cerr != nil {
+			return outcome != durable.OutcomeNotReplaced, cerr
+		}
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
-func (f *FileStore) writeCurrentPointer(gen Generation) error {
-	return writeJSONAtomic(f.root, fileCurrent, currentPointer{gen.ID, gen.Pin, gen.PolicyRevision, gen.Report.LogicalDigest, gen.Sequence})
+func (f *FileStore) writeCurrentPointer(gen Generation) (durable.Outcome, error) {
+	outcome, _, err := f.writeJSONWithOutcome(f.root, fileCurrent, currentPointer{gen.ID, gen.Pin, gen.PolicyRevision, gen.Report.LogicalDigest, gen.Sequence})
+	return outcome, err
 }
 
-func (f *FileStore) persistSummariesLocked() error {
+func (f *FileStore) persistSummariesLocked() (durable.Outcome, error) {
 	f.store.mu.RLock()
 	list := make([]DerivedSummary, 0, len(f.store.summaries))
 	for _, s := range f.store.summaries {
 		list = append(list, cloneSummary(s))
 	}
 	f.store.mu.RUnlock()
-	return writeJSONAtomic(f.root, fileSummaries, list)
+	outcome, _, err := f.writeJSONWithOutcome(f.root, fileSummaries, list)
+	return outcome, err
 }
 
 func (f *FileStore) sweepOrphanedStaging() error {
@@ -332,7 +770,8 @@ func (f *FileStore) loadOrInitIdentity(tenant, subject string) error {
 	}
 	raw, err := os.ReadFile(idPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return writeJSONAtomic(f.root, fileIdentity, identityRecord{Tenant: tenant, Subject: subject})
+		_, _, err := f.writeJSONWithOutcome(f.root, fileIdentity, identityRecord{Tenant: tenant, Subject: subject})
+		return err
 	}
 	if err != nil {
 		return err
@@ -373,11 +812,29 @@ func readOptionalJSON[T any](path string, dst *T) (bool, error) {
 }
 
 func (f *FileStore) loadStateFromDisk() error {
-	// Load revocations before summaries or generations so suppressed items never surface.
+	// Load revocations and any unresolved pending-revoke WAL BEFORE summaries or generations
+	// so suppressed items never surface even if power loss restored an older revocations.json.
 	var revs []Revocation
-	if ok, err := readOptionalJSON(filepath.Join(f.root, fileRevocations), &revs); err != nil {
+	hasRevs, err := readOptionalJSON(filepath.Join(f.root, fileRevocations), &revs)
+	if err != nil {
 		return err
-	} else if ok {
+	}
+	var pendingRevs []Revocation
+	hasPending, err := readOptionalJSON(filepath.Join(f.root, filePendingRevoke), &pendingRevs)
+	if err != nil {
+		return err
+	}
+	if hasPending {
+		if len(pendingRevs) == 0 {
+			return fmt.Errorf("%w: empty pending revocation intent %s", ErrAudienceMismatch, filePendingRevoke)
+		}
+		revs, err = mergeRevocations(revs, pendingRevs, f.store.tenant, f.store.subject)
+		if err != nil {
+			return err
+		}
+		hasRevs = len(revs) > 0
+	}
+	if hasRevs {
 		f.store.revocations = revs
 		rp, rperr := faristore.TryPlanRevocationLoad(uint64(len(revs)))
 		if rperr != nil {
@@ -386,6 +843,11 @@ func (f *FileStore) loadStateFromDisk() error {
 		f.store.revEpoch = rp.RevEpoch
 		if rp.UpdatePolicy {
 			f.store.policyRev = rp.PolicyRev
+		}
+	}
+	if hasPending {
+		if _, _, rerr := f.writeJSONWithOutcome(f.root, fileRevocations, revs); rerr != nil {
+			return fmt.Errorf("replay %s: %w", filePendingRevoke, rerr)
 		}
 	}
 
@@ -416,6 +878,11 @@ func (f *FileStore) loadStateFromDisk() error {
 	} else if ok {
 		for _, sum := range list {
 			_ = f.store.PutDerivedSummary(sum)
+		}
+	}
+	if hasPending {
+		if _, serr := f.persistSummariesLocked(); serr != nil {
+			return fmt.Errorf("replay %s summaries: %w", filePendingRevoke, serr)
 		}
 	}
 
@@ -484,6 +951,12 @@ func (f *FileStore) loadStateFromDisk() error {
 		}
 	}
 
+	if hasPending {
+		if _, rerr := f.restorePendingRevokesLocked(nil); rerr != nil {
+			return fmt.Errorf("clear %s: %w", filePendingRevoke, rerr)
+		}
+	}
+
 	return nil
 }
 
@@ -513,76 +986,67 @@ func loadVerifiedGenerationDir(dir string) (Generation, error) {
 	return gen, json.Unmarshal(rawGen, &gen)
 }
 
-func writeJSONAtomicBytes(dir, filename string, v any) ([]byte, error) {
+func (f *FileStore) writeJSONWithOutcome(dir, filename string, v any) (durable.Outcome, []byte, error) {
 	raw, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		return nil, err
+		return durable.OutcomeNotReplaced, nil, err
 	}
 	raw = append(raw, '\n')
-	return raw, writeFileAtomic(dir, filename, raw)
+	outcome, werr := f.writeFileWithOutcome(dir, filename, raw)
+	return outcome, raw, werr
+}
+
+func (f *FileStore) writeFileWithOutcome(dir, filename string, data []byte) (durable.Outcome, error) {
+	return writeFileAtomicWith(f.replacer, dir, filename, data)
 }
 
 func writeJSONAtomic(dir, filename string, v any) error {
-	_, err := writeJSONAtomicBytes(dir, filename, v)
-	return err
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	_, werr := writeFileAtomicWith(nil, dir, filename, raw)
+	return werr
 }
 
-func writeFileAtomic(dir, filename string, data []byte) error {
+func writeFileAtomicWith(replacer *durable.Replacer, dir, filename string, data []byte) (durable.Outcome, error) {
 	aw, awerr := faristore.TryPlanAtomicWriteTarget(filename)
 	if awerr != nil || !aw.Ok {
-		return fmt.Errorf("%w: unsafe path segment %q", ErrPathViolation, filename)
+		return durable.OutcomeNotReplaced, fmt.Errorf("%w: unsafe path segment %q", ErrPathViolation, filename)
 	}
 	if err := checkDirSafe(dir); err != nil {
-		return err
+		return durable.OutcomeNotReplaced, err
 	}
 	target := filepath.Join(dir, filename)
 	if err := checkFileSafe(target); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return durable.OutcomeNotReplaced, err
 	}
 
-	tmp, err := os.CreateTemp(dir, aw.TmpPattern)
-	if err != nil {
-		return err
+	res, err := replacer.ReplaceFile(target, data, durable.Options{
+		TempPattern: aw.TmpPattern,
+		Perm:        0o600,
+	})
+	if err == nil {
+		return durable.OutcomeDurable, nil
 	}
-	tmpPath := tmp.Name()
-	success := false
-	defer func() {
-		if !success {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		return err
+	if res.Outcome == durable.OutcomeNotReplaced || durable.IsNotReplaced(err) {
+		return durable.OutcomeNotReplaced, err
 	}
-	for written := 0; written < len(data); {
-		n, werr := tmp.Write(data[written:])
-		written += n
-		if werr != nil {
-			return werr
-		}
-	}
-	if err := tmp.Sync(); err != nil {
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return err
-	}
-	success = true
-	return syncDir(dir)
+	return durable.OutcomeDurabilityUnknown, err
 }
 
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
+func (f *FileStore) syncDirUnknown(dir string) error {
+	if err := f.replacer.SyncDir(dir); err != nil {
+		return &durable.Error{
+			Outcome: durable.OutcomeDurabilityUnknown,
+			Phase:   durable.PhaseSyncDir,
+			Target:  dir,
+			Dir:     dir,
+			Err:     err,
+		}
 	}
-	defer d.Close()
-	return d.Sync()
+	return nil
 }
 
 func checkNodeSafe(path string, info os.FileInfo, expectDir bool) error {

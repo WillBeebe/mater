@@ -2,7 +2,7 @@
 
 The short version is in the [README](README.md).
 
-**Standalone Go library, v0.1.0.** Mater is an embeddable, stdlib-only Go 1.25+ library. An **Ada** is one running invocation, from recovery to release. A **scope** survives it. A model is an optional worker, never the owner of the scope. Replacing the worker or restarting the process must not recreate an outstanding request.
+**Standalone Go library, v0.3.0.** Mater is an embeddable, stdlib-only Go 1.25+ library. An **Ada** is one running invocation, from recovery to release. A **scope** survives it. A model is an optional worker, never the owner of the scope. Replacing the worker or restarting the process must not recreate an outstanding request.
 
 Consider switching from build 17 to 18 while a reader is busy. Recompute the reader's answer. If someone has already commissioned a review, however, keep that commission and check its outcome. The same loop supports both; the host chooses which rule applies before it starts.
 
@@ -44,8 +44,10 @@ See the [Go contract](mater.go). `mater.New(scope, host, decide, limits)` and `m
 | [decision](decision/cache.go) | Compatibility helper for reasoning versions (3 golden SHA-256 vectors) and attempt tracking. Preserves Nectere v2.0.0 API. |
 | [taskpoll](taskpoll/poll.go) | Stream silence and hard deadline with pinned [Fari source](taskpoll/progress_live.fari), generated Go, source-pin check, and parity oracle. Preserves Nectere v2.0.0 API. |
 | [effect](effect/recovery.go) | Pure classification of interrupted operations (`Recover`) and shadow parity comparison ([compare.go](effect/compare.go): `Comparison`, `Compare`, `CompareRecovery`). No authority to execute. |
-| [memory](memory/types.go) | Pure stdlib, identity-bound, rebuildable local memory engine (`Store`, atomic on-disk `FileStore`, `Engine`) separating historical attribution from live ledger duties and advisory forecasts across invariants M01–M14. |
-| [contracttest](contracttest/recovery.go) | Reusable **53-check** conformance harness: `Compatibility` (3 vectors), `Recovery` (R01–R20), `Projections` (P01–P04), `Operations` (O01–O12), and `Memory` (M01–M14), verified against reference implementations in [conformance_test.go](contracttest/conformance_test.go). |
+| [durable](durable/replace.go) | Phase-aware single-file atomic replacement (`Replacer`, `ReplaceFile`, `SyncDir`) with `OutcomeNotReplaced`, `OutcomeDurabilityUnknown`, and `OutcomeDurable` crash boundaries and mockable `FS`/`OSFS` fault hooks. |
+| [memory](memory/types.go) | Pure stdlib, identity-bound, rebuildable local memory engine (`Store`, atomic on-disk `FileStore`, 20-method `Engine`) separating historical attribution from live ledger duties and advisory forecasts across invariants M01–M14, plus repeatable [SnapshotSource](memory/snapshot.go) ingestion, [RevocationObservable](memory/invalidation.go) scoped invalidation, `durable` WAL crash recovery (`revocations.pending.json`), and ledger-preserving `RollbackGeneration`. |
+| [projection](projection/projection.go) | Read-only Mater Projection host (`View`, [FencedView](projection/invalidation.go), `InvalidationHub`, `AttachToHub`, `AttachInvalidation`) executing loader I/O lock-free with synchronous revocation invalidation, epoch/`attachGen` fencing, and idempotent close/stop auto-detachment. |
+| [contracttest](contracttest/recovery.go) | Reusable **53-check** core conformance harness (`Compatibility` C01–C03, `Recovery` R01–R20, `Projections` P01–P04, `Operations` O01–O12, `Memory` M01–M14 verified in [conformance_test.go](contracttest/conformance_test.go)) plus **19 additive checks** (`SnapshotIngestion` I01–I07, `ProjectionInvalidation` P05–P10, `MemoryDurability` D01–D06). |
 
 ## Verification
 
@@ -53,6 +55,6 @@ See the [Go contract](mater.go). `mater.New(scope, host, decide, limits)` and `m
 GOWORK=off GOPROXY=off make verify
 ```
 
-`make verify` enforces the stdlib-only dependency invariant (`check-deps`), runs `go vet ./...`, and runs all package tests and all 53 conformance checks with `-race -shuffle=on`.
+`make verify` enforces the stdlib-only dependency invariant (`check-deps`), runs `go vet ./...`, and runs all package tests (including the additive `I`, `P`, and `D` contract suites) plus all 53 core conformance checks (`make conformance`) with `-race -shuffle=on`.
 
 **Next:** [Host integration and conformance guide](INTEGRATION.md) and [contributor guidelines](AGENTS.md).

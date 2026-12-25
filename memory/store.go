@@ -32,6 +32,7 @@ type Store struct {
 	revocations []Revocation
 	summaries   map[string]DerivedSummary
 	forecasts   []AdvisoryForecast
+	subs        revocationHub
 }
 
 // NewStore creates an identity-bound in-memory Store for a single (tenant, subject).
@@ -441,10 +442,38 @@ func (s *Store) GetDerivedSummary(audience Audience, key, pin string) (DerivedSu
 }
 
 func (s *Store) Revoke(rev Revocation) error {
+	dispatch, err := s.revokeAndCollect(rev)
+	if err != nil {
+		return err
+	}
+	dispatch()
+	return nil
+}
+
+// revokeAndCollect validates and commits rev at the in-memory mutation boundary
+// under s.mu, atomically advancing matching subscriber epochs before releasing
+// s.mu. The returned dispatch closure invokes matching invalidation callbacks
+// with zero store or hub locks held. Identical non-empty rev.ID retries are
+// idempotent (no duplicate revocation or double revEpoch bump); conflicting
+// reuse of an existing rev.ID fails closed.
+func (s *Store) revokeAndCollect(rev Revocation) (func(), error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := validateRevocation(s.tenant, s.subject, rev); err != nil {
-		return err
+		return nil, err
+	}
+	if rev.ID != "" {
+		for _, existing := range s.revocations {
+			if existing.ID == rev.ID {
+				if sameRevocationScope(existing, rev) {
+					return func() {}, nil
+				}
+				return nil, fmt.Errorf("%w: conflicting revocation id %q", ErrAudienceMismatch, rev.ID)
+			}
+		}
+	}
+	if s.revEpoch == ^uint64(0) {
+		return nil, fmt.Errorf("%w: revocation epoch overflow", ErrRevoked)
 	}
 	if rev.RevokedAt.IsZero() {
 		rev.RevokedAt = time.Now().UTC()
@@ -456,13 +485,13 @@ func (s *Store) Revoke(rev Revocation) error {
 	}
 	polRev, err := faristore.TryRevocationPolicyRevision(s.revEpoch + 1)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	nextRevs := append(slices.Clone(s.revocations), rev)
 	gen, hasActive := s.generations[s.activeID]
 	if s.activeID != "" && hasActive {
 		if err := filterGenerationRevocations(&gen, nextRevs); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	s.revocations, s.revEpoch, s.policyRev = nextRevs, s.revEpoch+1, polRev
@@ -509,7 +538,7 @@ func (s *Store) Revoke(rev Revocation) error {
 	if s.activeID != "" && hasActive {
 		s.generations[s.activeID] = gen
 	}
-	return nil
+	return s.subs.prepare(matchRevocationScope(rev)), nil
 }
 
 func (s *Store) RecordForecast(f AdvisoryForecast) error {

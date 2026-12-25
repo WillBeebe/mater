@@ -1,6 +1,6 @@
 # Embedding Mater without moving authority
 
-**Contract v0.1 · adapter guide.** Start with the wake loop, a read-only shadow projection, or the pure effect recovery comparison. Import `github.com/WillBeebe/mater` (or its stdlib-only subpackages `activity`, `decision`, `taskpoll`, `effect`, `memory`, and `contracttest`). During local multi-repo development point an unpublished `replace` directive at a sibling checkout; pin immutable tagged versions (`v0.1.0+`) before release. No repository has to import a peer's `internal` packages.
+**Contract v0.1 · adapter guide.** Start with the wake loop, a read-only shadow projection, or the pure effect recovery comparison. Import `github.com/WillBeebe/mater` (or its stdlib-only subpackages `activity`, `decision`, `taskpoll`, `effect`, `durable`, `memory`, `projection`, and `contracttest`). During local multi-repo development use a `go.work` workspace (`GOWORK`) across sibling checkouts so every `go.mod` stays `replace`-free; pin immutable tagged releases (`v0.3.0+`) before release. No repository has to import a peer's `internal` packages.
 
 ## First integration
 
@@ -56,15 +56,90 @@ An ordinary negative lookup is not proof of absence. A lost start on a receiver 
 
 ### Rebuildable local memory (`mater/memory`)
 
-Package [memory](memory/types.go) implements an identity-bound, rebuildable local memory engine (`Store` in memory and atomic `FileStore` on disk via temp + fsync + rename + `SHA256SUMS` verification) satisfying invariants M01–M14:
+Package [memory](memory/types.go) implements an identity-bound, rebuildable local memory engine (`Store` in memory and atomic `FileStore` on disk via `mater/durable` replacement + `SHA256SUMS` verification) satisfying invariants M01–M14 plus additive ingestion, invalidation, and durability contracts:
 
 - Separates attributed historical evidence (`Evidence`, `Episode`, `Correction`, `Relationship` with `GrantsAuthority() == false`), live authoritative operational duties (`Ledger`, `Duty`, `Receipt`), and isolated `AdvisoryForecast` entries (`Observed == false`, `Promotable == false`).
-- Performs deterministic bounded paged imports (`PagedSource`, `StaticSource`) with exact per-candidate accounting (`Indexed + Excluded + Duplicates + Quarantined == Total`), late-closure catch-up below high-water cursors, primary-over-lossy-export precedence, cross-placement conflict blocking regardless of wall clock, and fail-closed missing/inaccessible required sources.
-- Enforces strict `(Tenant, Subject, Principal, Conversation, Purpose, Task)` isolation, first-wake budget ceilings that never clip mandatory vetoes/corrections/duties, instant revocation across both excerpts and cached `DerivedSummary` entries before refresh, and rollback that preserves the live operational `Ledger`.
+- Performs deterministic bounded imports (`SnapshotSource` or `PagedSource`) with exact per-candidate accounting (`Indexed + Excluded + Duplicates + Quarantined == Total`), late-closure catch-up below high-water cursors, primary-over-lossy-export precedence, cross-placement conflict blocking regardless of wall clock, and fail-closed missing/inaccessible required sources.
+- Enforces strict `(Tenant, Subject, Principal, Conversation, Purpose, Task)` isolation, first-wake budget ceilings that never clip mandatory vetoes/corrections/duties, instant revocation across both excerpts and cached `DerivedSummary` entries before refresh, and rollback (`RollbackGeneration`) that switches `CURRENT` while preserving the live operational `Ledger` and `Revocations`.
+
+#### `SnapshotSource` vs `PagedSource` selection
+
+`Engine.BuildGeneration` automatically upgrades sources via type assertion (`reader.(memory.SnapshotSource)`) and falls back to legacy [PagedSource](memory/types.go) when an adapter only implements paged reads:
+
+| Interface | Use when | Session & cursor guarantees |
+| --- | --- | --- |
+| [SnapshotSource](memory/snapshot.go) | Adapter serves mutable databases, replacement bundles, or multi-page exports where key shifts or schema changes can tear pagination (`I01`–`I07`). | Opens one repeatable `SnapshotSession` per source (`OpenSnapshot`), checks non-empty / non-count-only `ReadBoundary` (`IsCountOnlyBoundary`), enforces schema matching (`entry.SchemaFingerprint`) and zero page-to-page boundary/schema drift (`ErrSnapshotDrift`), bounds pages/items/bytes (`SnapshotLimits`, default `100000` max pages, `ErrSnapshotLimitExceeded`), and always invokes `Close()`. |
+| [PagedSource](memory/types.go) | Adapter exposes an already-consistent immutable append stream and existing callers should stay untouched. | Treated as `SourceModeDurableJournal`; preserves drop-in compatibility via legacy paging without requiring `OpenSnapshot`. |
+
+`SnapshotMeta.Mode` governs incremental cursor retention during `BuildOptions{Incremental: true}`:
+- `SourceModeDurableJournal`: stable append log. Retains `HighWaterSeq` and `OpenKeys` cursors only while `SnapshotMeta.Epoch` matches the prior build's baseline; an epoch change forces `PageCursor{}` (full rescan).
+- `SourceModeReplacement`: full-state snapshot export (`!AllowsIncrementalCursor()`). Always forces `PageCursor{}` on incremental rebuilds and zeroes `SourceCoverage.Cursor` so deleted records never linger.
+
+```go
+src := memory.NewStaticSnapshotSource(memory.SourceModeReplacement)
+src.SetSchema("schema/example-v1")
+src.AddOrUpdate(memory.SourceRecord{
+	SourceID: "journal-main", Placement: "local", Lineage: "lin-main", Role: memory.RolePrimary,
+	RecordKey: "rk-1", LogicalID: "log-1", Version: 1, Seq: 1, Status: memory.RecordClosed,
+	Tenant: "tenant-example", Subject: "subject-example", Principal: "reader-example",
+	Conversation: "conv-1", Purpose: "recall", Author: "writer-example",
+	Attribution: memory.AttributionSelf, Body: "synthetic observation",
+})
+
+gen, err := store.BuildGeneration(ctx, manifest, map[string]memory.PagedSource{
+	memory.SourceKey("journal-main", "local"): src,
+}, memory.BuildOptions{AutoActivate: true})
+```
+
+#### Live revocation propagation (`RevocationObservable`)
+
+To preserve backward compatibility with existing hosts and test doubles, the 20-method `memory.Engine` interface is unchanged. Hosts that cache read projections attach via optional [RevocationObservable](memory/invalidation.go), implemented by both `*memory.Store` and `*memory.FileStore`:
+
+- `RevocationEpoch() uint64` and `SubscribeRevocation(scope Audience, onInvalidate func()) (epoch func() uint64, detach func())` expose monotonic epochs and scoped callbacks, paired with `RevocationSubscriberCount() int` for leak checks.
+- **H5 empty-purpose soundness**: `matchRevocationScope` matches `Tenant`, `Subject`, `Principal`, and `Conversation` symmetrically with empty wildcards, and **never** excludes solely on `Purpose` (`rev.Purpose != scope.Purpose`), ensuring derived projections cannot read suppressed evidence under a secondary purpose.
+- **Atomic mutation boundary & lock-free dispatch**: `RevocationEpoch()` and each matching subscription's lock-free `epoch()` reader advance atomically inside the in-memory revocation mutation boundary before the store lock unlocks (leaving nonmatching subscribers' epochs unchanged); matching `onInvalidate` callbacks then run synchronously before `Revoke` returns with zero store or hub locks held (so observers may query the engine or call `detach()` directly inside `onInvalidate`).
+
+#### Compatibility and `FileStore` rollback guarantees
+
+- Staging writes validate manifest, sources, and `SHA256SUMS` under `staging/*.tmp` before swapping `CURRENT`; aborted builds or validation failures leave the active generation, `CURRENT`, and `Ledger` unchanged, and abandoned temp directories are swept on reopen.
+- [FileStore](memory/filestore.go) preserves existing `0600` file / `0700` directory modes, 2-space JSON + trailing newline serialization, `identity.json` checks, and legacy on-disk fixtures (defaulting omitted optional fields cleanly).
+
+### Projection invalidation and detachment lifecycle (`mater/projection`)
+
+Package [projection](projection/projection.go) provides `View` (`New`, `NewWithOptions`) and the fenced subscription stack (`FencedView`, `FencedOptions`, `InvalidationHub[K]`, `Subscription` in [invalidation.go](projection/invalidation.go)) so long-lived hosts can bind projections directly to `RevocationObservable` without retain leaks or stale commits:
+
+- **Detachment lifecycle**: `projection.AttachToHub(hub, key, view)` or `view.AttachInvalidation(epoch, detach)` binds a view to a hub or memory engine. Calling either replaces any prior subscription, increments the internal `attachGen` fence, and synchronously clears any prior pin/approval and cached value—so callers must invoke `Approve` or `ApproveSilent` **after** attaching. Both `Close()` and `Run` exit (`StateStopped`) detach the active subscription idempotently, leaving `0` retained subscribers.
+- **ABA & load fencing**: `Approve` / `ApproveSilent` / `Revoke` synchronously invalidate cached results under the state mutex, while `Recover` snapshots `(epoch, attachGen, revision, pin)`, `Next` runs loader I/O lock-free, and `Commit` rejects publication with `Stale` if an intervening approve, revoke, or reattachment altered any fence token.
+
+```go
+view, err := projection.NewFencedWithHooks(scope, limits, projection.FencedOptions[Output]{
+	OnPublish: func(_ mater.Guard, out Output) { metricsHook(out) },
+}, loadFn, decideFn)
+if err != nil {
+	return err
+}
+defer view.Close() // idempotently detaches the active subscription on close or StateStopped
+
+epochFn, detach := obs.SubscribeRevocation(audience, view.Revoke)
+view.AttachInvalidation(epochFn, detach)
+view.Approve("pin-example") // approve after AttachInvalidation, which clears prior pins
+```
+
+### Phase-aware single-file durability (`mater/durable`)
+
+Package [durable](durable/replace.go) extracts atomic create-temp / chmod (`0o600` default) / write / fsync / close / rename / directory-sync replacement into a reusable primitive (`Replacer`, `ReplaceFile`, `SyncDir`, mockable `FS` / `OSFS`) with an explicit phase-aware outcome split:
+
+| Phase range | Returned classification | Target disk state & caller rule |
+| --- | --- | --- |
+| `PhaseValidate` .. `PhaseRename` | `OutcomeNotReplaced` (`IsNotReplaced(err)`) | Temp file cleaned up; prior target intact. Safe to roll back in-memory state and retry. |
+| `PhaseOpenDir`, `PhaseSyncDir`, `PhaseCloseDir` | `OutcomeDurabilityUnknown` (`IsDurabilityUnknown(err)`) | Rename already exposed the new file on disk, but parent dir sync failed or is uncertain. **Never** blindly roll back in-memory commits or resurrect suppressed entries; fail closed or reconcile against disk on reopen. |
+| `PhaseComplete` | `OutcomeDurable` (`Result.Replaced() && Result.Durable()`) | Both file contents and parent directory entry are synced. Safe to clear pending intent WALs. |
+
+`memory.FileStore` routes generation promotion, `CURRENT`, `ledger.json`, `summaries.json`, `forecasts.json`, and revocation persistence through `durable.Replacer`. `FileStore.Revoke` writes a `0600` pending intent WAL (`revocations.pending.json`) before updating `revocations.json` and purging cached `summaries.json`: clean pre-rename rollbacks (with the pending WAL cleanly unwound) preserve both prior state and `RevocationEpoch()`, whereas post-rename `OutcomeDurabilityUnknown` or un-unwound WAL faults fail closed and keep suppressed data blocked across reopen via pending WAL replay/rejection.
 
 ### Reusable conformance suite (`mater/contracttest`)
 
-Hosts can plug directly into Mater's 53-check conformance harness in tests:
+Hosts can plug directly into Mater's **53-check** core conformance harness (`make conformance`, keeping full backward parity) and **19 additive checks** (3 suites wired in package tests and executed by `make verify`):
 
 | Suite | Checks | What it verifies |
 | --- | --- | --- |
@@ -73,6 +148,9 @@ Hosts can plug directly into Mater's 53-check conformance harness in tests:
 | `contracttest.Projections(t, h)` | 4 (`P01`–`P04`) | Superseded pin invalidation, damaged/revoked pin abstention, missed-wake reconciliation with zero idle computes, and signal coalescing without dropping queued work. |
 | `contracttest.Operations(t, h)` | 12 (`O01`–`O12`) | Request replay, decision/operation IDs, tuple digest injectivity, fence validation, budget conservation, lost commit ack recovery, stale backoff, drain timeout custody, bad snapshot rejection, witness/purpose checks, window finality, and checkpoint repair + monotone grant narrowing. |
 | `contracttest.Memory(t, h)` | 14 (`M01`–`M14`) | Identity binding, missing/inaccessible fail-closed, cross-placement conflict blocking, >500-row paged import & rebuild digest parity, late-closure catch-up, local precedence, attribution/fixture filtering, audience isolation, first-wake receipts & budget protection, instant revocation, forecast isolation, rollback preserving live ledger, and concurrent race safety. |
+| [contracttest.SnapshotIngestion(t, h)](contracttest/ingestion.go) | 7 (`I01`–`I07`) | **Additive:** boundary/schema drift & count-only rejection (`I01`), mid-scan key shift & replacement cursor reset (`I02`), non-advancing/oversized/missing pages & 100k ceiling (`I03`), single/multi-source byte & item budgets (`I04`–`I05`), journal vs replacement cap retry (`I06`), cancellation & idempotent `Close()` (`I07`). |
+| [contracttest.ProjectionInvalidation(t, h)](contracttest/invalidation.go) | 6 (`P05`–`P10`) | **Additive:** lock-free ABA `attachGen`/revision fencing (`P05`), error/oversize fail-closed invalidation (`P06`), ordered drain/`Release`/`Close` (`P07`), `Engine`-coupled lock-free scoped observer re-entrancy (`P08`), deterministic in-flight load revoke (`P09`), multi-view H5 soundness & `AttachedCount` detach (`P10`). |
+| [contracttest.MemoryDurability(t, h)](contracttest/durability.go) | 6 (`D01`–`D06`) | **Additive:** atomic staged generation promotion & `CURRENT` faults (`D01`), `UpdateLedger`/`PutDerivedSummary`/`RecordForecast` rollback & retry (`D02`), activate/rollback persistence (`D03`), `Revoke` fault atomicity without resurrection & single epoch advance (`D04`), orphan sweep & corruption fail-closed (`D05`), identity & symlink/traversal rejection (`D06`). |
 
 ## Catena placement
 
@@ -84,7 +162,7 @@ Active module integrations (`github.com/WillBeebe/mater`) currently live in Nect
 | Eventum | Cross-workflow schedules, missed ticks, joins and downstream delivery. If it owns a job, track submission and receipt only. Never add a competing timer. |
 | Fari | Finality and purpose-bound observations. Previews or absent required tracks cannot authorize a slot. Require every mandatory stream and reject incompatible proof purposes. |
 | Memoria and Cogitamus | Advisory facts about a pinned study or a proposed plan, never grants. Keep Memoria's root `go.mod` zero-dep and host Mater watchers in a nested module (`memoria/mater`). |
-| Catena Ada | Runnable host combining read-only release readings, pinned Memoria room projections, rebuildable `mater/memory` engine, and bounded `Obligation` outbox recovery. |
+| Catena Ada | Runnable host combining read-only release readings, pinned Memoria room projections (`projection.FencedView` bound to `memory.RevocationObservable`), rebuildable `mater/memory` engine, `durable`-backed local outbox store, and bounded `Obligation` recovery. |
 | Nexum, Fides, Speculum and Comlink | Task leases, review and settlement, standing, build verification, and transport consent stay under their existing controls. |
 
 ## Cutover and feedback

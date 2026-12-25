@@ -50,18 +50,23 @@ export record CandidateMeta
     role: Utf8<0, 32>
     lossy: Bool
     tie_rank: Int64
+    source_rec_key: Utf8<0, 64>
     content_digest: Utf8<0, 64>
     claim_ref: Utf8<0, 64>
     supersedes: Utf8<0, 64>
     build: Int64
     verdict: Utf8<0, 64>
     status: Utf8<0, 32>
+    carried: Bool
 end
 
 export record PriorGroupMeta
     group_key: Utf8<0, 64>
     prior_idx: Int64
     version: UInt64
+    role: Utf8<0, 32>
+    lossy: Bool
+    source_rec_key: Utf8<0, 64>
     content_digest: Utf8<0, 64>
     status: Utf8<0, 32>
 end
@@ -353,7 +358,7 @@ export pure fn bind_and_track_page_chunk(
         let open_act: Int8 = if str_eq(r.status, "open") then
             if r.has_effective_key then 1i8 else 0i8 end
         else
-            if str_eq(r.status, "closed") || str_eq(r.status, "deleted") then -1i8 else 0i8 end
+            if str_eq(r.status, "closed") || str_eq(r.status, "deleted") || str_eq(r.status, "") then -1i8 else 0i8 end
         end
         let act: BoundRecordAction = BoundRecordAction {
             orig_idx: r.orig_idx,
@@ -394,8 +399,8 @@ pure fn cmp_candidate_priority(a: CandidateMeta, b: CandidateMeta) -> Int8
     end
 end
 
-pure fn closed_version_conflict(cur_ver: UInt64, prev_ver: UInt64, cur_digest: Utf8<0, 64>, prev_digest: Utf8<0, 64>, cur_status: Utf8<0, 32>, prev_status: Utf8<0, 32>) -> Bool
-    cur_ver <= prev_ver && (!str_eq(cur_digest, prev_digest) || !str_eq(cur_status, prev_status))
+export pure fn closed_version_conflict(cur_ver: UInt64, prev_ver: UInt64, cur_digest: Utf8<0, 64>, prev_digest: Utf8<0, 64>, cur_status: Utf8<0, 32>, prev_status: Utf8<0, 32>, same_record: Bool) -> Bool
+    cur_ver <= prev_ver && (!str_eq(cur_digest, prev_digest) || (same_record && !str_eq(cur_status, prev_status)))
 end
 
 record ResolveAcc
@@ -440,20 +445,35 @@ pure fn flush_candidate_batch(
         cur
     else
         let fallback_cand: CandidateMeta = CandidateMeta {
-            orig_idx: -1i64, source_idx: -1i64, group_key: "", version: 0u64, role: "", lossy: false, tie_rank: 0i64, content_digest: "", claim_ref: "", supersedes: "", build: 0i64, verdict: "", status: "",
+            orig_idx: -1i64, source_idx: -1i64, group_key: "", version: 0u64, role: "", lossy: false, tie_rank: 0i64, source_rec_key: "", content_digest: "", claim_ref: "", supersedes: "", build: 0i64, verdict: "", status: "", carried: false,
         }
         let fallback_prior: PriorGroupMeta = PriorGroupMeta {
-            group_key: "", prior_idx: -1i64, version: 0u64, content_digest: "", status: "",
+            group_key: "", prior_idx: -1i64, version: 0u64, role: "", lossy: false, source_rec_key: "", content_digest: "", status: "",
         }
         let has_prev: Bool = prior_map.has(gk)
         let prev: PriorGroupMeta = prior_map.get(gk).unwrap_or(fallback_prior)
-        # Check closed-record modification in exact scan order before priority sorting.
-        let closed_hit: (Bool, CandidateMeta) = if has_prev && str_eq(prev.status, "closed") then
-            fold scan_batch init (false, fallback_cand) max_steps 256 |st, c|
+        let batch: Seq<CandidateMeta, 0, 256> = if scan_batch.len() > 1u64 then scan_batch.sort(cmp_candidate_priority) else scan_batch end
+        let top: CandidateMeta = batch.get(0u64).unwrap_or(fallback_cand)
+        let part0: TierPartitionAcc = TierPartitionAcc { auth: [], lower: [] }
+        let part: TierPartitionAcc = fold batch init part0 max_steps 256 |p, c|
+            if candidate_in_auth_tier(c.role, c.lossy, top.role, top.lossy) then
+                fold_continue(TierPartitionAcc { auth: append_cand(p.auth, c), lower: p.lower })
+            else
+                fold_continue(TierPartitionAcc { auth: p.auth, lower: append_cand(p.lower, c) })
+            end
+        end
+        # Check closed-record modification ONLY on candidates in the same authority tier as prev
+        # (and count status changes ONLY when the candidate is the same source record as prev),
+        # so open cross-placement replicas and lower-tier lossy exports superseded by an
+        # authoritative record at the same version never raise spurious closed conflicts.
+        let auth_closed: (Bool, CandidateMeta) = if has_prev && str_eq(prev.status, "closed") then
+            fold part.auth init (false, fallback_cand) max_steps 256 |st, c|
                 if st.0 then
                     fold_break(st)
                 else
-                    if closed_version_conflict(c.version, prev.version, c.content_digest, prev.content_digest, c.status, prev.status) then
+                    let same_tier: Bool = candidate_in_auth_tier(c.role, c.lossy, prev.role, prev.lossy)
+                    let same_rec: Bool = !str_eq(c.source_rec_key, "") && str_eq(c.source_rec_key, prev.source_rec_key)
+                    if !c.carried && (same_tier || same_rec) && closed_version_conflict(c.version, prev.version, c.content_digest, prev.content_digest, c.status, prev.status, same_rec) then
                         fold_break((true, c))
                     else
                         fold_continue(st)
@@ -463,8 +483,22 @@ pure fn flush_candidate_batch(
         else
             (false, fallback_cand)
         end
-        if closed_hit.0 then
-            let hit_c: CandidateMeta = closed_hit.1
+        if auth_closed.0 then
+            # Preserve exact scan-order attribution across non-lossy modified closed records (#175.10),
+            # falling back to auth_closed.1 when the sole conflicting tier is lossy.
+            let non_lossy_hit: (Bool, CandidateMeta) = fold scan_batch init (false, fallback_cand) max_steps 256 |st, c|
+                if st.0 then
+                    fold_break(st)
+                else
+                    let same_rec: Bool = !str_eq(c.source_rec_key, "") && str_eq(c.source_rec_key, prev.source_rec_key)
+                    if !c.carried && !c.lossy && closed_version_conflict(c.version, prev.version, c.content_digest, prev.content_digest, c.status, prev.status, same_rec) then
+                        fold_break((true, c))
+                    else
+                        fold_continue(st)
+                    end
+                end
+            end
+            let hit_c: CandidateMeta = if non_lossy_hit.0 then non_lossy_hit.1 else auth_closed.1 end
             let conf: GroupConflictOut = GroupConflictOut {
                 is_closed_conflict: true,
                 rep_orig_idx: hit_c.orig_idx,
@@ -473,26 +507,20 @@ pure fn flush_candidate_batch(
                 digest_orig_idxs: [hit_c.orig_idx],
                 reason: "closed record modified without version advance",
             }
-            let acct2: Map<Int64, SourceAccountDelta, 256> = fold scan_batch init cur.acct max_steps 256 |am, c|
-                fold_continue(bump_source_acct(am, c.source_idx, 0i64, 0i64, 1i64))
+            let qres: (Map<Int64, SourceAccountDelta, 256>, Int64) = fold batch init (cur.acct, cur.quarantined_total) max_steps 256 |st, c|
+                if c.carried then
+                    fold_continue(st)
+                else
+                    fold_continue((bump_source_acct(st.0, c.source_idx, 0i64, 0i64, 1i64), st.1 + 1i64))
+                end
             end
             ResolveAcc {
                 ..cur,
                 conflicts: append_conflict(cur.conflicts, conf),
-                acct: acct2,
-                quarantined_total: cur.quarantined_total + (scan_batch.len() as Int64),
+                acct: qres.0,
+                quarantined_total: qres.1,
             }
         else
-            let batch: Seq<CandidateMeta, 0, 256> = if scan_batch.len() > 1u64 then scan_batch.sort(cmp_candidate_priority) else scan_batch end
-            let top: CandidateMeta = batch.get(0u64).unwrap_or(fallback_cand)
-            let part0: TierPartitionAcc = TierPartitionAcc { auth: [], lower: [] }
-            let part: TierPartitionAcc = fold batch init part0 max_steps 256 |p, c|
-                if candidate_in_auth_tier(c.role, c.lossy, top.role, top.lossy) then
-                    fold_continue(TierPartitionAcc { auth: append_cand(p.auth, c), lower: p.lower })
-                else
-                    fold_continue(TierPartitionAcc { auth: p.auth, lower: append_cand(p.lower, c) })
-                end
-            end
             let cscan0: ConflictScanAcc = ConflictScanAcc {
                 has_conflict: false,
                 plc_seen: map_new<Int64, Bool, 256>(),
@@ -525,32 +553,44 @@ pure fn flush_candidate_batch(
                     digest_orig_idxs: cscan.dig_idxs,
                     reason: "conflicting record bodies across placements",
                 }
-                let acct2: Map<Int64, SourceAccountDelta, 256> = fold batch init cur.acct max_steps 256 |am, c|
-                    fold_continue(bump_source_acct(am, c.source_idx, 0i64, 0i64, 1i64))
+                let qres: (Map<Int64, SourceAccountDelta, 256>, Int64) = fold batch init (cur.acct, cur.quarantined_total) max_steps 256 |st, c|
+                    if c.carried then
+                        fold_continue(st)
+                    else
+                        fold_continue((bump_source_acct(st.0, c.source_idx, 0i64, 0i64, 1i64), st.1 + 1i64))
+                    end
                 end
                 ResolveAcc {
                     ..cur,
                     conflicts: append_conflict(cur.conflicts, conf),
-                    acct: acct2,
-                    quarantined_total: cur.quarantined_total + (batch.len() as Int64),
+                    acct: qres.0,
+                    quarantined_total: qres.1,
                 }
             else
-                let acct1: Map<Int64, SourceAccountDelta, 256> = bump_source_acct(cur.acct, top.source_idx, 1i64, 0i64, 0i64)
+                let acct1: Map<Int64, SourceAccountDelta, 256> = if top.carried then cur.acct else bump_source_acct(cur.acct, top.source_idx, 1i64, 0i64, 0i64) end
+                let idx_delta: Int64 = if top.carried then 0i64 else 1i64 end
                 let auth_rest: Seq<CandidateMeta, 0, 256> = if part.auth.len() > 1u64 then part.auth.slice(1u64, part.auth.len()) else [] end
-                let acct2: Map<Int64, SourceAccountDelta, 256> = fold auth_rest init acct1 max_steps 256 |am, dup|
-                    fold_continue(bump_source_acct(am, dup.source_idx, 0i64, 1i64, 0i64))
+                let dup_res1: (Map<Int64, SourceAccountDelta, 256>, Int64) = fold auth_rest init (acct1, 0i64) max_steps 256 |st, dup|
+                    if dup.carried then
+                        fold_continue(st)
+                    else
+                        fold_continue((bump_source_acct(st.0, dup.source_idx, 0i64, 1i64, 0i64), st.1 + 1i64))
+                    end
                 end
-                let acct3: Map<Int64, SourceAccountDelta, 256> = fold part.lower init acct2 max_steps 256 |am, sub|
-                    fold_continue(bump_source_acct(am, sub.source_idx, 0i64, 1i64, 0i64))
+                let dup_res2: (Map<Int64, SourceAccountDelta, 256>, Int64) = fold part.lower init dup_res1 max_steps 256 |st, sub|
+                    if sub.carried then
+                        fold_continue(st)
+                    else
+                        fold_continue((bump_source_acct(st.0, sub.source_idx, 0i64, 1i64, 0i64), st.1 + 1i64))
+                    end
                 end
-                let dup_cnt: Int64 = (auth_rest.len() as Int64) + (part.lower.len() as Int64)
                 ResolveAcc {
                     winners: append_i64_256(cur.winners, top.orig_idx),
                     retained: append_str64_256(cur.retained, gk),
                     conflicts: cur.conflicts,
-                    acct: acct3,
-                    indexed_total: cur.indexed_total + 1i64,
-                    duplicates_total: cur.duplicates_total + dup_cnt,
+                    acct: dup_res2.0,
+                    indexed_total: cur.indexed_total + idx_delta,
+                    duplicates_total: cur.duplicates_total + dup_res2.1,
                     quarantined_total: cur.quarantined_total,
                 }
             end
@@ -790,12 +830,44 @@ export pure fn spec_builder_pipeline_ok() -> Bool
     let pb: PageBatchOut = bind_and_track_page_chunk(2u64, [
         PageRecordMeta { orig_idx: 0i64, has_source_id: false, has_placement: false, has_lineage: false, has_role: false, has_effective_key: true, seq: 5u64, status: "open" },
         PageRecordMeta { orig_idx: 1i64, has_source_id: true, has_placement: true, has_lineage: true, has_role: true, has_effective_key: true, seq: 3u64, status: "closed" },
+        PageRecordMeta { orig_idx: 2i64, has_source_id: true, has_placement: true, has_lineage: true, has_role: true, has_effective_key: true, seq: 4u64, status: "" },
     ])
-    let c_exp: CandidateMeta = CandidateMeta { orig_idx: 1i64, source_idx: 1i64, group_key: "g1", version: 1u64, role: "export", lossy: true, tie_rank: 1i64, content_digest: "d2", claim_ref: "c1", supersedes: "", build: 1i64, verdict: "", status: "closed" }
-    let c_pri: CandidateMeta = CandidateMeta { orig_idx: 0i64, source_idx: 0i64, group_key: "g1", version: 1u64, role: "primary", lossy: false, tie_rank: 0i64, content_digest: "d1", claim_ref: "c1", supersedes: "", build: 1i64, verdict: "", status: "closed" }
+    let c_exp: CandidateMeta = CandidateMeta { orig_idx: 1i64, source_idx: 1i64, group_key: "g1", version: 1u64, role: "export", lossy: true, tie_rank: 1i64, source_rec_key: "srk-exp", content_digest: "d2", claim_ref: "c1", supersedes: "", build: 1i64, verdict: "", status: "closed", carried: false }
+    let c_pri: CandidateMeta = CandidateMeta { orig_idx: 0i64, source_idx: 0i64, group_key: "g1", version: 1u64, role: "primary", lossy: false, tie_rank: 0i64, source_rec_key: "srk-pri", content_digest: "d1", claim_ref: "c1", supersedes: "", build: 1i64, verdict: "", status: "closed", carried: false }
+    let c_pri_auth: CandidateMeta = CandidateMeta { orig_idx: 0i64, source_idx: 0i64, group_key: "g1", version: 1u64, role: "primary", lossy: false, tie_rank: 0i64, source_rec_key: "srk-pri", content_digest: "d1", claim_ref: "c1", supersedes: "", build: 1i64, verdict: "", status: "closed", carried: false }
+    let c_rep_open: CandidateMeta = CandidateMeta { orig_idx: 3i64, source_idx: 3i64, group_key: "g1", version: 1u64, role: "replica", lossy: false, tie_rank: 1i64, source_rec_key: "srk-rep", content_digest: "d1", claim_ref: "c1", supersedes: "", build: 1i64, verdict: "", status: "open", carried: false }
+    let c_pri_reopen: CandidateMeta = CandidateMeta { orig_idx: 0i64, source_idx: 0i64, group_key: "g1", version: 1u64, role: "primary", lossy: false, tie_rank: 0i64, source_rec_key: "srk-pri", content_digest: "d1", claim_ref: "c1", supersedes: "", build: 1i64, verdict: "", status: "open", carried: false }
+    let c_pri_lossy_mut: CandidateMeta = CandidateMeta { orig_idx: 0i64, source_idx: 0i64, group_key: "g1", version: 1u64, role: "primary", lossy: true, tie_rank: 0i64, source_rec_key: "srk-pri", content_digest: "d-trunc", claim_ref: "c1", supersedes: "", build: 1i64, verdict: "", status: "closed", carried: false }
+    let c_pri_carried: CandidateMeta = CandidateMeta { orig_idx: 0i64, source_idx: 0i64, group_key: "g1", version: 1u64, role: "primary", lossy: false, tie_rank: 0i64, source_rec_key: "srk-pri", content_digest: "d1", claim_ref: "c1", supersedes: "", build: 1i64, verdict: "", status: "closed", carried: true }
     let rg: ResolveGroupsOut = resolve_candidate_groups_chunk([c_exp, c_pri], [])
+    let rg_carried: ResolveGroupsOut = resolve_candidate_groups_chunk([c_exp, c_pri_carried], [])
+    let rg_carried_prior: ResolveGroupsOut = resolve_candidate_groups_chunk([c_pri_carried], [
+        PriorGroupMeta { group_key: "g1", prior_idx: 9i64, version: 1u64, role: "primary", lossy: false, source_rec_key: "srk-pri", content_digest: "d0", status: "closed" },
+    ])
+    let rg_same_ver_lossy: ResolveGroupsOut = resolve_candidate_groups_chunk([c_exp, c_pri_carried], [
+        PriorGroupMeta { group_key: "g1", prior_idx: 9i64, version: 1u64, role: "primary", lossy: false, source_rec_key: "srk-pri", content_digest: "d1", status: "closed" },
+    ])
+    let rg_open_rep_ok: ResolveGroupsOut = resolve_candidate_groups_chunk([c_rep_open, c_pri], [
+        PriorGroupMeta { group_key: "g1", prior_idx: 9i64, version: 1u64, role: "primary", lossy: false, source_rec_key: "srk-pri", content_digest: "d1", status: "closed" },
+    ])
+    let rg_pri_upgrade_lossy_ok: ResolveGroupsOut = resolve_candidate_groups_chunk([c_pri_auth], [
+        PriorGroupMeta { group_key: "g1", prior_idx: 9i64, version: 1u64, role: "export", lossy: true, source_rec_key: "srk-exp", content_digest: "d2", status: "closed" },
+    ])
+    let rg_same_rec_reopen_err: ResolveGroupsOut = resolve_candidate_groups_chunk([c_pri_reopen], [
+        PriorGroupMeta { group_key: "g1", prior_idx: 9i64, version: 1u64, role: "primary", lossy: false, source_rec_key: "srk-pri", content_digest: "d1", status: "closed" },
+    ])
+    let rg_same_rec_lossy_err: ResolveGroupsOut = resolve_candidate_groups_chunk([c_pri_lossy_mut], [
+        PriorGroupMeta { group_key: "g1", prior_idx: 9i64, version: 1u64, role: "primary", lossy: false, source_rec_key: "srk-pri", content_digest: "d1", status: "closed" },
+    ])
+    let c_exp_non_lossy: CandidateMeta = CandidateMeta { orig_idx: 2i64, source_idx: 2i64, group_key: "g1", version: 1u64, role: "export", lossy: false, tie_rank: 2i64, source_rec_key: "srk-exp-nl", content_digest: "d3", claim_ref: "c1", supersedes: "", build: 1i64, verdict: "", status: "closed", carried: false }
+    let rg_closed_nonlossy_scan: ResolveGroupsOut = resolve_candidate_groups_chunk([c_exp_non_lossy, c_pri], [
+        PriorGroupMeta { group_key: "g1", prior_idx: 9i64, version: 1u64, role: "primary", lossy: false, source_rec_key: "srk-pri", content_digest: "d0", status: "closed" },
+    ])
     let rg_closed: ResolveGroupsOut = resolve_candidate_groups_chunk([c_exp, c_pri], [
-        PriorGroupMeta { group_key: "g1", prior_idx: 9i64, version: 1u64, content_digest: "d0", status: "closed" },
+        PriorGroupMeta { group_key: "g1", prior_idx: 9i64, version: 1u64, role: "primary", lossy: false, source_rec_key: "srk-pri", content_digest: "d0", status: "closed" },
+    ])
+    let rg_sole_exp_closed: ResolveGroupsOut = resolve_candidate_groups_chunk([c_exp], [
+        PriorGroupMeta { group_key: "g1", prior_idx: 9i64, version: 1u64, role: "export", lossy: true, source_rec_key: "srk-exp", content_digest: "d0", status: "closed" },
     ])
     let pflags: Seq<PriorCarryFlags, 0, 256> = [
         PriorCarryFlags { orig_idx: 0i64, in_manifest: true, in_retained: false, in_updated: false, deleted: false, revoked: false },
@@ -813,10 +885,11 @@ export pure fn spec_builder_pipeline_ok() -> Bool
         EpisodeEvInput { orig_idx: 0i64, author_hash: "a1", question_hash: "q1", is_open: false, has_title: true, veto: false, has_veto_reason: false, build: 1i64, has_claim_ref: true, event_sec: 100i64, event_nsec: 0i64, has_event_time: true },
         EpisodeEvInput { orig_idx: 1i64, author_hash: "a1", question_hash: "q1", is_open: true, has_title: false, veto: true, has_veto_reason: true, build: 2i64, has_claim_ref: true, event_sec: 200i64, event_nsec: 0i64, has_event_time: true },
     ])
+    let empty_act: BoundRecordAction = pb.actions.get(2u64).unwrap_or(BoundRecordAction { orig_idx: -1i64, bind_source_id: false, bind_placement: false, bind_lineage: false, bind_role: false, open_key_action: 0i8 })
     let ok_m: Bool = m_cmp == -1i8 && ps == 16i64 && str_eq(stp.action, "non_advancing") && role_precedence_rank("primary") == 4i64 && role_precedence_rank("export") == 1i64 && candidate_in_auth_tier("replica", false, "primary", false) && !candidate_in_auth_tier("export", true, "primary", false) && !candidate_in_auth_tier("replica", false, "export", false) && candidate_in_auth_tier("export", false, "export", false)
-    let ok_p: Bool = pb.high_water_seq == 5u64 && pb.actions.len() == 2u64
-    let ok_g: Bool = rg.indexed_total == 1i64 && rg.duplicates_total == 1i64 && rg.winner_indices.get(0u64).unwrap_or(-1i64) == 0i64
-    let ok_c: Bool = rg_closed.conflicts.len() == 1u64 && rg_closed.conflicts.get(0u64).unwrap_or(GroupConflictOut { is_closed_conflict: false, rep_orig_idx: -1i64, prior_idx: -1i64, placement_source_idxs: [], digest_orig_idxs: [], reason: "" }).rep_orig_idx == 1i64
+    let ok_p: Bool = pb.high_water_seq == 5u64 && pb.actions.len() == 3u64 && empty_act.open_key_action == -1i8
+    let ok_g: Bool = rg.indexed_total == 1i64 && rg.duplicates_total == 1i64 && rg.winner_indices.get(0u64).unwrap_or(-1i64) == 0i64 && rg_carried.indexed_total == 0i64 && rg_carried.duplicates_total == 1i64 && rg_carried.winner_indices.get(0u64).unwrap_or(-1i64) == 0i64 && rg_carried_prior.conflicts.len() == 0u64 && rg_carried_prior.winner_indices.get(0u64).unwrap_or(-1i64) == 0i64 && rg_same_ver_lossy.conflicts.len() == 0u64 && rg_same_ver_lossy.duplicates_total == 1i64 && rg_same_ver_lossy.winner_indices.get(0u64).unwrap_or(-1i64) == 0i64 && rg_open_rep_ok.conflicts.len() == 0u64 && rg_open_rep_ok.winner_indices.get(0u64).unwrap_or(-1i64) == 0i64 && rg_pri_upgrade_lossy_ok.conflicts.len() == 0u64 && rg_pri_upgrade_lossy_ok.winner_indices.get(0u64).unwrap_or(-1i64) == 0i64
+    let ok_c: Bool = rg_closed.conflicts.len() == 1u64 && rg_closed.conflicts.get(0u64).unwrap_or(GroupConflictOut { is_closed_conflict: false, rep_orig_idx: -1i64, prior_idx: -1i64, placement_source_idxs: [], digest_orig_idxs: [], reason: "" }).rep_orig_idx == 0i64 && rg_closed_nonlossy_scan.conflicts.len() == 1u64 && rg_closed_nonlossy_scan.conflicts.get(0u64).unwrap_or(GroupConflictOut { is_closed_conflict: false, rep_orig_idx: -1i64, prior_idx: -1i64, placement_source_idxs: [], digest_orig_idxs: [], reason: "" }).rep_orig_idx == 2i64 && rg_sole_exp_closed.conflicts.len() == 1u64 && rg_sole_exp_closed.conflicts.get(0u64).unwrap_or(GroupConflictOut { is_closed_conflict: false, rep_orig_idx: -1i64, prior_idx: -1i64, placement_source_idxs: [], digest_orig_idxs: [], reason: "" }).rep_orig_idx == 1i64 && rg_same_rec_reopen_err.conflicts.len() == 1u64 && rg_same_rec_reopen_err.conflicts.get(0u64).unwrap_or(GroupConflictOut { is_closed_conflict: false, rep_orig_idx: -1i64, prior_idx: -1i64, placement_source_idxs: [], digest_orig_idxs: [], reason: "" }).rep_orig_idx == 0i64 && rg_same_rec_lossy_err.conflicts.len() == 1u64 && rg_same_rec_lossy_err.conflicts.get(0u64).unwrap_or(GroupConflictOut { is_closed_conflict: false, rep_orig_idx: -1i64, prior_idx: -1i64, placement_source_idxs: [], digest_orig_idxs: [], reason: "" }).rep_orig_idx == 0i64
     let ok_d: Bool = pgroups.len() == 2u64 && cf.len() == 1u64 && corr.len() == 1u64 && compare_correction_order(1i64, 2i64, 0i8, 0i8) == -1i8 && rels.len() == 1u64 && !ep.closed && ep.has_veto && ep.author_idxs.len() == 1u64 && ep.q_idxs.len() == 1u64
     ok_m && ok_p && ok_g && ok_c && ok_d
 end
