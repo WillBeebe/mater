@@ -3,7 +3,7 @@ set -eu
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export PATH="$PATH:/usr/local/go/bin"
 case "$(go version 2>/dev/null || true)" in
-  *"go1.25"* | *"go1.26"* | *"go1.27"*) ;;
+  *"go1.26"* | *"go1.27"*) ;;
   *)
     case "$(uname -m)" in
       aarch64|arm64) arch=arm64 ;;

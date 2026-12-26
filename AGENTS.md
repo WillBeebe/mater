@@ -1,11 +1,11 @@
 # Working on Mater
 
-Mater (`github.com/WillBeebe/mater`) is a standalone, stdlib-only Go 1.25+ library providing a serialized, restartable decision loop, durable boundary and policy primitives, pure effect recovery, a rebuildable local memory engine, and a 53-check conformance harness.
+Mater (`github.com/WillBeebe/mater`) is a standalone Go 1.26+ library providing a serialized, restartable decision loop, durable boundary and policy primitives, pure effect recovery, a rebuildable local memory engine, an injected fenced-checkpoint store adapter over `pgwire/cas`, and a 53-check core conformance harness (+ additive suites).
 
 ## Core Invariants
 
-1. **Zero external dependencies:** `GOWORK=off GOPROXY=off go list -m all` must output only `github.com/WillBeebe/mater`. Never add third-party packages, database drivers, network clients, or LLM SDKs to `go.mod`.
-2. **Host owns authority and I/O:** Mater never dials the network, signs payloads, stores credentials, or executes side effects directly. Reducers are pure functions of immutable snapshots.
+1. **Strict single-module dependency allowlist:** `GOWORK=off GOPROXY=off go list -m all` must output ONLY `github.com/WillBeebe/mater` and the pinned zero-dependency `github.com/WillBeebe/pgwire` module, with zero `replace` directives. Never add third-party packages, SQL drivers (`pgwire/driver` is forbidden), network clients, or LLM SDKs to `go.mod`. All existing core/pure packages (`.`, `activity`, `decision`, `durable`, `effect`, `memory`, `projection`, `taskpoll`, and their `internal/fari*` packages) MUST remain 100% Go stdlib + Mater-internal only (zero `pgwire`, `net`, or `database/sql` imports). Only the `checkpoint` package (and `contracttest` storage fixtures) may import `github.com/WillBeebe/pgwire/cas` (production closure: `pgwire/cas` + `pgwire/cas/internal/faricas` only); `pgwire/cas/mem`, `pgwire/cas/wal`, and env-gated `pgwire/cas/pg` are permitted in tests only.
+2. **Host owns authority and I/O:** Mater never dials the network, opens/closes storage backends, registers drivers on import, signs payloads, stores credentials, logs lease material, or executes side effects directly. Hosts open, configure, inject, and close concrete `cas.Store` backends. Reducers are pure functions of immutable snapshots.
 3. **Compatibility surface:** `activity`, `decision`, and `taskpoll` preserve exact Nectere v2.0.0 runtime compatibility, including the three golden `decision.Version` SHA-256 vectors and the pinned Fari policy (`taskpoll/progress_live.fari`, `progress_live_gen.go`, `testdata/progress_live_oracle.json`, and `source_test.go`).
 4. **Fail-closed boundaries:** Missing required sources, unrecognized effect lookups, empty purposes, zero-value window gates, conflicting placements, and stale fences fail closed.
 5. **Synthetic test fixtures only:** Keep all tests, fixtures, and documentation strictly synthetic (`demo`, `alpha`, `beta`, `reviewer`, `editor`, `observer`, `seat-a`, `seat-b`, `peer-a`, `peer-b`). Never commit hostnames, credentials, personal paths, or private identifiers.
@@ -17,8 +17,11 @@ Mater (`github.com/WillBeebe/mater`) is a standalone, stdlib-only Go 1.25+ libra
 - `decision`: Versioned decision cache and attempt tracking independent of side-effect delivery.
 - `taskpoll`: Silence and hard-deadline tracking with pinned Fari live-progress policy.
 - `effect`: Pure interrupted-operation recovery classification (`Recover`) and shadow parity comparison (`Compare`, `CompareRecovery`).
+- `durable`: Phase-aware single-file atomic replacement (`Replacer`, `ReplaceFile`, `SyncDir`).
 - `memory`: Identity-bound, rebuildable local memory engine (`Store`, atomic on-disk `FileStore`, `Engine`) covering invariants M01–M14.
-- `contracttest`: Reusable 53-check conformance harness (`Compatibility` 3, `Recovery` R01–R20, `Projections` P01–P04, `Operations` O01–O12, `Memory` M01–M14) verified by `conformance_test.go`.
+- `projection`: Read-only projection views (`View`, `FencedView`, `InvalidationHub`) with lock-free epoch/attachGen fencing.
+- `checkpoint`: Single-key fenced checkpoint record and timed-out commit reconciliation consuming an injected `github.com/WillBeebe/pgwire/cas.Store`.
+- `contracttest`: Reusable 53-check core conformance harness (`Compatibility` 3, `Recovery` R01–R20, `Projections` P01–P04, `Operations` O01–O12, `Memory` M01–M14) verified by `conformance_test.go`, plus additive suites (`SnapshotIngestion`, `ProjectionInvalidation`, `MemoryDurability`, `FencedCheckpoints`).
 - `site`: The website, as its own module so its pages and fonts never travel with `go get`. `make site` checks it, checks that its recovery answers match `effect.Recover`, and runs the README example. Edit `base.fari`, `home.fari` and `engineering.fari`, never their `.css`, then run `make site-css`.
 - `assets`: Pictures for `README.md`.
 
@@ -35,4 +38,4 @@ Run `make verify` from the repository root before committing or tagging:
 GOWORK=off GOPROXY=off make verify
 ```
 
-This checks stdlib-only dependencies (`check-deps`), runs `go vet ./...`, and executes all unit and conformance tests with `go test -race -shuffle=on -count=1 ./...`.
+This checks the strict dependency allowlist and package boundaries (`check-deps` + `deps_test.go`), runs `go vet ./...`, and executes all unit and conformance tests with `go test -race -shuffle=on -count=1 ./...`.

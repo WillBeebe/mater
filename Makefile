@@ -17,9 +17,28 @@ conformance:
 	$(GOENV) $(GO) test -race -shuffle=on -v -count=1 ./contracttest
 
 check-deps:
-	@mods="$$($(GOENV) $(GO) list -m all)"; \
-	if [ "$$mods" != "github.com/WillBeebe/mater" ]; then \
-		echo "error: mater must remain stdlib-only, found: $$mods" >&2; \
+	@set -eu; \
+	mods="$$($(GOENV) $(GO) list -m -f '{{.Path}} {{.Version}}{{if .Replace}} REPLACE{{end}}' all)"; \
+	printf '%s\n' "$$mods" | while IFS= read -r line; do \
+		[ -n "$$line" ] || continue; \
+		case "$$line" in \
+			*" REPLACE") echo "error: replace directive disallowed in mater: $$line" >&2; exit 1 ;; \
+			"github.com/WillBeebe/mater "*) ;; \
+			"github.com/WillBeebe/pgwire v"*) ;; \
+			*) echo "error: disallowed module in mater (only pinned github.com/WillBeebe/pgwire allowed): $$line" >&2; exit 1 ;; \
+		esac; \
+	done; \
+	printf '%s\n' "$$mods" | grep -q '^github\.com/WillBeebe/pgwire v' || { \
+		echo "error: expected pinned github.com/WillBeebe/pgwire in go list -m all" >&2; exit 1; \
+	}; \
+	bad_pure="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps . ./activity ./decision ./durable ./effect ./memory ./projection ./taskpoll | grep -v '^github\.com/WillBeebe/mater' || true)"; \
+	if [ -n "$$bad_pure" ]; then \
+		echo "error: pure mater packages must remain stdlib-only, found: $$bad_pure" >&2; \
+		exit 1; \
+	fi; \
+	bad_driver="$$($(GOENV) $(GO) list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' ./... | grep '^github\.com/WillBeebe/pgwire/driver' || true)"; \
+	if [ -n "$$bad_driver" ]; then \
+		echo "error: mater must never import pgwire/driver (init SQL registration), found: $$bad_driver" >&2; \
 		exit 1; \
 	fi
 

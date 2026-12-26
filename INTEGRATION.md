@@ -1,6 +1,6 @@
 # Embedding Mater without moving authority
 
-**Contract v0.1 · adapter guide.** Start with the wake loop, a read-only shadow projection, or the pure effect recovery comparison. Import `github.com/WillBeebe/mater` (or its stdlib-only subpackages `activity`, `decision`, `taskpoll`, `effect`, `durable`, `memory`, `projection`, and `contracttest`). During local multi-repo development use a `go.work` workspace (`GOWORK`) across sibling checkouts so every `go.mod` stays `replace`-free; pin immutable tagged releases (`v0.3.0+`) before release. No repository has to import a peer's `internal` packages.
+**Contract v0.1 · adapter guide.** Start with the wake loop, a read-only shadow projection, or the pure effect recovery comparison. Import `github.com/WillBeebe/mater` (its stdlib-only subpackages `activity`, `decision`, `taskpoll`, `effect`, `durable`, `memory`, and `projection`, plus `checkpoint` and `contracttest` which use `pgwire/cas`). During local multi-repo development use a `go.work` workspace (`GOWORK`) across sibling checkouts so every `go.mod` stays `replace`-free; pin immutable tagged releases (`v0.3.0+`) before release. No repository has to import a peer's `internal` packages.
 
 ## First integration
 

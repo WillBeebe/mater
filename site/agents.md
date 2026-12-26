@@ -1,6 +1,6 @@
 # Mater: notes for coding agents
 
-> Mater is a small Go library that sits underneath a program. It makes one decision, saves it, and only then starts the next. Module: `github.com/WillBeebe/mater`. Version 0.3.0, Go 1.25 or newer, standard library only, Apache-2.0.
+> Mater is a small Go library that sits underneath a program. It makes one decision, saves it, and only then starts the next. Module: `github.com/WillBeebe/mater`. Version 0.3.0, Go 1.26 or newer, stdlib-only core (`checkpoint` adds only `pgwire/cas`), Apache-2.0.
 
 ```sh
 go get github.com/WillBeebe/mater@v0.3.0

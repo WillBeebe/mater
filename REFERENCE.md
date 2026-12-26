@@ -2,7 +2,7 @@
 
 The short version is in the [README](README.md).
 
-**Standalone Go library, v0.3.0.** Mater is an embeddable, stdlib-only Go 1.25+ library. An **Ada** is one running invocation, from recovery to release. A **scope** survives it. A model is an optional worker, never the owner of the scope. Replacing the worker or restarting the process must not recreate an outstanding request.
+**Standalone Go library, v0.3.0.** Mater is an embeddable Go 1.26+ library with stdlib-only core packages and an injected `checkpoint` adapter over `github.com/WillBeebe/pgwire/cas`. An **Ada** is one running invocation, from recovery to release. A **scope** survives it. A model is an optional worker, never the owner of the scope. Replacing the worker or restarting the process must not recreate an outstanding request.
 
 Consider switching from build 17 to 18 while a reader is busy. Recompute the reader's answer. If someone has already commissioned a review, however, keep that commission and check its outcome. The same loop supports both; the host chooses which rule applies before it starts.
 
@@ -11,7 +11,7 @@ Consider switching from build 17 to 18 while a reader is busy. Recompute the rea
 | `Projection` | Notifications and superseded views | Install a result only under the current revision and input pin | Load the latest approved pin; abstain if unavailable |
 | `Obligation` | Notifications only | Save decision, cursor, state delta and ordered actions together | Recover the original trigger and outstanding operations before conflicting work |
 
-There is no shared service, identity registry, external storage driver, model client, or network sender. The module has **zero external dependencies** (`go list -m all` outputs only `github.com/WillBeebe/mater`). Run `make verify` or `GOWORK=off GOPROXY=off go test -race -shuffle=on ./...` with Go 1.25 or newer.
+There is no shared service, identity registry, external storage driver, model client, or network sender. The module pins only `github.com/WillBeebe/pgwire` (`go list -m all` outputs only `github.com/WillBeebe/mater` and `github.com/WillBeebe/pgwire`, with stdlib-only core packages and `pgwire/driver` forbidden). Run `make verify` or `GOWORK=off GOPROXY=off go test -race -shuffle=on ./...` with Go 1.26 or newer.
 
 ## Lifecycle
 
@@ -55,6 +55,6 @@ See the [Go contract](mater.go). `mater.New(scope, host, decide, limits)` and `m
 GOWORK=off GOPROXY=off make verify
 ```
 
-`make verify` enforces the stdlib-only dependency invariant (`check-deps`), runs `go vet ./...`, and runs all package tests (including the additive `I`, `P`, and `D` contract suites) plus all 53 core conformance checks (`make conformance`) with `-race -shuffle=on`.
+`make verify` enforces the strict dependency allowlist and stdlib-only core package boundaries (`check-deps` + `deps_test.go`), runs `go vet ./...`, and runs all package tests (including the additive `I`, `P`, `D`, and `FC` contract suites) plus all 53 core conformance checks (`make conformance`) with `-race -shuffle=on`.
 
 **Next:** [Host integration and conformance guide](INTEGRATION.md) and [contributor guidelines](AGENTS.md).

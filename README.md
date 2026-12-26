@@ -4,7 +4,7 @@ Mater is a small Go library that sits underneath your program. It makes one deci
 
 It’s Latin for mother. If you say it like “matter”, that’s fine too.
 
-It uses only Go’s standard library. It doesn’t open connections, call AI models, keep passwords or send anything. Your program does those.
+Its core packages use only Go’s standard library; `checkpoint` adds only `github.com/WillBeebe/pgwire` (`pgwire/cas`). It doesn’t open connections, call AI models, keep passwords or send anything. Your program does those.
 
 ## Install
 
@@ -12,7 +12,7 @@ It uses only Go’s standard library. It doesn’t open connections, call AI mod
 go get github.com/WillBeebe/mater@v0.3.0
 ```
 
-You need Go 1.25 or newer.
+You need Go 1.26 or newer.
 
 ## A complete example
 
@@ -133,7 +133,7 @@ Within the [Catena family](https://catena.fyi/), `github.com/WillBeebe/mater` is
 make verify
 ```
 
-This confirms there are no outside dependencies, runs `go vet`, then runs every test and all 53 checks with the race detector on.
+This enforces the strict single-module dependency allowlist (`pgwire` only, stdlib-only core), runs `go vet`, then runs every test and all checks with the race detector on.
 
 ## Read next
 

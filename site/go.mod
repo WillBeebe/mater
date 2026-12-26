@@ -2,7 +2,7 @@
 // "go get github.com/WillBeebe/mater", and the library stays free of extras.
 module github.com/WillBeebe/mater/site
 
-go 1.25.0
+go 1.26.0
 
 require github.com/WillBeebe/mater v0.1.0
 
