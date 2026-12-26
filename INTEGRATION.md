@@ -2,6 +2,8 @@
 
 **Contract v0.1 · adapter guide.** Start with the wake loop, a read-only shadow projection, or the pure effect recovery comparison. Import `github.com/WillBeebe/mater` (its stdlib-only subpackages `activity`, `decision`, `taskpoll`, `effect`, `durable`, `memory`, and `projection`, plus `checkpoint` and `contracttest` which use `pgwire/cas`). During local multi-repo development use a `go.work` workspace (`GOWORK`) across sibling checkouts so every `go.mod` stays `replace`-free; pin immutable tagged releases (`v0.3.0+`) before release. No repository has to import a peer's `internal` packages.
 
+For the planned graph API, package layout and first replay cases, see the [declarative kernel plan](#declarative-kernel-plan).
+
 ## First integration
 
 1. Keep the existing store, receiver, IDs, verifiers, budgets, model broker and deployment policy. Select one stable `Scope` and pin it with `ProfileManifest` / `ValidateManifest` (input schema, limits, permitted evidence, specialist versions and outputs). Use `NarrowGrant` on profile updates so changing a profile can revoke rights but never widen an already-admitted operation.
@@ -151,6 +153,94 @@ Hosts can plug directly into Mater's **53-check** core conformance harness (`mak
 | [contracttest.SnapshotIngestion(t, h)](contracttest/ingestion.go) | 7 (`I01`–`I07`) | **Additive:** boundary/schema drift & count-only rejection (`I01`), mid-scan key shift & replacement cursor reset (`I02`), non-advancing/oversized/missing pages & 100k ceiling (`I03`), single/multi-source byte & item budgets (`I04`–`I05`), journal vs replacement cap retry (`I06`), cancellation & idempotent `Close()` (`I07`). |
 | [contracttest.ProjectionInvalidation(t, h)](contracttest/invalidation.go) | 6 (`P05`–`P10`) | **Additive:** lock-free ABA `attachGen`/revision fencing (`P05`), error/oversize fail-closed invalidation (`P06`), ordered drain/`Release`/`Close` (`P07`), `Engine`-coupled lock-free scoped observer re-entrancy (`P08`), deterministic in-flight load revoke (`P09`), multi-view H5 soundness & `AttachedCount` detach (`P10`). |
 | [contracttest.MemoryDurability(t, h)](contracttest/durability.go) | 6 (`D01`–`D06`) | **Additive:** atomic staged generation promotion & `CURRENT` faults (`D01`), `UpdateLedger`/`PutDerivedSummary`/`RecordForecast` rollback & retry (`D02`), activate/rollback persistence (`D03`), `Revoke` fault atomicity without resurrection & single epoch advance (`D04`), orphan sweep & corruption fail-closed (`D05`), identity & symlink/traversal rejection (`D06`). |
+
+## Declarative kernel plan
+
+**Target design, based on Mater v0.4.0.** Mater will compose bounded, reactive, recoverable computations. Nectere will host the first complete graph. The [Catena roadmap](https://github.com/WillBeebe/catena/blob/main/ROADMAP.md#mater-declarative-execution-kernel) tracks adoption across hosts. Today’s integration instructions above still apply. The proposed packages and declaration below describe work to implement.
+
+Start implementation with the [work orders](docs/kernel/IMPLEMENTATION.md). The [v1 contract](docs/kernel/CONTRACT.md) specifies the interface and encoding. The [acceptance cases](docs/kernel/ACCEPTANCE.md) define the expected behavior. These documents take precedence over the illustrative syntax and outline below.
+
+### Package ownership
+
+Keep the existing Go module and public entry points. Add each package with working behavior and contract tests. A second scheduler, database or application framework would duplicate a host responsibility.
+
+| Package | Change | Contract |
+| --- | --- | --- |
+| `graph/` | Add | Define immutable declarations, schema versions, node and edge bounds, dependency order, affected nodes and a canonical graph digest. No execution or I/O. |
+| `kernel/` | Add | Bind a checked graph to pure reducers. Plan one bounded pass over an immutable input. Return a proposal and trace to the existing runner. |
+| `projection/` | Reuse | Latest approved view, synchronous invalidation and fenced publication. |
+| `obligation/` | Extract | Describe retained duties, named slots and their allowed transitions. The host keeps the authoritative ledger, acceptance and resolution transactions. |
+| `effect/` | Reuse | Classify interrupted sends using verified lookup evidence and the existing recovery table. |
+| `activity/` | Reuse | Coalesce signals, support cancellation, yield and reconcile missed wakes. |
+| `budget/` | Extract | Move the bounded ledger and snapshot logic behind compatible root aliases or wrappers. Keep the existing accounting and serialized forms. |
+| `checkpoint/` | Reuse | Optional fenced single-key storage adapter over an injected `pgwire/cas` store. Keep the import outside the pure execution path. |
+| `memory/` | Reuse | Rebuild local generations while preserving revocations, duties and receipts. Keep forecasts isolated. |
+| `contracttest/` | Extend | Add graph and host replay fixtures alongside the 53 core checks and existing additive suites. |
+| Root, `decision/`, `durable/`, `taskpoll/` | Preserve | Keep `Scope`, `Host`, `Guard`, `Ada`, constructors, decision vectors, durable replacement and polling compatibility. |
+
+The pure kernel can import the root contracts and graph. The root must never import the kernel. Extract leaf types before forwarding old names, and keep leaf packages free of reverse imports. Preserve `mater.Projection` and `mater.Obligation` as the two scope kinds. Keep the existing `mater.Ada` invocation interface distinct from the downstream Ada application.
+
+Add every new pure package to `check-deps` and [deps_test.go](deps_test.go). Verify the entire production import closure with `GOWORK=off`. Only the existing checkpoint adapter and storage fixtures may depend on the allowed CAS packages. Graph construction and evaluation require no network, drivers, credentials, model clients, compiler runtime or host imports. Keep domain rules and provider implementations in host adapters.
+
+### The embedding contract
+
+The proposed Go SDK has three operations. Names and encoding are provisional until both authoring paths pass the same fixtures.
+
+1. **Compile a graph.** Check a versioned declaration against a host-supplied profile. Include stable node IDs, input and output schemas, dependency edges, scope kinds, policy pins, required capabilities, named effect slots and finite limits. Reject unknown versions, duplicate identifiers, missing inputs, incompatible types, undeclared slots, unbounded work and same-pass cycles. Sort unordered fields and break ties by node ID. Preserve explicitly ordered slots. Hash the canonical representation.
+2. **Bind the host.** Bind every declared reducer to a pinned pure implementation. Resolve capability names against the host’s approved profile. Missing bindings fail before admission. A declaration cannot grant itself a capability. Executors and secrets stay outside the reducer. Use the existing `Host.Recover`, `Next`, `Commit` and `Release` boundary and run one writer per scope.
+3. **Evaluate one pass.** Accept the validated graph, a bounded snapshot, recorded change set and prior version vector. Visit affected nodes in stable dependency order. Return proposed view changes, abstentions, decisions, named slots, consumed cursor and remaining work. Record the input versions, graph digest and reasons needed to reproduce the result. The host commits or rejects the proposal under the original guard.
+
+Keep a finite cap on graph size, fan-out, node evaluations, input bytes, pending duties and effect slots. Apply the existing pass timeout and stale retry limits. Refuse excess intake before acknowledgment. Bound one pass to one complete trigger. If a limit prevents completion, keep the prior committed cursor and report the blocked trigger. Never expose half a refreshed dependency chain as current. A new result can produce a fact for a later pass. Every feedback path consumes budget and must be able to yield, abstain or stop.
+
+### Two ways to declare the same computation
+
+The following is illustrative Fari syntax. It is neither a compiler fixture nor a requirement for a new language edition. Start with the Go representation and existing Fari policy support. Introduce declaration syntax only where it removes ambiguity.
+
+```text
+system demo
+  observe correction
+  projection view
+    depends correction
+    reduce refresh
+  end
+  decision reconsider
+    depends view
+    evaluate eligibility
+  end
+  obligation check
+    when reconsider.required
+    slot reviewer
+    budget 1
+  end
+end
+```
+
+The Go builder declares the same inputs, edges, reducer names and slot. Both use the same pinned profile for types, limits and grants. A compiler emits data or Go construction code that passes through the same validator. Compare canonical bytes, graph digest, error cases and ordered decisions on both paths. Changing the order of independent declarations must preserve the digest. Changing a policy pin or a meaningful action order must change it.
+
+### First executable proof
+
+Build this offline with two independent branches, `alpha` and `beta`, a synthetic clock, a restartable host and a receiver that can commit a change before losing its reply. Use the same trace as the first host acceptance test.
+
+| Input or fault | Required observation |
+| --- | --- |
+| Publish a verified observation on each branch | Both views are available. Save the dependency versions and the original decisions. |
+| Correct only `alpha` during a slow refresh | The old `alpha` view becomes unavailable immediately. A late loader cannot publish it. No `beta` evaluator runs and its view stays available. |
+| Deliver the same correction twice and lose one wake | Intake identifies one fact. Reconciliation finds it. A single obligation survives the restart. A conflicting body under the same request key is refused. |
+| Change ownership or revoke a grant before dispatch | Reject the stale writer or deny dispatch. Preserve the recorded duty and reason. No receiver mutation occurs. |
+| In a fresh authorized run, lose the reply after the receiver acts | Recover using the original operation ID. Verified application settles once. An inconclusive lookup without durable deduplication holds the reservation and blocks another send. |
+| Redeliver the receipt and replay the entire log | One receiver change, one settlement and no extra duty. The same inputs reproduce the same ordered decisions. A conflicting receipt is quarantined. |
+| Exhaust the pass budget, drain and restart | The committed cursor resumes the backlog. Every accepted duty remains accounted for. Idle passes make zero model calls. |
+
+For a new decision, bind the graph version, policy and evidence pins into `Guard.Version`. Use `DecisionKeyFromGuard` and `OperationID(decisionID, slot)`. Resume old work with its original binding across upgrades. A corrected fact can justify a new decision but cannot silently replace an unresolved effect. Keep an explicit conflict check before accepting overlapping work.
+
+Within a store, commit the guarded decision, cursor and slots atomically. Across stores, use a durable intent and verified receipt or exact checkpoint repair. Acknowledge a wake only through the committed sequence. On ambiguous commit, stop the pass and recover durable state. Never translate ambiguity into an ordinary stale retry.
+
+### Implementation order
+
+1. Freeze the public API, serialized fixtures and existing conformance results. Add graph declarations, validation and deterministic ordering with negative cases.
+2. Add one pure kernel pass and the two-branch harness. Reuse the existing runner. Verify identical traces under shuffled declaration order, restart and duplicate delivery.
+3. Extract `budget` and `obligation` one at a time. Compare old and new imports, snapshots and recovery outcomes in the same tests. Preserve old constructors and avoid a second ledger.
+4. Exercise generated Fari and native Go declarations against shared fixtures. Run `make verify` and the host replay suites before enabling any new writer. Apply the [cutover rules](#cutover-and-feedback) per scope.
 
 ## Catena placement
 
