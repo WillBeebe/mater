@@ -31,9 +31,14 @@ check-deps:
 	printf '%s\n' "$$mods" | grep -q '^github\.com/WillBeebe/pgwire v' || { \
 		echo "error: expected pinned github.com/WillBeebe/pgwire in go list -m all" >&2; exit 1; \
 	}; \
-	bad_pure="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps . ./activity ./decision ./durable ./effect ./memory ./projection ./taskpoll | grep -v '^github\.com/WillBeebe/mater' || true)"; \
+	bad_pure="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps . ./activity ./decision ./durable ./effect ./graph ./memory ./projection ./taskpoll | grep -v '^github\.com/WillBeebe/mater' || true)"; \
 	if [ -n "$$bad_pure" ]; then \
 		echo "error: pure mater packages must remain stdlib-only, found: $$bad_pure" >&2; \
+		exit 1; \
+	fi; \
+	bad_graph="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./graph | grep -v '^github\.com/WillBeebe/mater/graph$$' || true)"; \
+	if [ -n "$$bad_graph" ]; then \
+		echo "error: mater/graph must remain 100% stdlib-only (cannot import root mater or external packages), found: $$bad_graph" >&2; \
 		exit 1; \
 	fi; \
 	bad_driver="$$($(GOENV) $(GO) list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' ./... | grep '^github\.com/WillBeebe/pgwire/driver' || true)"; \

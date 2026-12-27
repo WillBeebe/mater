@@ -22,6 +22,7 @@ var pureCorePackages = []string{
 	"./decision",
 	"./durable",
 	"./effect",
+	"./graph",
 	"./memory",
 	"./projection",
 	"./taskpoll",
@@ -221,6 +222,29 @@ func validatePureCoreDeps(allDepsOutput, nonStdDepsOutput string) error {
 	return nil
 }
 
+func validateGraphStdlibOnly(allDepsOutput, nonStdDepsOutput string) error {
+	graphPkg := materModulePath + "/graph"
+	for _, raw := range strings.Split(strings.ReplaceAll(nonStdDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if pkg != graphPkg {
+			return fmt.Errorf("mater/graph must be 100%% stdlib-only and independent of root mater, found %q", pkg)
+		}
+	}
+	for _, raw := range strings.Split(strings.ReplaceAll(allDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if isForbiddenNetworkOrSQLPkg(pkg) {
+			return fmt.Errorf("mater/graph must not import %q", pkg)
+		}
+	}
+	return nil
+}
+
 func validateCheckpointProdDeps(allDepsOutput, nonStdDepsOutput string) error {
 	allowedNonStd := map[string]bool{
 		pgwireModulePath + "/cas":                  true,
@@ -309,6 +333,14 @@ func TestPureCorePackagesStdlibOnly(t *testing.T) {
 	allOut := runMaterGoCmd(t, allArgs...)
 	nonStdOut := runMaterGoCmd(t, nonStdArgs...)
 	if err := validatePureCoreDeps(allOut, nonStdOut); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGraphStdlibOnly(t *testing.T) {
+	allOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", "./graph")
+	nonStdOut := runMaterGoCmd(t, "list", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "-deps", "./graph")
+	if err := validateGraphStdlibOnly(allOut, nonStdOut); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -431,6 +463,26 @@ func TestDependencyPolicyValidators(t *testing.T) {
 		}
 		if err := validatePureCoreDeps("context\nnet\n", ""); err == nil {
 			t.Fatal("expected pure core net import leak to fail")
+		}
+	})
+
+	t.Run("graph_stdlib_only", func(t *testing.T) {
+		graphPkg := materModulePath + "/graph"
+		if err := validateGraphStdlibOnly("crypto/sha256\nencoding/hex\n"+graphPkg+"\n", graphPkg+"\n"); err != nil {
+			t.Fatalf("expected valid graph stdlib deps, got %v", err)
+		}
+		for _, bad := range []string{
+			materModulePath,
+			materModulePath + "/effect",
+			materModulePath + "/checkpoint",
+			pgwireModulePath + "/cas",
+		} {
+			if err := validateGraphStdlibOnly(graphPkg+"\n"+bad+"\n", graphPkg+"\n"+bad+"\n"); err == nil {
+				t.Fatalf("expected graph importing %s to fail", bad)
+			}
+		}
+		if err := validateGraphStdlibOnly("net\n"+graphPkg+"\n", graphPkg+"\n"); err == nil {
+			t.Fatal("expected graph importing net to fail")
 		}
 	})
 
