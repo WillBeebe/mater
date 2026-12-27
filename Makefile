@@ -31,7 +31,7 @@ check-deps:
 	printf '%s\n' "$$mods" | grep -q '^github\.com/WillBeebe/pgwire v' || { \
 		echo "error: expected pinned github.com/WillBeebe/pgwire in go list -m all" >&2; exit 1; \
 	}; \
-	bad_pure="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps . ./activity ./decision ./durable ./effect ./graph ./memory ./projection ./taskpoll | grep -v '^github\.com/WillBeebe/mater' || true)"; \
+	bad_pure="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps . ./activity ./decision ./durable ./effect ./graph ./kernel ./memory ./projection ./taskpoll | grep -v '^github\.com/WillBeebe/mater' || true)"; \
 	if [ -n "$$bad_pure" ]; then \
 		echo "error: pure mater packages must remain stdlib-only, found: $$bad_pure" >&2; \
 		exit 1; \
@@ -39,6 +39,21 @@ check-deps:
 	bad_graph="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./graph | grep -v '^github\.com/WillBeebe/mater/graph$$' || true)"; \
 	if [ -n "$$bad_graph" ]; then \
 		echo "error: mater/graph must remain 100% stdlib-only (cannot import root mater or external packages), found: $$bad_graph" >&2; \
+		exit 1; \
+	fi; \
+	bad_kernel_direct="$$($(GOENV) $(GO) list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}' ./kernel | grep '^github\.com/WillBeebe/mater/' | grep -v '^github\.com/WillBeebe/mater/graph$$' || true)"; \
+	if [ -n "$$bad_kernel_direct" ]; then \
+		echo "error: mater/kernel may import root mater and mater/graph only, found: $$bad_kernel_direct" >&2; \
+		exit 1; \
+	fi; \
+	bad_kernel_deps="$$($(GOENV) $(GO) list -f '{{.ImportPath}}' -deps ./kernel | grep -E '^(net(/|$$)|database/sql(/|$$)|github\.com/WillBeebe/mater/checkpoint(/|$$)|github\.com/WillBeebe/pgwire(/|$$))' || true)"; \
+	if [ -n "$$bad_kernel_deps" ]; then \
+		echo "error: mater/kernel must remain 100% pure (zero net/sql/pgwire/checkpoint), found: $$bad_kernel_deps" >&2; \
+		exit 1; \
+	fi; \
+	bad_root_kernel="$$($(GOENV) $(GO) list -f '{{.ImportPath}}' -deps . ./graph | grep -E '^github\.com/WillBeebe/mater/kernel(/|$$)' || true)"; \
+	if [ -n "$$bad_root_kernel" ]; then \
+		echo "error: root mater and mater/graph must never import mater/kernel, found: $$bad_root_kernel" >&2; \
 		exit 1; \
 	fi; \
 	bad_driver="$$($(GOENV) $(GO) list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' ./... | grep '^github\.com/WillBeebe/pgwire/driver' || true)"; \

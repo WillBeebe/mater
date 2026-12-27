@@ -23,6 +23,7 @@ var pureCorePackages = []string{
 	"./durable",
 	"./effect",
 	"./graph",
+	"./kernel",
 	"./memory",
 	"./projection",
 	"./taskpoll",
@@ -245,6 +246,43 @@ func validateGraphStdlibOnly(allDepsOutput, nonStdDepsOutput string) error {
 	return nil
 }
 
+func validateKernelDeps(directImportsOutput, allDepsOutput, nonStdDepsOutput string) error {
+	graphPkg := materModulePath + "/graph"
+	for _, raw := range strings.Split(strings.ReplaceAll(directImportsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if isForbiddenNetworkOrSQLPkg(pkg) {
+			return fmt.Errorf("mater/kernel must not import %q", pkg)
+		}
+		if isMaterPkg(pkg) {
+			if pkg != materModulePath && pkg != graphPkg {
+				return fmt.Errorf("mater/kernel may import root mater and mater/graph only, found direct import %q", pkg)
+			}
+			continue
+		}
+		if strings.Contains(pkg, ".") {
+			return fmt.Errorf("mater/kernel must not directly import external package %q", pkg)
+		}
+	}
+	return validatePureCoreDeps(allDepsOutput, nonStdDepsOutput)
+}
+
+func validateNoKernelInRootOrGraph(importsOrDepsOutput string) error {
+	kernelPkg := materModulePath + "/kernel"
+	for _, raw := range strings.Split(strings.ReplaceAll(importsOrDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if pkg == kernelPkg || strings.HasPrefix(pkg, kernelPkg+"/") {
+			return fmt.Errorf("root mater and mater/graph must never import %q", pkg)
+		}
+	}
+	return nil
+}
+
 func validateCheckpointProdDeps(allDepsOutput, nonStdDepsOutput string) error {
 	allowedNonStd := map[string]bool{
 		pgwireModulePath + "/cas":                  true,
@@ -341,6 +379,26 @@ func TestGraphStdlibOnly(t *testing.T) {
 	allOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", "./graph")
 	nonStdOut := runMaterGoCmd(t, "list", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "-deps", "./graph")
 	if err := validateGraphStdlibOnly(allOut, nonStdOut); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestKernelPureDependencies(t *testing.T) {
+	directOut := runMaterGoCmd(t, "list", "-f", `{{range .Imports}}{{.}}{{"\n"}}{{end}}`, "./kernel")
+	allOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", "./kernel")
+	nonStdOut := runMaterGoCmd(t, "list", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "-deps", "./kernel")
+	if err := validateKernelDeps(directOut, allOut, nonStdOut); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRootAndGraphNeverImportKernel(t *testing.T) {
+	depsOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", ".", "./graph")
+	if err := validateNoKernelInRootOrGraph(depsOut); err != nil {
+		t.Fatal(err)
+	}
+	testImportsOut := runMaterGoCmd(t, "list", "-f", `{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}`, ".", "./graph")
+	if err := validateNoKernelInRootOrGraph(testImportsOut); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -483,6 +541,33 @@ func TestDependencyPolicyValidators(t *testing.T) {
 		}
 		if err := validateGraphStdlibOnly("net\n"+graphPkg+"\n", graphPkg+"\n"); err == nil {
 			t.Fatal("expected graph importing net to fail")
+		}
+	})
+
+	t.Run("kernel_pure_deps", func(t *testing.T) {
+		graphPkg := materModulePath + "/graph"
+		validDirect := "crypto/sha256\nencoding/hex\n" + materModulePath + "\n" + graphPkg + "\n"
+		validNonStd := materModulePath + "\n" + graphPkg + "\n" + materModulePath + "/kernel\n"
+		if err := validateKernelDeps(validDirect, "crypto/sha256\n"+validNonStd, validNonStd); err != nil {
+			t.Fatalf("expected valid kernel deps, got %v", err)
+		}
+		for _, badDirect := range []string{
+			materModulePath + "/checkpoint",
+			materModulePath + "/effect",
+			materModulePath + "/memory",
+			pgwireModulePath + "/cas",
+			"net",
+			"database/sql",
+		} {
+			if err := validateKernelDeps(validDirect+badDirect+"\n", validNonStd, validNonStd); err == nil {
+				t.Fatalf("expected kernel direct import %s to fail", badDirect)
+			}
+		}
+		if err := validateNoKernelInRootOrGraph(materModulePath + "\n" + materModulePath + "/activity\n"); err != nil {
+			t.Fatalf("expected valid root imports without kernel, got %v", err)
+		}
+		if err := validateNoKernelInRootOrGraph(materModulePath + "/kernel\n"); err == nil {
+			t.Fatal("expected root/graph importing kernel to fail")
 		}
 	})
 
