@@ -89,13 +89,16 @@ func (h *refLifecycleHost) executeReceiverSend(opID string, attemptFence mater.F
 	shadowOnly := h.cfg.ShadowOnly
 	running := h.running
 	diskActive := h.disk.Active
+	_, blockedReceipt := h.disk.BlockedReceipts[opID]
+	inputValid := h.slotSupportValidLocked(opID)
 	dupAllowed := forceDup && h.fault.DuplicateSendOnRetry
 	fenceOK := h.gate.FenceValid && mater.ValidateFence(h.liveFenceLocked(), attemptFence) == nil
-	gateCurrent := fenceOK && h.gate.LiveGatesValid && !h.gate.Revoked
+	gateCurrent := fenceOK && h.gate.LiveGatesValid && !h.gate.Revoked && inputValid
 	cov := h.disk.OpDedupStart[opID]
 
 	actuallyAuthorized := authorized &&
 		gateCurrent &&
+		!blockedReceipt &&
 		ownerErr == nil &&
 		!shadowOnly &&
 		!h.released &&
@@ -132,8 +135,10 @@ func (h *refLifecycleHost) executeReceiverSend(opID string, attemptFence mater.F
 			refusalErr = errHostStopped
 		case ok && st.Status.IsTerminal():
 			refusalErr = fmt.Errorf("%w: slot %s is already terminal (%s)", obligation.ErrInvalidTransition, opID, st.Status)
+		case blockedReceipt:
+			refusalErr = fmt.Errorf("%w: operation %s blocked pending cost reconciliation (%s)", errBlockedReceipt, opID, h.disk.BlockedReceipts[opID].Reason)
 		case !gateCurrent || !authorized:
-			refusalErr = fmt.Errorf("%w: live gate or captured fence invalidated before receiver I/O", obligation.ErrGateRejected)
+			refusalErr = fmt.Errorf("%w: live gate, input support, or captured fence invalidated before receiver I/O", obligation.ErrGateRejected)
 		default:
 			refusalErr = errSendNotAuthorized
 		}
@@ -204,6 +209,12 @@ func (h *refLifecycleHost) ClaimAndSend(_ context.Context, slotName string, hold
 		h.mu.Unlock()
 		return obligation.Decision{State: cp, Outcome: obligation.OutcomeIdempotent}, nil
 	}
+	if blk, blocked := h.disk.BlockedReceipts[opID]; blocked {
+		cp := st.Clone()
+		h.mu.Unlock()
+		return obligation.Decision{State: cp, Outcome: obligation.OutcomeRejected}, fmt.Errorf("%w: operation %s blocked pending cost reconciliation (%s)", errBlockedReceipt, opID, blk.Reason)
+	}
+	inputValid := h.slotSupportValidLocked(opID)
 	fenceOK := h.gate.FenceValid && mater.ValidateFence(h.liveFenceLocked(), fence) == nil
 	dec, err := obligation.Evaluate(st, obligation.Event{
 		Kind:                obligation.EventClaim,
@@ -211,7 +222,7 @@ func (h *refLifecycleHost) ClaimAndSend(_ context.Context, slotName string, hold
 		Binding:             st.Binding,
 		Hold:                hold,
 		FenceValid:          fenceOK,
-		LiveGatesValid:      h.gate.LiveGatesValid,
+		LiveGatesValid:      h.gate.LiveGatesValid && inputValid,
 		PermissionWithdrawn: h.gate.Revoked,
 	})
 	if err != nil {
@@ -314,6 +325,11 @@ func (h *refLifecycleHost) RecoverSlot(_ context.Context, slotName string, looku
 		h.mu.Unlock()
 		return obligation.Decision{State: st.Clone(), Outcome: obligation.OutcomeRejected}, errSendInFlight
 	}
+	if blk, blocked := h.disk.BlockedReceipts[opID]; blocked {
+		cp := st.Clone()
+		h.mu.Unlock()
+		return obligation.Decision{State: cp, Outcome: obligation.OutcomeRejected}, fmt.Errorf("%w: operation %s blocked pending cost reconciliation (%s)", errBlockedReceipt, opID, blk.Reason)
+	}
 	cov := h.disk.OpDedupStart[opID]
 	dedup, err := h.receiver.isFullIntervalDedupCovered(st.OperationID, cov.Covered, cov.Epoch)
 	if err != nil {
@@ -341,8 +357,9 @@ func (h *refLifecycleHost) RecoverSlot(_ context.Context, slotName string, looku
 			}
 		}
 	}
+	inputValid := h.slotSupportValidLocked(opID)
 	fenceOK := h.gate.FenceValid && mater.ValidateFence(h.liveFenceLocked(), fence) == nil
-	gateCurrent := fenceOK && h.gate.LiveGatesValid && !h.gate.Revoked
+	gateCurrent := fenceOK && h.gate.LiveGatesValid && !h.gate.Revoked && inputValid
 	dec, err := obligation.Evaluate(st, obligation.Event{
 		Kind:                 obligation.EventRecover,
 		OperationID:          st.OperationID,
@@ -350,7 +367,7 @@ func (h *refLifecycleHost) RecoverSlot(_ context.Context, slotName string, looku
 		Lookup:               effectiveLookup,
 		Replay:               effect.Replay{GateCurrent: gateCurrent, DurableDeduplication: dedup},
 		FenceValid:           fenceOK,
-		LiveGatesValid:       h.gate.LiveGatesValid,
+		LiveGatesValid:       h.gate.LiveGatesValid && inputValid,
 		PermissionWithdrawn:  h.gate.Revoked,
 		AbsenceProof:         absenceProof,
 		AbsenceProofVerified: absenceVerified,
@@ -453,24 +470,56 @@ func (h *refLifecycleHost) InjectReceipt(_ context.Context, r ReceiptInput) (obl
 	if r.Applied {
 		kind = obligation.EventReceiptApplied
 	}
+	expectedIssuer := h.expectedIssuer
+	if expectedIssuer == "" || r.ExpectedIssuer != expectedIssuer {
+		expectedIssuer = ""
+	}
+	rcpt := &obligation.Receipt{
+		ID:         r.ReceiptID,
+		Issuer:     r.Issuer,
+		Digest:     r.Digest,
+		CostKnown:  r.CostKnown,
+		Cost:       r.Cost,
+		Verified:   r.Verified,
+		Acceptance: r.Acceptance,
+	}
 	dec, err := obligation.Evaluate(st, obligation.Event{
 		Kind:                kind,
 		OperationID:         r.OperationID,
 		Binding:             binding,
-		ExpectedIssuer:      r.ExpectedIssuer,
+		ExpectedIssuer:      expectedIssuer,
 		PermissionWithdrawn: h.gate.Revoked,
-		Receipt: &obligation.Receipt{
-			ID:         r.ReceiptID,
-			Issuer:     r.Issuer,
-			Digest:     r.Digest,
-			CostKnown:  r.CostKnown,
-			Cost:       r.Cost,
-			Verified:   r.Verified,
-			Acceptance: r.Acceptance,
-		},
+		Receipt:             rcpt,
 	})
 	if err != nil {
+		if st.Status.IsOpen() && (errors.Is(err, obligation.ErrCostOverrun) || errors.Is(err, obligation.ErrCostInvalid)) {
+			if _, alreadyBlocked := h.disk.BlockedReceipts[opID]; !alreadyBlocked {
+				staged, serr := cloneHostDisk(h.disk)
+				if serr != nil {
+					return dec, serr
+				}
+				staged.BlockedReceipts[opID] = storedBlockedReceipt{
+					Reason:  dec.Reason,
+					Applied: r.Applied,
+					Receipt: *rcpt.Clone(),
+				}
+				if heldDec, herr := obligation.Evaluate(st, obligation.Event{
+					Kind:        obligation.EventUncertain,
+					OperationID: st.OperationID,
+					Binding:     st.Binding,
+				}); herr == nil {
+					staged.SlotsByOp[opID] = heldDec.State.Clone()
+					dec.State = heldDec.State.Clone()
+				}
+				if perr := h.commitStagedLocked(staged, h.ledger); perr != nil {
+					return dec, perr
+				}
+			}
+		}
 		return dec, err
+	}
+	if blk, blocked := h.disk.BlockedReceipts[opID]; blocked {
+		return obligation.Decision{State: st.Clone(), Outcome: obligation.OutcomeRejected}, fmt.Errorf("%w: operation %s blocked pending cost reconciliation (%s)", errBlockedReceipt, opID, blk.Reason)
 	}
 	if dec.Outcome == obligation.OutcomeTransition {
 		staged, serr := cloneHostDisk(h.disk)

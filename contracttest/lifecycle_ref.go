@@ -37,6 +37,7 @@ type refLifecycleHost struct {
 	ledger           *budget.BudgetLedger
 	disk             hostDisk
 	gate             GateState // initialized fail-closed on open/reopen
+	expectedIssuer   string    // host-pinned trusted receipt issuer
 	fault            LifecycleFault
 	commitTaskGen    uint64 // captured in Next for Commit validation
 	commitPlanDigest string // captured in Next to fence graph upgrades
@@ -91,18 +92,19 @@ func OpenReferenceLifecycleHost(cfg LifecycleConfig) (LifecycleHost, error) {
 	hostPath := filepath.Join(cfg.Dir, "host.json")
 
 	h := &refLifecycleHost{
-		instanceID:    nextInstanceID(),
-		store:         storeEntryForPath(hostPath),
-		cfg:           cfg,
-		hostPath:      hostPath,
-		receiver:      &persistedReceiver{path: cfg.ReceiverPath},
-		clock:         cfg.Clock,
-		limits:        TwoReviewMaterLimits(),
-		gate:          GateState{FenceValid: false, LiveGatesValid: false, Revoked: false},
-		eventCh:       make(chan struct{}),
-		inFlightSends: make(map[string]int),
-		sendDoneCh:    make(chan struct{}),
-		crashCh:       make(chan struct{}),
+		instanceID:     nextInstanceID(),
+		store:          storeEntryForPath(hostPath),
+		cfg:            cfg,
+		hostPath:       hostPath,
+		receiver:       &persistedReceiver{path: cfg.ReceiverPath},
+		clock:          cfg.Clock,
+		limits:         TwoReviewMaterLimits(),
+		gate:           GateState{FenceValid: false, LiveGatesValid: false, Revoked: false},
+		expectedIssuer: ReferenceReceiverIssuer,
+		eventCh:        make(chan struct{}),
+		inFlightSends:  make(map[string]int),
+		sendDoneCh:     make(chan struct{}),
+		crashCh:        make(chan struct{}),
 	}
 
 	if err := h.loadOrInit(cfg); err != nil {
@@ -505,6 +507,31 @@ func (h *refLifecycleHost) InjectFact(_ context.Context, in FactInput) (IntakeRe
 	return IntakeResult{Verdict: mater.ReplayNew, Accepted: true, Committed: false, CursorSeq: seq}, nil
 }
 
+func effectiveSourceStatus(st kernel.SourceStatus) kernel.SourceStatus {
+	if st == "" {
+		return kernel.SourceValid
+	}
+	return st
+}
+
+func (h *refLifecycleHost) slotSupportValidLocked(opID string) bool {
+	sup, ok := h.disk.SlotSupport[opID]
+	if !ok || len(sup) == 0 {
+		return false
+	}
+	for _, entry := range sup {
+		live, okLive := h.disk.Sources[entry.SourceID]
+		if !okLive || effectiveSourceStatus(live.Status) != kernel.SourceValid || live.Revision != entry.Revision {
+			return false
+		}
+		com, okCom := h.disk.CommittedSources[entry.SourceID]
+		if !okCom || effectiveSourceStatus(com.Status) != kernel.SourceValid || com.Revision != entry.Revision {
+			return false
+		}
+	}
+	return true
+}
+
 func buildSourceEntries(m map[string]storedSource) []kernel.SourceEntry {
 	ids := []string{"alpha", "beta"}
 	out := make([]kernel.SourceEntry, 0, len(ids))
@@ -513,10 +540,7 @@ func buildSourceEntries(m map[string]storedSource) []kernel.SourceEntry {
 		if !ok {
 			continue
 		}
-		status := st.Status
-		if status == "" {
-			status = kernel.SourceValid
-		}
+		status := effectiveSourceStatus(st.Status)
 		if status != kernel.SourceValid {
 			out = append(out, kernel.SourceEntry{
 				ID:            id,
@@ -803,6 +827,30 @@ func (h *refLifecycleHost) Commit(ctx context.Context, g mater.Guard, prop kerne
 	}
 	for _, u := range req.Input.Updates {
 		staged.CommittedSources[u.SourceID] = storedSource{Revision: u.Revision, Value: u.Value, Status: u.Status}
+	}
+	for _, sl := range prop.Slots() {
+		opID := mater.OperationID(decID, sl.Name)
+		if _, exists := staged.SlotSupport[opID]; exists {
+			continue
+		}
+		supIDs, ok := h.prog.Support(sl.NodeID)
+		if !ok || len(supIDs) == 0 {
+			h.mu.Unlock()
+			return mater.Result{}, fmt.Errorf("%w: slot %s missing transitive support", errStateCorrupt, sl.Name)
+		}
+		sup := make([]storedSlotSupport, 0, len(supIDs))
+		for _, srcID := range supIDs {
+			cs, okSrc := staged.CommittedSources[srcID]
+			if !okSrc || effectiveSourceStatus(cs.Status) != kernel.SourceValid {
+				h.mu.Unlock()
+				return mater.Result{}, fmt.Errorf("%w: slot %s support source %s unavailable", errStateCorrupt, sl.Name, srcID)
+			}
+			sup = append(sup, storedSlotSupport{
+				SourceID: srcID,
+				Revision: cs.Revision,
+			})
+		}
+		staged.SlotSupport[opID] = sup
 	}
 	planDigest := h.plan.Digest()
 	staged.Decisions[decID] = DecisionSummary{

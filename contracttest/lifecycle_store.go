@@ -42,6 +42,7 @@ var (
 	errAbsenceFalse      = errors.New("contracttest: receiver records operation as already applied")
 	errSendInFlight      = errors.New("contracttest: send attempt currently in flight")
 	errDedupCoverageLost = errors.New("contracttest: full-interval durable receiver deduplication coverage broken")
+	errBlockedReceipt    = errors.New("contracttest: operation blocked pending cost reconciliation")
 )
 
 type storeEntry struct {
@@ -103,36 +104,49 @@ type opDedupCoverage struct {
 	Epoch   uint64 `json:"epoch"`
 }
 
+type storedSlotSupport struct {
+	SourceID string `json:"source_id"`
+	Revision uint64 `json:"revision"`
+}
+
+type storedBlockedReceipt struct {
+	Reason  obligation.Reason  `json:"reason"`
+	Applied bool               `json:"applied"`
+	Receipt obligation.Receipt `json:"receipt"`
+}
+
 type hostDisk struct {
-	Scope            mater.Scope                 `json:"scope"`
-	HostVersion      string                      `json:"host_version"`
-	ProfileVersion   string                      `json:"profile_version"`
-	BetaPolicy       string                      `json:"beta_policy"`
-	OwnerID          string                      `json:"owner_id,omitempty"`
-	WriteGen         uint64                      `json:"write_gen"`
-	Epoch            uint64                      `json:"epoch"`
-	Revision         uint64                      `json:"revision"`
-	TaskGen          uint64                      `json:"task_gen"`
-	Active           bool                        `json:"active"`
-	NextSeq          uint64                      `json:"next_seq"`
-	CursorSeq        uint64                      `json:"cursor_seq"`
-	SettlementCount  int64                       `json:"settlement_count"`
-	RejectedClaims   int64                       `json:"rejected_claims"`
-	Sources          map[string]storedSource     `json:"sources"`
-	CommittedSources map[string]storedSource     `json:"committed_sources"`
-	Requests         map[string]*storedRequest   `json:"requests"`
-	Unconsumed       []string                    `json:"unconsumed"`
-	IntakeLog        []FactInput                 `json:"intake_log"`
-	Decisions        map[string]DecisionSummary  `json:"decisions"`
-	Views            map[string]ViewSnapshot     `json:"views"`
-	SlotsByOp        map[string]obligation.State `json:"slots_by_op"`
-	LatestSlotOp     map[string]string           `json:"latest_slot_op"`
-	TerminalOps      map[string]int64            `json:"terminal_ops"`
-	OpDedupStart     map[string]opDedupCoverage  `json:"op_dedup_start,omitempty"`
-	Budget           budget.BudgetLedgerSnapshot `json:"budget"`
-	CommittedTrace   []TraceRecord               `json:"committed_trace"`
-	AttemptedTrace   []TraceRecord               `json:"attempted_trace"`
-	Counters         persistedCounters           `json:"counters"`
+	Scope            mater.Scope                     `json:"scope"`
+	HostVersion      string                          `json:"host_version"`
+	ProfileVersion   string                          `json:"profile_version"`
+	BetaPolicy       string                          `json:"beta_policy"`
+	OwnerID          string                          `json:"owner_id,omitempty"`
+	WriteGen         uint64                          `json:"write_gen"`
+	Epoch            uint64                          `json:"epoch"`
+	Revision         uint64                          `json:"revision"`
+	TaskGen          uint64                          `json:"task_gen"`
+	Active           bool                            `json:"active"`
+	NextSeq          uint64                          `json:"next_seq"`
+	CursorSeq        uint64                          `json:"cursor_seq"`
+	SettlementCount  int64                           `json:"settlement_count"`
+	RejectedClaims   int64                           `json:"rejected_claims"`
+	Sources          map[string]storedSource         `json:"sources"`
+	CommittedSources map[string]storedSource         `json:"committed_sources"`
+	Requests         map[string]*storedRequest       `json:"requests"`
+	Unconsumed       []string                        `json:"unconsumed"`
+	IntakeLog        []FactInput                     `json:"intake_log"`
+	Decisions        map[string]DecisionSummary      `json:"decisions"`
+	Views            map[string]ViewSnapshot         `json:"views"`
+	SlotsByOp        map[string]obligation.State     `json:"slots_by_op"`
+	LatestSlotOp     map[string]string               `json:"latest_slot_op"`
+	TerminalOps      map[string]int64                `json:"terminal_ops"`
+	OpDedupStart     map[string]opDedupCoverage      `json:"op_dedup_start,omitempty"`
+	SlotSupport      map[string][]storedSlotSupport  `json:"slot_support,omitempty"`
+	BlockedReceipts  map[string]storedBlockedReceipt `json:"blocked_receipts,omitempty"`
+	Budget           budget.BudgetLedgerSnapshot     `json:"budget"`
+	CommittedTrace   []TraceRecord                   `json:"committed_trace"`
+	AttemptedTrace   []TraceRecord                   `json:"attempted_trace"`
+	Counters         persistedCounters               `json:"counters"`
 }
 
 func cloneHostDisk(d hostDisk) (hostDisk, error) {
@@ -175,6 +189,12 @@ func ensureDiskMaps(d *hostDisk) {
 	}
 	if d.OpDedupStart == nil {
 		d.OpDedupStart = make(map[string]opDedupCoverage)
+	}
+	if d.SlotSupport == nil {
+		d.SlotSupport = make(map[string][]storedSlotSupport)
+	}
+	if d.BlockedReceipts == nil {
+		d.BlockedReceipts = make(map[string]storedBlockedReceipt)
 	}
 }
 
@@ -317,6 +337,31 @@ func validateReconciledDisk(d *hostDisk, l *budget.BudgetLedger) error {
 		}
 		if openOp, hasOpen := openOpBySlot[slotName]; hasOpen && opID != openOp {
 			return fmt.Errorf("%w: latest_slot_op[%s]=%s ignores open duty %s", errStateCorrupt, slotName, opID, openOp)
+		}
+	}
+	for opID, sup := range d.SlotSupport {
+		if _, ok := d.SlotsByOp[opID]; !ok {
+			return fmt.Errorf("%w: slot_support[%s] references unknown op", errStateCorrupt, opID)
+		}
+		if len(sup) == 0 {
+			return fmt.Errorf("%w: slot_support[%s] is empty", errStateCorrupt, opID)
+		}
+		for _, entry := range sup {
+			if entry.SourceID == "" || entry.Revision == 0 {
+				return fmt.Errorf("%w: slot_support[%s] has invalid entry %+v", errStateCorrupt, opID, entry)
+			}
+		}
+	}
+	for opID, blk := range d.BlockedReceipts {
+		st, ok := d.SlotsByOp[opID]
+		if !ok || !st.Status.IsOpen() {
+			return fmt.Errorf("%w: blocked_receipts[%s] requires an open slot", errStateCorrupt, opID)
+		}
+		if !blk.Receipt.Valid() || !blk.Receipt.Verified {
+			return fmt.Errorf("%w: blocked_receipts[%s] holds invalid or unverified receipt", errStateCorrupt, opID)
+		}
+		if blk.Receipt.CostKnown && blk.Receipt.Cost >= 0 && blk.Receipt.Cost <= st.Held {
+			return fmt.Errorf("%w: blocked_receipts[%s] cost=%d fits within hold=%d", errStateCorrupt, opID, blk.Receipt.Cost, st.Held)
 		}
 	}
 	return nil

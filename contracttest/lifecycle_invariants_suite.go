@@ -986,27 +986,43 @@ func runH06(t *testing.T, h LifecycleHarness) {
 		})
 	}
 
-	// 2. Expire evidence (SourceExpired follow-up pass), then deliver a late applied receipt:
-	// alpha views stay unavailable, beta remains readable, zero new sends, original accounting closes once.
+	// 2. Expire evidence (SourceExpired follow-up pass), verify claim/retry/IO refusal BEFORE and AFTER
+	// processing with dedup ON, rights valid, and fresh fences while preserving beta and allowing late receipt.
 	t.Run("ExpiredEvidenceThenLateReceipt", func(t *testing.T) {
-		host := setupPlannedAlphaHost(t, h, ctx, false)
+		host := setupPlannedAlphaHost(t, h, ctx, true)
 		defer func() { _ = host.Stop(ctx) }()
 		if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err != nil {
 			t.Fatal(err)
 		}
 		opID := host.StateSnapshot().Slots["review_alpha"].OperationID
 
-		// Expire alpha evidence at revision 3 via follow-up pass.
+		// Expire alpha evidence at revision 3 BEFORE DrivePass, keeping rights valid and dedup ON.
 		expRes, err := host.InjectFact(ctx, FactInput{
 			AuthSource: "observer",
 			RequestID:  "expire-alpha",
 			FollowUp:   true,
 			Updates:    []FactUpdate{{SourceID: "alpha", Revision: 3, Status: kernel.SourceExpired}},
-			Signal:     true,
+			Signal:     false,
 		})
 		if err != nil || !expRes.Accepted {
 			t.Fatalf("H06 expire alpha intake failed: res=%+v err=%v", expRes, err)
 		}
+		for _, id := range []string{"alpha_view", "alpha_ready", "alpha_check"} {
+			if host.InspectView(id).Current {
+				t.Fatalf("H06 pre-pass expired view %s remained readable", id)
+			}
+		}
+		if !host.InspectView("beta_check").Current {
+			t.Fatal("H06 unrelated beta view became unreadable before pass")
+		}
+		if decRec, err := host.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, host.CurrentFence()); err != nil || decRec.State.Status != obligation.StatusHeld || decRec.Disposition != effect.Hold {
+			t.Fatalf("H06 pre-pass expired RecoverSlot(Uncertain) did not hold: err=%v dec=%+v", err, decRec)
+		}
+		if rs, _ := host.ReceiverStats(); rs.SendAttempts != 1 || rs.ReceiverChanges != 1 {
+			t.Fatalf("H06 pre-pass expired retry emitted extra send: rs=%+v", rs)
+		}
+
+		// Process expiry pass and confirm retry remains barred even with fresh fence and valid rights.
 		if ok, err := host.DrivePass(ctx); err != nil || !ok {
 			t.Fatalf("H06 expire alpha pass failed: ok=%v err=%v", ok, err)
 		}
@@ -1018,7 +1034,13 @@ func runH06(t *testing.T, h LifecycleHarness) {
 		if !host.InspectView("beta_check").Current {
 			t.Fatal("H06 unrelated beta view became unreadable after alpha expiry")
 		}
-		host.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: false})
+		if decRec2, err := host.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, host.CurrentFence()); err != nil || decRec2.State.Status != obligation.StatusHeld || decRec2.Disposition != effect.Hold {
+			t.Fatalf("H06 post-pass expired RecoverSlot(Uncertain) did not stay held: err=%v dec=%+v", err, decRec2)
+		}
+		if rs, _ := host.ReceiverStats(); rs.SendAttempts != 1 || rs.ReceiverChanges != 1 {
+			t.Fatalf("H06 post-pass expired retry emitted extra send: rs=%+v", rs)
+		}
+
 		dec, err := host.InjectReceipt(ctx, ReceiptInput{
 			SlotName: "review_alpha", OperationID: opID, Applied: true,
 			ReceiptID: "rcpt-h06-expired", Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
@@ -1034,6 +1056,117 @@ func runH06(t *testing.T, h LifecycleHarness) {
 		rs, _ := host.ReceiverStats()
 		if rs.SendAttempts != 1 || rs.ReceiverChanges != 1 || snap.SettlementCount != 1 || snap.Budget.Spent != 1 || snap.Budget.Held != 0 {
 			t.Fatalf("H06 expired accounting/send mismatch: rs=%+v settlements=%d budget=%+v", rs, snap.SettlementCount, snap.Budget)
+		}
+	})
+
+	t.Run("ExpiredInputRefusesClaimRetryIOAndPreservesBeta", func(t *testing.T) {
+		// Claim refusal before and after processing while independent beta stays readable and executable.
+		hostClaim := openFreshHost(t, h, LifecycleConfig{Scope: TwoReviewScope(mater.Obligation)})
+		if err := hostClaim.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = hostClaim.Stop(ctx) }()
+		if err := hostClaim.SetReceiverDedup(true); err != nil {
+			t.Fatal(err)
+		}
+		authorizeHost(hostClaim)
+		if _, err := hostClaim.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "both-active", RequestSource: "alpha",
+			Updates: []FactUpdate{
+				{SourceID: "alpha", Revision: 1, Value: "1"},
+				{SourceID: "beta", Revision: 1, Value: "1"},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := hostClaim.DrivePass(ctx); err != nil || !ok {
+			t.Fatalf("H06 both-active drive failed: ok=%v err=%v", ok, err)
+		}
+		if _, err := hostClaim.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "expire-alpha-claim", FollowUp: true,
+			Updates: []FactUpdate{{SourceID: "alpha", Revision: 2, Status: kernel.SourceExpired}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hostClaim.ClaimAndSend(ctx, "review_alpha", 1, hostClaim.CurrentFence()); !errors.Is(err, obligation.ErrGateRejected) {
+			t.Fatalf("H06 pre-pass expired claim err=%v, want ErrGateRejected", err)
+		}
+		if rs, _ := hostClaim.ReceiverStats(); rs.SendAttempts != 0 || rs.ReceiverChanges != 0 || hostClaim.StateSnapshot().Budget.Held != 0 {
+			t.Fatalf("H06 pre-pass expired claim left side effects: rs=%+v budget=%+v", rs, hostClaim.StateSnapshot().Budget)
+		}
+		if !hostClaim.InspectView("beta_check").Current {
+			t.Fatal("H06 beta_check lost readability before alpha expiry pass")
+		}
+		if ok, err := hostClaim.DrivePass(ctx); err != nil || !ok {
+			t.Fatalf("H06 expire-alpha-claim drive failed: ok=%v err=%v", ok, err)
+		}
+		if _, err := hostClaim.ClaimAndSend(ctx, "review_alpha", 1, hostClaim.CurrentFence()); !errors.Is(err, obligation.ErrGateRejected) {
+			t.Fatalf("H06 post-pass expired claim err=%v, want ErrGateRejected", err)
+		}
+		if !hostClaim.InspectView("beta_check").Current {
+			t.Fatal("H06 beta_check lost readability after alpha expiry pass")
+		}
+		if _, err := hostClaim.ClaimAndSend(ctx, "review_beta", 1, hostClaim.CurrentFence()); err != nil {
+			t.Fatalf("H06 unaffected beta claim failed: %v", err)
+		}
+		opBeta := hostClaim.StateSnapshot().Slots["review_beta"].OperationID
+		if decB, err := hostClaim.InjectReceipt(ctx, ReceiptInput{
+			SlotName: "review_beta", OperationID: opBeta, Applied: true,
+			ReceiptID: "rcpt-h06-beta", Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
+			Digest: "sha256:h06-beta", CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+		}); err != nil || decB.State.Status != obligation.StatusApplied {
+			t.Fatalf("H06 beta settlement failed: err=%v dec=%+v", err, decB)
+		}
+		if rs, _ := hostClaim.ReceiverStats(); rs.SendAttempts != 1 || rs.ReceiverChanges != 1 || hostClaim.StateSnapshot().Budget.Spent != 1 || hostClaim.StateSnapshot().Budget.Held != 0 {
+			t.Fatalf("H06 post-beta accounting mismatch: rs=%+v budget=%+v", rs, hostClaim.StateSnapshot().Budget)
+		}
+
+		// Expiry injected at OnBeforeSendIO must fail closed at receiver I/O with 0 sends.
+		hostSendIO := setupPlannedAlphaHost(t, h, ctx, true)
+		defer func() { _ = hostSendIO.Stop(ctx) }()
+		hostSendIO.SetFault(LifecycleFault{
+			OnBeforeSendIO: func() {
+				_, _ = hostSendIO.InjectFact(ctx, FactInput{
+					AuthSource: "observer", RequestID: "expire-before-send-io", FollowUp: true,
+					Updates: []FactUpdate{{SourceID: "alpha", Revision: 3, Status: kernel.SourceExpired}},
+				})
+			},
+		})
+		if _, err := hostSendIO.ClaimAndSend(ctx, "review_alpha", 1, hostSendIO.CurrentFence()); !errors.Is(err, obligation.ErrGateRejected) {
+			t.Fatalf("H06 OnBeforeSendIO expiry err=%v, want ErrGateRejected", err)
+		}
+		if rs, _ := hostSendIO.ReceiverStats(); rs.SendAttempts != 0 || rs.ReceiverChanges != 0 {
+			t.Fatalf("H06 OnBeforeSendIO expiry mutated receiver: rs=%+v", rs)
+		}
+
+		// Expiry injected at OnBeforeRetryIO with dedup ON must fail closed at receiver I/O with 0 extra sends,
+		// while permitting late settlement of the initial send.
+		hostRetryIO := setupPlannedAlphaHost(t, h, ctx, true)
+		defer func() { _ = hostRetryIO.Stop(ctx) }()
+		if _, err := hostRetryIO.ClaimAndSend(ctx, "review_alpha", 1, hostRetryIO.CurrentFence()); err != nil {
+			t.Fatal(err)
+		}
+		opRetry := hostRetryIO.StateSnapshot().Slots["review_alpha"].OperationID
+		hostRetryIO.SetFault(LifecycleFault{
+			OnBeforeRetryIO: func() {
+				_, _ = hostRetryIO.InjectFact(ctx, FactInput{
+					AuthSource: "observer", RequestID: "expire-before-retry-io", FollowUp: true,
+					Updates: []FactUpdate{{SourceID: "alpha", Revision: 3, Status: kernel.SourceExpired}},
+				})
+			},
+		})
+		if _, err := hostRetryIO.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, hostRetryIO.CurrentFence()); !errors.Is(err, obligation.ErrGateRejected) {
+			t.Fatalf("H06 OnBeforeRetryIO expiry err=%v, want ErrGateRejected", err)
+		}
+		if rs, _ := hostRetryIO.ReceiverStats(); rs.SendAttempts != 1 || rs.ReceiverChanges != 1 {
+			t.Fatalf("H06 OnBeforeRetryIO expiry emitted second send: rs=%+v", rs)
+		}
+		if decLate, err := hostRetryIO.InjectReceipt(ctx, ReceiptInput{
+			SlotName: "review_alpha", OperationID: opRetry, Applied: true,
+			ReceiptID: "rcpt-h06-retryio-late", Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
+			Digest: "sha256:h06-retryio-late", CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+		}); err != nil || decLate.State.Status != obligation.StatusApplied {
+			t.Fatalf("H06 late receipt after OnBeforeRetryIO expiry failed: err=%v dec=%+v", err, decLate)
 		}
 	})
 }

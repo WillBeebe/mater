@@ -48,6 +48,18 @@ func runH07(t *testing.T, h LifecycleHarness) {
 	}); !errors.Is(err, obligation.ErrReceiptInvalid) {
 		t.Fatalf("H07 wrong issuer err=%v", err)
 	}
+	if _, err := host.InjectReceipt(ctx, ReceiptInput{
+		SlotName: "review_alpha", OperationID: opID, Applied: true,
+		ReceiptID: "r", Issuer: ReferenceReceiverIssuer, ExpectedIssuer: "other-issuer", Digest: "d", CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+	}); !errors.Is(err, obligation.ErrReceiptInvalid) {
+		t.Fatalf("H07 mismatched caller expected issuer err=%v", err)
+	}
+	if _, err := host.InjectReceipt(ctx, ReceiptInput{
+		SlotName: "review_alpha", OperationID: opID, Applied: true,
+		ReceiptID: "r", Issuer: "wrong-issuer", ExpectedIssuer: "wrong-issuer", Digest: "d", CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+	}); !errors.Is(err, obligation.ErrReceiptInvalid) {
+		t.Fatalf("H07 both-wrong issuer pair err=%v", err)
+	}
 	badBind := &obligation.Binding{Destination: "evil-room", PayloadDigest: "sha256:bad"}
 	if _, err := host.InjectReceipt(ctx, ReceiptInput{
 		SlotName: "review_alpha", OperationID: opID, BindingOverride: badBind, Applied: true,
@@ -88,19 +100,89 @@ func runH08(t *testing.T, h LifecycleHarness) {
 		}
 	})
 
-	// 1. Overrun rejected without settling.
-	host := setupPlannedAlphaHost(t, h, ctx, false)
-	defer func() { _ = host.Stop(ctx) }()
-	if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err != nil {
-		t.Fatal(err)
-	}
-	opID := host.StateSnapshot().Slots["review_alpha"].OperationID
-	if _, err := host.InjectReceipt(ctx, ReceiptInput{
-		SlotName: "review_alpha", OperationID: opID, Applied: true,
-		ReceiptID: "r-over", Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
-		Digest: "d", CostKnown: true, Cost: 2, Verified: true, Acceptance: obligation.AcceptanceAccepted,
-	}); !errors.Is(err, obligation.ErrCostOverrun) {
-		t.Fatalf("H08 overrun err=%v, want ErrCostOverrun", err)
+	// 1. Overrun and unknown-cost verified receipts reject settlement, persist blocked evidence,
+	// retain the reservation, and bar retries (with dedup ON) both before and after crash/reopen.
+	for _, tc := range []struct {
+		name      string
+		costKnown bool
+		cost      int64
+		wantErr   error
+	}{
+		{"OverrunBlocksRetryAndSettle", true, 2, obligation.ErrCostOverrun},
+		{"UnknownCostBlocksRetryAndSettle", false, 0, obligation.ErrCostInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := LifecycleConfig{
+				Scope:        TwoReviewScope(mater.Obligation),
+				Dir:          t.TempDir(),
+				ReceiverPath: filepath.Join(t.TempDir(), "r_"+tc.name+".json"),
+			}
+			host := openFreshHost(t, h, cfg)
+			if err := host.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = host.Stop(ctx) }()
+			if err := host.SetReceiverDedup(true); err != nil {
+				t.Fatal(err)
+			}
+			authorizeHost(host)
+			_, _ = host.InjectFact(ctx, initialFact(false))
+			_, _ = host.DrivePass(ctx)
+			_, _ = host.InjectFact(ctx, correctedFact("1", 2, false))
+			_, _ = host.DrivePass(ctx)
+			if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err != nil {
+				t.Fatal(err)
+			}
+			opID := host.StateSnapshot().Slots["review_alpha"].OperationID
+			if _, err := host.InjectReceipt(ctx, ReceiptInput{
+				SlotName: "review_alpha", OperationID: opID, Applied: true,
+				ReceiptID: "r-" + tc.name, Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
+				Digest: "d-" + tc.name, CostKnown: tc.costKnown, Cost: tc.cost, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+			}); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("H08 %s err=%v, want %v", tc.name, err, tc.wantErr)
+			}
+			snapPre := host.StateSnapshot()
+			rsPre, _ := host.ReceiverStats()
+			if sl := snapPre.Slots["review_alpha"]; sl.Status != obligation.StatusHeld || sl.Held != 1 || snapPre.Budget.Held != 1 || snapPre.Budget.Spent != 0 || snapPre.SettlementCount != 0 || rsPre.SendAttempts != 1 || rsPre.ReceiverChanges != 1 {
+				t.Fatalf("H08 %s post-receipt state mismatch: slot=%+v budget=%+v settlements=%d rs=%+v", tc.name, sl, snapPre.Budget, snapPre.SettlementCount, rsPre)
+			}
+			if _, err := host.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, host.CurrentFence()); !errors.Is(err, errBlockedReceipt) {
+				t.Fatalf("H08 %s Uncertain retry before reopen allowed: err=%v", tc.name, err)
+			}
+			if _, err := host.InjectReceipt(ctx, ReceiptInput{
+				SlotName: "review_alpha", OperationID: opID, Applied: true,
+				ReceiptID: "r-lower-" + tc.name, Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
+				Digest: "d-lower-" + tc.name, CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+			}); !errors.Is(err, errBlockedReceipt) {
+				t.Fatalf("H08 %s subsequent settle bypassed blocked receipt: err=%v", tc.name, err)
+			}
+			rsPre2, _ := host.ReceiverStats()
+			snapPre2 := host.StateSnapshot()
+			if rsPre2.SendAttempts != 1 || rsPre2.ReceiverChanges != 1 || snapPre2.Budget.Held != 1 || snapPre2.Budget.Spent != 0 || snapPre2.SettlementCount != 0 {
+				t.Fatalf("H08 %s counts mutated before reopen: rs=%+v budget=%+v settlements=%d", tc.name, rsPre2, snapPre2.Budget, snapPre2.SettlementCount)
+			}
+
+			// Crash and reopen: blocked receipt evidence, held reservation, and retry bar must survive.
+			host.CrashStop()
+			cfg.TakeoverAfterCrash = true
+			reopened, err := h.ReopenHost(t, cfg)
+			if err != nil {
+				t.Fatalf("H08 %s ReopenHost: %v", tc.name, err)
+			}
+			if err := reopened.Start(ctx); err != nil {
+				t.Fatalf("H08 %s Start after reopen: %v", tc.name, err)
+			}
+			defer func() { _ = reopened.Stop(ctx) }()
+			authorizeHost(reopened)
+			if _, err := reopened.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, reopened.CurrentFence()); !errors.Is(err, errBlockedReceipt) {
+				t.Fatalf("H08 %s Uncertain retry after reopen allowed: err=%v", tc.name, err)
+			}
+			rsPost, _ := reopened.ReceiverStats()
+			snapPost := reopened.StateSnapshot()
+			if sl := snapPost.Slots["review_alpha"]; sl.Status != obligation.StatusHeld || sl.Held != 1 || snapPost.Budget.Held != 1 || snapPost.Budget.Spent != 0 || snapPost.SettlementCount != 0 || rsPost.SendAttempts != 1 || rsPost.ReceiverChanges != 1 {
+				t.Fatalf("H08 %s post-reopen mismatch: slot=%+v budget=%+v settlements=%d rs=%+v", tc.name, sl, snapPost.Budget, snapPost.SettlementCount, rsPost)
+			}
+		})
 	}
 	// 2. Malformed JSON and shrunk budget total fail closed.
 	badDir := t.TempDir()
