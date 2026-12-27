@@ -1,0 +1,10 @@
+fari 5
+export application mater_invalid_loop_bound
+
+profile name "mater_invalid_loop_bound" max_loop_steps 16 max_alloc_bytes 4096 max_call_depth 8
+
+export pure fn over_bound_fold(items: Seq<Int64, 0, 16>) -> Int64
+  fold items init 0i64 max_steps 32 |acc, x, idx|
+    acc + x
+  end
+end

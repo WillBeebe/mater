@@ -1,0 +1,283 @@
+fari 5
+export application mater_graph_declarations
+
+profile name "mater_graph_declarations" max_loop_steps 256 max_alloc_bytes 65536 max_call_depth 8
+
+export record PortDecl
+  name: Utf8<1, 64>
+  from_node: Utf8<1, 64> json "from"
+  schema: Utf8<1, 64>
+end
+
+export record SlotDecl
+  name: Utf8<1, 64>
+  capability: Utf8<1, 64>
+  purpose: Utf8<1, 64>
+  schema: Utf8<1, 64>
+  ceiling: Int64
+end
+
+export record NodeDecl
+  id: Utf8<1, 64>
+  kind: Utf8<1, 16>
+  output: Utf8<1, 64>
+  reducer: Utf8<0, 64>
+  policy: Utf8<0, 64>
+  inputs: Seq<PortDecl, 0, 16>
+  slots: Seq<SlotDecl, 0, 16>
+end
+
+export record GraphDecl
+  schema: Utf8<1, 64>
+  nodes: Seq<NodeDecl, 1, 64>
+end
+
+pure fn input_node(id: Utf8<1, 64>, output: Utf8<1, 64>) -> NodeDecl
+  NodeDecl {
+    id: id,
+    kind: "input",
+    output: output,
+    reducer: "",
+    policy: "",
+    inputs: [],
+    slots: []
+  }
+end
+
+pure fn view_node(
+  id: Utf8<1, 64>,
+  output: Utf8<1, 64>,
+  reducer: Utf8<1, 64>,
+  policy: Utf8<64, 64>,
+  inputs: Seq<PortDecl, 1, 16>
+) -> NodeDecl
+  NodeDecl {
+    id: id,
+    kind: "view",
+    output: output,
+    reducer: reducer,
+    policy: policy,
+    inputs: inputs,
+    slots: []
+  }
+end
+
+pure fn decision_node(
+  id: Utf8<1, 64>,
+  output: Utf8<1, 64>,
+  reducer: Utf8<1, 64>,
+  policy: Utf8<64, 64>,
+  inputs: Seq<PortDecl, 1, 16>,
+  slots: Seq<SlotDecl, 0, 16>
+) -> NodeDecl
+  NodeDecl {
+    id: id,
+    kind: "decision",
+    output: output,
+    reducer: reducer,
+    policy: policy,
+    inputs: inputs,
+    slots: slots
+  }
+end
+
+export pure fn golden_one_decision() -> GraphDecl
+  let pin_a: Utf8<64, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  GraphDecl {
+    schema: "mater.graph/v1",
+    nodes: [
+      input_node("alpha", "count_v1"),
+      decision_node(
+        "review",
+        "result_v1",
+        "check",
+        pin_a,
+        [PortDecl { name: "value", from_node: "alpha", schema: "count_v1" }],
+        [SlotDecl { name: "reviewer", capability: "review", purpose: "check", schema: "request_v1", ceiling: 1i64 }]
+      )
+    ]
+  }
+end
+
+export pure fn golden_one_decision_reversed() -> GraphDecl
+  let pin_a: Utf8<64, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  GraphDecl {
+    schema: "mater.graph/v1",
+    nodes: [
+      decision_node(
+        "review",
+        "result_v1",
+        "check",
+        pin_a,
+        [PortDecl { name: "value", from_node: "alpha", schema: "count_v1" }],
+        [SlotDecl { name: "reviewer", capability: "review", purpose: "check", schema: "request_v1", ceiling: 1i64 }]
+      ),
+      input_node("alpha", "count_v1")
+    ]
+  }
+end
+
+export pure fn two_review_with_pins(normalize_pin: Utf8<64, 64>, check_pin: Utf8<64, 64>) -> GraphDecl
+  GraphDecl {
+    schema: "mater.graph/v1",
+    nodes: [
+      input_node("alpha", "count_v1"),
+      view_node(
+        "alpha_view",
+        "count_v1",
+        "normalize",
+        normalize_pin,
+        [PortDecl { name: "value", from_node: "alpha", schema: "count_v1" }]
+      ),
+      view_node(
+        "alpha_ready",
+        "count_v1",
+        "normalize",
+        normalize_pin,
+        [PortDecl { name: "value", from_node: "alpha_view", schema: "count_v1" }]
+      ),
+      decision_node(
+        "alpha_check",
+        "result_v1",
+        "check_alpha",
+        check_pin,
+        [PortDecl { name: "value", from_node: "alpha_ready", schema: "count_v1" }],
+        [SlotDecl { name: "review_alpha", capability: "review", purpose: "check", schema: "request_v1", ceiling: 1i64 }]
+      ),
+      input_node("beta", "count_v1"),
+      view_node(
+        "beta_view",
+        "count_v1",
+        "normalize",
+        normalize_pin,
+        [PortDecl { name: "value", from_node: "beta", schema: "count_v1" }]
+      ),
+      view_node(
+        "beta_ready",
+        "count_v1",
+        "normalize",
+        normalize_pin,
+        [PortDecl { name: "value", from_node: "beta_view", schema: "count_v1" }]
+      ),
+      decision_node(
+        "beta_check",
+        "result_v1",
+        "check_beta",
+        check_pin,
+        [PortDecl { name: "value", from_node: "beta_ready", schema: "count_v1" }],
+        [SlotDecl { name: "review_beta", capability: "review", purpose: "check", schema: "request_v1", ceiling: 1i64 }]
+      )
+    ]
+  }
+end
+
+export pure fn two_review() -> GraphDecl
+  let pin_b: Utf8<64, 64> = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let pin_a: Utf8<64, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  two_review_with_pins(pin_b, pin_a)
+end
+
+export pure fn two_slots_multi_port() -> GraphDecl
+  let pin_a: Utf8<64, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  GraphDecl {
+    schema: "mater.graph/v1",
+    nodes: [
+      input_node("in_a", "count_v1"),
+      input_node("in_z", "count_v1"),
+      decision_node(
+        "review",
+        "result_v1",
+        "check",
+        pin_a,
+        [
+          PortDecl { name: "z_in", from_node: "in_z", schema: "count_v1" },
+          PortDecl { name: "a_in", from_node: "in_a", schema: "count_v1" }
+        ],
+        [
+          SlotDecl { name: "second_slot", capability: "review", purpose: "check", schema: "request_v1", ceiling: 2i64 },
+          SlotDecl { name: "first_slot", capability: "review", purpose: "check", schema: "request_v1", ceiling: 1i64 }
+        ]
+      )
+    ]
+  }
+end
+
+export pure fn invalid_cycle() -> GraphDecl
+  let pin_b: Utf8<64, 64> = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let pin_a: Utf8<64, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  GraphDecl {
+    schema: "mater.graph/v1",
+    nodes: [
+      input_node("alpha", "count_v1"),
+      view_node(
+        "loop_a",
+        "count_v1",
+        "normalize",
+        pin_b,
+        [
+          PortDecl { name: "seed", from_node: "alpha", schema: "count_v1" },
+          PortDecl { name: "back", from_node: "loop_b", schema: "count_v1" }
+        ]
+      ),
+      view_node(
+        "loop_b",
+        "count_v1",
+        "normalize",
+        pin_b,
+        [PortDecl { name: "value", from_node: "loop_a", schema: "count_v1" }]
+      ),
+      decision_node(
+        "review",
+        "result_v1",
+        "check",
+        pin_a,
+        [PortDecl { name: "value", from_node: "loop_b", schema: "count_v1" }],
+        [SlotDecl { name: "reviewer", capability: "review", purpose: "check", schema: "request_v1", ceiling: 1i64 }]
+      )
+    ]
+  }
+end
+
+export pure fn invalid_duplicate_slot() -> GraphDecl
+  let pin_a: Utf8<64, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  GraphDecl {
+    schema: "mater.graph/v1",
+    nodes: [
+      input_node("alpha", "count_v1"),
+      decision_node(
+        "review_one",
+        "result_v1",
+        "check_alpha",
+        pin_a,
+        [PortDecl { name: "value", from_node: "alpha", schema: "count_v1" }],
+        [SlotDecl { name: "dup_slot", capability: "review", purpose: "check", schema: "request_v1", ceiling: 1i64 }]
+      ),
+      decision_node(
+        "review_two",
+        "result_v1",
+        "check_beta",
+        pin_a,
+        [PortDecl { name: "value", from_node: "alpha", schema: "count_v1" }],
+        [SlotDecl { name: "dup_slot", capability: "review", purpose: "check", schema: "request_v1", ceiling: 1i64 }]
+      )
+    ]
+  }
+end
+
+export pure fn invalid_incompatible_port() -> GraphDecl
+  let pin_a: Utf8<64, 64> = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  GraphDecl {
+    schema: "mater.graph/v1",
+    nodes: [
+      input_node("alpha", "count_v1"),
+      decision_node(
+        "review",
+        "result_v1",
+        "check",
+        pin_a,
+        [PortDecl { name: "value", from_node: "alpha", schema: "other_v1" }],
+        [SlotDecl { name: "reviewer", capability: "review", purpose: "check", schema: "request_v1", ceiling: 1i64 }]
+      )
+    ]
+  }
+end

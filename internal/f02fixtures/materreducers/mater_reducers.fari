@@ -1,0 +1,121 @@
+fari 5
+export application mater_reducers
+
+profile name "mater_reducers" max_loop_steps 256 max_alloc_bytes 4096 max_call_depth 8
+
+export record SlotRequest
+  name: Utf8<1, 64>
+  payload: Utf8<0, 64>
+  cost: Int64
+end
+
+export record ReducerOutcome
+  disposition: Utf8<1, 16>
+  reason: Utf8<1, 64>
+  output_schema: Utf8<1, 64>
+  output: Utf8<0, 64>
+  slots: Seq<SlotRequest, 0, 16>
+end
+
+export pure fn normalize(value: Utf8<1, 64>) -> ReducerOutcome
+  if value == "0" || value == "1" then
+    ReducerOutcome {
+      disposition: "value",
+      reason: "normalized",
+      output_schema: "count_v1",
+      output: value,
+      slots: []
+    }
+  else
+    ReducerOutcome {
+      disposition: "abstain",
+      reason: "invalid_count",
+      output_schema: "count_v1",
+      output: "",
+      slots: []
+    }
+  end
+end
+
+export pure fn check_review(
+  slot_name: Utf8<1, 64>,
+  value: Utf8<1, 64>,
+  source_valid: Bool,
+  denied: Bool,
+  cost: Int64,
+  ceiling: Int64
+) -> ReducerOutcome
+  if denied then
+    ReducerOutcome {
+      disposition: "deny",
+      reason: "policy_denied",
+      output_schema: "result_v1",
+      output: "",
+      slots: []
+    }
+  else
+    if !source_valid then
+      ReducerOutcome {
+        disposition: "abstain",
+        reason: "missing_evidence",
+        output_schema: "result_v1",
+        output: "",
+        slots: []
+      }
+    else
+      if value == "0" then
+        ReducerOutcome {
+          disposition: "value",
+          reason: "keep",
+          output_schema: "result_v1",
+          output: "0",
+          slots: []
+        }
+      else
+        if value == "1" then
+          if cost <= 0i64 || cost > ceiling then
+            ReducerOutcome {
+              disposition: "abstain",
+              reason: "cost_exceeds_ceiling",
+              output_schema: "result_v1",
+              output: "",
+              slots: []
+            }
+          else
+            ReducerOutcome {
+              disposition: "value",
+              reason: "required",
+              output_schema: "result_v1",
+              output: "1",
+              slots: [SlotRequest { name: slot_name, payload: "1", cost: cost }]
+            }
+          end
+        else
+          ReducerOutcome {
+            disposition: "abstain",
+            reason: "invalid_count",
+            output_schema: "result_v1",
+            output: "",
+            slots: []
+          }
+        end
+      end
+    end
+  end
+end
+
+export pure fn check(value: Utf8<1, 64>, source_valid: Bool, denied: Bool, cost: Int64, ceiling: Int64) -> ReducerOutcome
+  check_review("reviewer", value, source_valid, denied, cost, ceiling)
+end
+
+export pure fn check_alpha(value: Utf8<1, 64>, source_valid: Bool, denied: Bool, cost: Int64, ceiling: Int64) -> ReducerOutcome
+  check_review("review_alpha", value, source_valid, denied, cost, ceiling)
+end
+
+export pure fn check_beta(value: Utf8<1, 64>, source_valid: Bool, denied: Bool, cost: Int64, ceiling: Int64) -> ReducerOutcome
+  check_review("review_beta", value, source_valid, denied, cost, ceiling)
+end
+
+export pure fn checked_cost_add(base: Int64, delta: Int64) -> Int64
+  base + delta
+end
