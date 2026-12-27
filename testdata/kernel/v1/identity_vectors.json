@@ -1,0 +1,38 @@
+{
+  "tuple_digests": [
+    {"name": "ab_c", "tag": "op/v1", "fields": ["a:b", "c"], "is_nil": false, "want": "4c658b4801692cd6cafdd8cc2f8527cb8d3de8db8fae136c2999c9655d2a0f2e"},
+    {"name": "a_bc", "tag": "op/v1", "fields": ["a", "b:c"], "is_nil": false, "want": "a41e5a6d823e315aae1c9723a1895c2f16c88006fcdb5af5ee6bbde209aad3a6"},
+    {"name": "v2", "tag": "op/v2", "fields": ["a:b", "c"], "is_nil": false, "want": "08d894342e72d479b48510274445db702ced91278482c73c1a2d860d595cbc40"},
+    {"name": "nil_fields", "tag": "op/v1", "fields": null, "is_nil": true, "want": "09e0edc4a543c3cdc4a2f58315f6acf7a686eb7a7512285cf9119a4b240a0c26"},
+    {"name": "empty_fields", "tag": "op/v1", "fields": [], "is_nil": false, "want": "09e0edc4a543c3cdc4a2f58315f6acf7a686eb7a7512285cf9119a4b240a0c26"},
+    {"name": "single_empty_string", "tag": "op/v1", "fields": [""], "is_nil": false, "want": "54564ecd5a3841e01fefbf58d37fa621660d074b10155d9a6e2c993f80f6d6d9"}
+  ],
+  "request": {
+    "scope": {"tenant": "demo", "application": "demo", "subject": "reviewer", "kind": "obligation"},
+    "auth_source": "observer",
+    "request_id": "initial",
+    "want_request_key_digest": "5978c3e0aabb6ad129e99a110d31daf50a4bfe966b27f43c9d7d53bccfc635fb",
+    "binding": {"destination": "room-alpha", "conversation": "conv-1", "purpose": "check", "body_digest": "sha256:1111"},
+    "want_binding_digest": "2c60923ef3297b0c768f88faf380ce6891e7118ca1873051ec4276a18319b5de",
+    "replay_new": "new",
+    "replay_identical": "identical",
+    "replay_conflict": "conflict"
+  },
+  "decision_and_operation": {
+    "scope": {"tenant": "demo", "application": "demo", "subject": "reviewer", "kind": "obligation"},
+    "epoch": 1,
+    "revision": 10,
+    "trigger": "initial",
+    "version": "pin-v1",
+    "step": 1,
+    "slot": "review_alpha",
+    "want_decision_digest": "8aaf67a0d1d03ec287845dac86c5e4449ece93ede11fbcfff1c3868a2231065c",
+    "want_operation_id": "26bc1dc0c616c1b4b672a40a3e415de7860a081f5bd8ea6c250778a2fdbb19ba"
+  },
+  "decision_versions": [
+    {"name": "nil", "parts": null, "is_nil": true, "want": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"},
+    {"name": "empty", "parts": [], "is_nil": false, "want": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"},
+    {"name": "html_escape", "parts": ["x", "<t>&"], "is_nil": false, "want": "457214b5e9b2c8fa2cc24f943199d41a044eb55b11e48e7bc27c3313f90cd4ae"},
+    {"name": "demo_reviewer_1", "parts": ["demo", "reviewer", "1"], "is_nil": false, "want": "dfcbc9840673d4a3723d8fca3d7e4d022549f8a1c9881f757ab43e373e670a04"}
+  ]
+}

@@ -1,0 +1,784 @@
+package contracttest
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/WillBeebe/mater"
+	"github.com/WillBeebe/mater/effect"
+	"github.com/WillBeebe/mater/obligation"
+)
+
+func runH01(t *testing.T, h LifecycleHarness) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	host := openFreshHost(t, h, LifecycleConfig{Scope: TwoReviewScope(mater.Obligation), MaxUnconsumed: 1})
+	// 1. Race two identical intake calls behind a barrier.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var accepted, newCount int
+	var mu sync.Mutex
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			r, err := host.InjectFact(ctx, initialFact(false))
+			if err != nil {
+				t.Errorf("H01 race intake: %v", err)
+				return
+			}
+			mu.Lock()
+			if r.Accepted {
+				accepted++
+			}
+			if r.Verdict == mater.ReplayNew {
+				newCount++
+			}
+			mu.Unlock()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if accepted != 2 || newCount != 1 {
+		t.Fatalf("H01 intake race: accepted=%d new=%d, want 2/1", accepted, newCount)
+	}
+	dup, _ := host.InjectFact(ctx, initialFact(false))
+	if dup.Verdict != mater.ReplayIdentical || !dup.Accepted {
+		t.Fatalf("H01 duplicate at capacity failed: %+v", dup)
+	}
+	excess, _ := host.InjectFact(ctx, correctedFact("1", 2, false))
+	if excess.Accepted || excess.Rejected != "capacity_exceeded" {
+		t.Fatalf("H01 excess at capacity accepted: %+v", excess)
+	}
+
+	// 2. Simultaneous Start() owner acquisition race on the same persistent store -> 1 win, 1 failure.
+	ownerDir := t.TempDir()
+	ownerRecv := filepath.Join(t.TempDir(), "owner_r.json")
+	ownCfg := LifecycleConfig{Scope: TwoReviewScope(mater.Obligation), Dir: ownerDir, ReceiverPath: ownerRecv}
+	hA := openFreshHost(t, h, ownCfg)
+	hB := openFreshHost(t, h, ownCfg)
+	defer func() {
+		_ = hA.Stop(ctx)
+		_ = hB.Stop(ctx)
+	}()
+	startBarrier := make(chan struct{})
+	var ownerWins, ownerFails atomic.Int32
+	for _, cand := range []LifecycleHost{hA, hB} {
+		wg.Add(1)
+		go func(c LifecycleHost) {
+			defer wg.Done()
+			<-startBarrier
+			if err := c.Start(ctx); err == nil {
+				ownerWins.Add(1)
+			} else {
+				ownerFails.Add(1)
+			}
+		}(cand)
+	}
+	close(startBarrier)
+	wg.Wait()
+	if ownerWins.Load() != 1 || ownerFails.Load() != 1 {
+		t.Fatalf("H01 simultaneous Start race: wins=%d fails=%d, want 1/1", ownerWins.Load(), ownerFails.Load())
+	}
+
+	// 3. Race two concurrent ClaimAndSend calls on the same planned slot -> 1 winner.
+	claimHost := setupPlannedAlphaHost(t, h, ctx, false)
+	defer func() { _ = claimHost.Stop(ctx) }()
+	fence := claimHost.CurrentFence()
+	cStart := make(chan struct{})
+	var wins, fails atomic.Int32
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-cStart
+			if _, err := claimHost.ClaimAndSend(ctx, "review_alpha", 1, fence); err == nil {
+				wins.Add(1)
+			} else {
+				fails.Add(1)
+			}
+		}()
+	}
+	close(cStart)
+	wg.Wait()
+	if wins.Load() != 1 || fails.Load() != 1 {
+		t.Fatalf("H01 claim race: wins=%d fails=%d, want 1/1", wins.Load(), fails.Load())
+	}
+	rs, _ := claimHost.ReceiverStats()
+	if rs.SendAttempts != 1 || rs.ReceiverChanges != 1 {
+		t.Fatalf("H01 claim race receiver stats=%+v, want 1/1", rs)
+	}
+}
+
+func runH02(t *testing.T, h LifecycleHarness) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cfg := LifecycleConfig{Scope: TwoReviewScope(mater.Obligation), Dir: t.TempDir(), ReceiverPath: filepath.Join(t.TempDir(), "r.json")}
+	host := openFreshHost(t, h, cfg)
+	if _, err := host.InjectFact(ctx, initialFact(false)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.InjectFact(ctx, correctedFact("1", 2, false)); err != nil {
+		t.Fatal(err)
+	}
+	host.CrashStop()
+	cfg.TakeoverAfterCrash = true
+	reopened, err := h.ReopenHost(t, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.StateSnapshot().UnconsumedCount != 2 || reopened.StateSnapshot().DecisionCount != 0 {
+		t.Fatalf("H02 pre-signal reopen mismatch: %+v", reopened.StateSnapshot())
+	}
+	if err := reopened.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Stop(ctx) }()
+	for reopened.StateSnapshot().UnconsumedCount > 0 {
+		if reopened.StateSnapshot().UnconsumedCount == 1 && reopened.InspectView("alpha_check").Current {
+			t.Fatal("H02 old alpha reported Current while corrected update still pending")
+		}
+		if _, err := reopened.DrivePass(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if reopened.StateSnapshot().DecisionCount != 2 || len(reopened.StateSnapshot().Slots) != 1 {
+		t.Fatalf("H02 recovery mismatch: decs=%d slots=%d", reopened.StateSnapshot().DecisionCount, len(reopened.StateSnapshot().Slots))
+	}
+}
+
+func runH03(t *testing.T, h LifecycleHarness) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	host := setupPlannedAlphaHost(t, h, ctx, false)
+	defer func() { _ = host.Stop(ctx) }()
+	f := host.CurrentFence()
+	for name, bad := range map[string]mater.Fence{
+		"commit_stale_epoch":    {OwnerEpoch: f.OwnerEpoch + 1, Revision: f.Revision, TaskGeneration: f.TaskGeneration},
+		"commit_stale_revision": {OwnerEpoch: f.OwnerEpoch, Revision: f.Revision + 1, TaskGeneration: f.TaskGeneration},
+		"commit_stale_taskgen":  {OwnerEpoch: f.OwnerEpoch, Revision: f.Revision, TaskGeneration: f.TaskGeneration + 1},
+	} {
+		st, err := host.AttemptStaleCommit(ctx, bad)
+		if err != nil || st != mater.Stale {
+			t.Fatalf("H03 %s: status=%v err=%v, want Stale", name, st, err)
+		}
+	}
+	captured := host.CurrentFence()
+	if err := host.BumpFence(0, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, captured); !errors.Is(err, obligation.ErrGateRejected) {
+		t.Fatalf("H03 claim stale taskGen err=%v, want ErrGateRejected", err)
+	}
+	captured = host.CurrentFence()
+	if err := host.BumpFence(0, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, captured); !errors.Is(err, obligation.ErrGateRejected) {
+		t.Fatalf("H03 claim stale rev err=%v, want ErrGateRejected", err)
+	}
+	captured = host.CurrentFence()
+	if err := host.BumpFence(1, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, captured); !errors.Is(err, obligation.ErrGateRejected) {
+		t.Fatalf("H03 claim stale epoch err=%v, want ErrGateRejected", err)
+	}
+	rs, _ := host.ReceiverStats()
+	if rs.SendAttempts != 0 {
+		t.Fatalf("H03 stale claim sent to receiver: %+v", rs)
+	}
+
+	// Stale fence on RecoverSlot: GateCurrent becomes false, so effect.Recover classifies Hold.
+	retryHost := setupPlannedAlphaHost(t, h, ctx, false)
+	defer func() { _ = retryHost.Stop(ctx) }()
+	retryHost.SetFault(LifecycleFault{SkipReceiverIO: true})
+	if _, err := retryHost.ClaimAndSend(ctx, "review_alpha", 1, retryHost.CurrentFence()); err != nil {
+		t.Fatal(err)
+	}
+	staleF := retryHost.CurrentFence()
+	if err := retryHost.BumpFence(0, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	decStale, err := retryHost.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, staleF)
+	if err != nil || decStale.State.Status != obligation.StatusHeld || decStale.State.Attempt != 1 {
+		t.Fatalf("H03 stale retry must hold without retrying: err=%v dec=%+v", err, decStale)
+	}
+	if rs2, _ := retryHost.ReceiverStats(); rs2.SendAttempts != 0 {
+		t.Fatalf("H03 stale retry sent: %+v", rs2)
+	}
+
+	// UpgradeGraph while a pass is blocked before Commit must fence the in-flight pass and bump TaskGen!
+	upHost := openFreshHost(t, h, LifecycleConfig{Scope: TwoReviewScope(mater.Obligation)})
+	if err := upHost.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = upHost.Stop(ctx) }()
+	if _, err := upHost.InjectFact(ctx, initialFact(false)); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := upHost.DrivePass(ctx); err != nil || !ok {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 1)
+	block := make(chan struct{})
+	upHost.SetFault(LifecycleFault{BeforeCommitEntered: entered, BlockBeforeCommit: block})
+	fenceBeforeUp := upHost.CurrentFence()
+	if _, err := upHost.InjectFact(ctx, correctedFact("1", 2, true)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("H03 UpgradeGraph barrier timed out")
+	}
+	newPlanDigest, err := upHost.UpgradeGraph(strings.Repeat("d", 64), "v2-upgrade")
+	if err != nil {
+		t.Fatalf("H03 UpgradeGraph: %v", err)
+	}
+	if upHost.CurrentFence().TaskGeneration <= fenceBeforeUp.TaskGeneration {
+		t.Fatalf("H03 UpgradeGraph did not advance TaskGeneration: before=%d after=%d", fenceBeforeUp.TaskGeneration, upHost.CurrentFence().TaskGeneration)
+	}
+	// Release the pre-upgrade blocked Commit; it must return Stale and never commit old v1 under new plan digest!
+	upHost.SetFault(LifecycleFault{})
+	close(block)
+	if ok, err := upHost.DrivePass(ctx); err != nil || !ok {
+		t.Fatalf("H03 DrivePass post-upgrade: ok=%v err=%v", ok, err)
+	}
+	upSnap := upHost.StateSnapshot()
+	if len(upSnap.CommittedTrace) != 2 || len(upSnap.AttemptedTrace) < 3 {
+		t.Fatalf("H03 expected 2 committed and >=3 attempted passes across fenced upgrade, got %d/%d", len(upSnap.CommittedTrace), len(upSnap.AttemptedTrace))
+	}
+	if upSnap.CommittedTrace[1].Version == upSnap.AttemptedTrace[1].Version {
+		t.Fatalf("H03 blocked pre-upgrade proposal (ver=%s) was committed instead of re-prepared under upgraded plan (committed ver=%s)",
+			upSnap.AttemptedTrace[1].Version, upSnap.CommittedTrace[1].Version)
+	}
+	var foundNew bool
+	for _, d := range upSnap.Decisions {
+		if d.Trigger == "corrected" {
+			if d.PlanDigest != newPlanDigest {
+				t.Fatalf("H03 committed corrected under wrong PlanDigest %s, want %s", d.PlanDigest, newPlanDigest)
+			}
+			foundNew = true
+		}
+	}
+	if !foundNew {
+		t.Fatal("H03 corrected decision missing after upgrade")
+	}
+	rep := upHost.Report("H03-upgrade", nil)
+	if rep.StaleCommits == nil || *rep.StaleCommits != 1 {
+		t.Fatalf("H03 expected staleCommits=1 for fenced pre-upgrade Commit, got %v", rep.StaleCommits)
+	}
+}
+
+func runH04(t *testing.T, h LifecycleHarness) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// Case A: mark sending + hold persisted, crash BEFORE receiver I/O -> 0 changes; missing -> hold; ProvenAbsent -> same-ID retry -> 1 change.
+	hostA := setupPlannedAlphaHost(t, h, ctx, false)
+	defer func() { _ = hostA.Stop(ctx) }()
+	hostA.SetFault(LifecycleFault{SkipReceiverIO: true})
+	if _, err := hostA.ClaimAndSend(ctx, "review_alpha", 1, hostA.CurrentFence()); err != nil {
+		t.Fatal(err)
+	}
+	origOp := hostA.StateSnapshot().Slots["review_alpha"].OperationID
+	if rsA0, _ := hostA.ReceiverStats(); rsA0.ReceiverChanges != 0 || rsA0.SendAttempts != 0 {
+		t.Fatalf("H04-A pre-IO expected 0 receiver changes, got %+v", rsA0)
+	}
+	if dec, err := hostA.RecoverSlot(ctx, "review_alpha", effect.Lookup("missing"), "", false, hostA.CurrentFence()); err != nil || dec.State.Status != obligation.StatusHeld {
+		t.Fatalf("H04-A ordinary missing lookup: err=%v dec=%+v", err, dec)
+	}
+	if dec2, err := hostA.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, hostA.CurrentFence()); err != nil || dec2.State.Status != obligation.StatusSending || dec2.State.Attempt != 2 || dec2.State.OperationID != origOp {
+		t.Fatalf("H04-A proven absent retry: err=%v dec=%+v", err, dec2)
+	}
+	if rsA1, _ := hostA.ReceiverStats(); rsA1.ReceiverChanges != 1 || rsA1.SendAttempts != 1 {
+		t.Fatalf("H04-A expected single receiver change after retry, got %+v", rsA1)
+	}
+
+	// Case B: pre-I/O crash + permission withdrawn + ProvenAbsent -> withdraw & release hold with 0 charge / 0 changes.
+	hostB := setupPlannedAlphaHost(t, h, ctx, false)
+	defer func() { _ = hostB.Stop(ctx) }()
+	hostB.SetFault(LifecycleFault{SkipReceiverIO: true})
+	if _, err := hostB.ClaimAndSend(ctx, "review_alpha", 1, hostB.CurrentFence()); err != nil {
+		t.Fatal(err)
+	}
+	hostB.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: true})
+	if decW, err := hostB.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-h04-absent", true, hostB.CurrentFence()); err != nil || decW.State.Status != obligation.StatusRefused || hostB.StateSnapshot().Budget.Held != 0 || hostB.StateSnapshot().Budget.Spent != 0 {
+		t.Fatalf("H04-B withdraw absent failed: err=%v dec=%+v budget=%+v", err, decW, hostB.StateSnapshot().Budget)
+	}
+	if rsB, _ := hostB.ReceiverStats(); rsB.ReceiverChanges != 0 {
+		t.Fatalf("H04-B expected 0 receiver changes, got %+v", rsB)
+	}
+
+	// Case C: Delayed ClaimAndSend blocked at OnBeforeSendIO must exclude ProvenAbsent retry while in flight!
+	hostC := setupPlannedAlphaHost(t, h, ctx, false)
+	enteredC := make(chan struct{})
+	releaseC := make(chan struct{})
+	var onceC, relOnceC sync.Once
+	closeReleaseC := func() { relOnceC.Do(func() { close(releaseC) }) }
+	defer func() {
+		closeReleaseC()
+		_ = hostC.Stop(ctx)
+	}()
+	hostC.SetFault(LifecycleFault{
+		OnBeforeSendIO: func() {
+			onceC.Do(func() { close(enteredC) })
+			<-releaseC
+		},
+	})
+	sendDoneC := make(chan error, 1)
+	fenceC := hostC.CurrentFence()
+	go func() {
+		_, err := hostC.ClaimAndSend(ctx, "review_alpha", 1, fenceC)
+		sendDoneC <- err
+	}()
+	select {
+	case <-enteredC:
+	case <-ctx.Done():
+		t.Fatal("H04-C timed out waiting for OnBeforeSendIO")
+	}
+	if _, err := hostC.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, fenceC); err == nil {
+		t.Fatal("H04-C RecoverSlot(ProvenAbsent) succeeded while ClaimAndSend was still in flight")
+	}
+	if rsMid, _ := hostC.ReceiverStats(); rsMid.SendAttempts != 0 || rsMid.ReceiverChanges != 0 {
+		t.Fatalf("H04-C in-flight exclusion failed, receiver already changed: %+v", rsMid)
+	}
+	closeReleaseC()
+	if err := <-sendDoneC; err != nil {
+		t.Fatalf("H04-C released ClaimAndSend failed: %v", err)
+	}
+	if rsEnd, _ := hostC.ReceiverStats(); rsEnd.SendAttempts != 1 || rsEnd.ReceiverChanges != 1 {
+		t.Fatalf("H04-C expected exactly 1 send and 1 receiver change after delayed completion, got %+v", rsEnd)
+	}
+	if _, err := hostC.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, fenceC); err == nil {
+		t.Fatal("H04-C post-completion ProvenAbsent unexpectedly retried applied operation")
+	}
+
+	// Case D1: Pre-I/O revocation or captured fence bump at OnBeforeSendIO must fail closed with 0 attempts
+	// (and also exclude in-flight withdrawal until aborted cleanly, after which ProvenAbsent withdraws without charge).
+	hostD := setupPlannedAlphaHost(t, h, ctx, false)
+	enteredD := make(chan struct{})
+	releaseD := make(chan struct{})
+	var onceD, relOnceD sync.Once
+	closeReleaseD := func() { relOnceD.Do(func() { close(releaseD) }) }
+	defer func() {
+		closeReleaseD()
+		_ = hostD.Stop(ctx)
+	}()
+	hostD.SetFault(LifecycleFault{
+		OnBeforeSendIO: func() {
+			onceD.Do(func() { close(enteredD) })
+			<-releaseD
+		},
+	})
+	sendDoneD := make(chan error, 1)
+	fenceD := hostD.CurrentFence()
+	go func() {
+		_, err := hostD.ClaimAndSend(ctx, "review_alpha", 1, fenceD)
+		sendDoneD <- err
+	}()
+	select {
+	case <-enteredD:
+	case <-ctx.Done():
+		t.Fatal("H04-D1 timed out waiting for OnBeforeSendIO")
+	}
+	hostD.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: true})
+	if _, err := hostD.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-delayed", true, fenceD); err == nil {
+		t.Fatal("H04-D1 revoked withdrawal succeeded while ClaimAndSend was still in flight")
+	}
+	closeReleaseD()
+	if err := <-sendDoneD; !errors.Is(err, obligation.ErrGateRejected) {
+		t.Fatalf("H04-D1 expected ErrGateRejected when revoked before receiver I/O, got %v", err)
+	}
+	if rsD, _ := hostD.ReceiverStats(); rsD.ReceiverChanges != 0 || rsD.SendAttempts != 0 {
+		t.Fatalf("H04-D1 pre-I/O revoked send wrote receiver: %+v", rsD)
+	}
+	if snap := hostD.StateSnapshot(); snap.Budget.Held != 1 || snap.Slots["review_alpha"].Status != obligation.StatusSending {
+		t.Fatalf("H04-D1 hold dropped on pre-I/O refusal: %+v", snap.Budget)
+	}
+	// Once aborted pre-I/O, ProvenAbsent withdrawal succeeds safely with 0 receiver mutations.
+	if decW, err := hostD.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-preio-revoked", true, fenceD); err != nil || decW.State.Status != obligation.StatusRefused || hostD.StateSnapshot().Budget.Held != 0 {
+		t.Fatalf("H04-D1 post-abort withdrawal failed: err=%v dec=%+v", err, decW)
+	}
+
+	// Case D2: Already-dispatched send paused AFTER receiver acceptance (OnAfterSendPreSettle) permits late receipt while revoked.
+	hostD2 := setupPlannedAlphaHost(t, h, ctx, false)
+	enteredD2 := make(chan struct{})
+	releaseD2 := make(chan struct{})
+	var onceD2, relOnceD2 sync.Once
+	closeReleaseD2 := func() { relOnceD2.Do(func() { close(releaseD2) }) }
+	defer func() {
+		closeReleaseD2()
+		_ = hostD2.Stop(ctx)
+	}()
+	hostD2.SetFault(LifecycleFault{
+		OnAfterSendPreSettle: func() {
+			onceD2.Do(func() { close(enteredD2) })
+			<-releaseD2
+		},
+	})
+	sendDoneD2 := make(chan error, 1)
+	fenceD2 := hostD2.CurrentFence()
+	go func() {
+		_, err := hostD2.ClaimAndSend(ctx, "review_alpha", 1, fenceD2)
+		sendDoneD2 <- err
+	}()
+	select {
+	case <-enteredD2:
+	case <-ctx.Done():
+		t.Fatal("H04-D2 timed out waiting for OnAfterSendPreSettle")
+	}
+	hostD2.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: true})
+	if _, err := hostD2.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-after-io", true, fenceD2); err == nil {
+		t.Fatal("H04-D2 revoked withdrawal succeeded while ClaimAndSend was still in flight")
+	}
+	closeReleaseD2()
+	if err := <-sendDoneD2; err != nil {
+		t.Fatalf("H04-D2 released post-I/O ClaimAndSend failed: %v", err)
+	}
+	if rsD2, _ := hostD2.ReceiverStats(); rsD2.SendAttempts != 1 || rsD2.ReceiverChanges != 1 {
+		t.Fatalf("H04-D2 expected 1 receiver change, got %+v", rsD2)
+	}
+	opD2 := hostD2.StateSnapshot().Slots["review_alpha"].OperationID
+	if decD2, err := hostD2.InjectReceipt(ctx, ReceiptInput{
+		SlotName: "review_alpha", OperationID: opD2, Applied: true,
+		ReceiptID: "rcpt-d2", Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
+		Digest: "dd2", CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+	}); err != nil || decD2.State.Status != obligation.StatusApplied || hostD2.StateSnapshot().Budget.Spent != 1 || hostD2.StateSnapshot().Budget.Held != 0 {
+		t.Fatalf("H04-D2 late receipt settle failed: err=%v dec=%+v budget=%+v", err, decD2, hostD2.StateSnapshot().Budget)
+	}
+
+	// Case D3: Pre-I/O TaskGen bump (ClaimAndSend) AND pre-I/O revocation/fence bump (RecoverSlot retry) -> 0 attempts.
+	runPreIOFenceOrRevoke := func(isRetry bool, revoke bool) {
+		hx := setupPlannedAlphaHost(t, h, ctx, false)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var onceEnter, relOnce sync.Once
+		closeRel := func() { relOnce.Do(func() { close(release) }) }
+		defer func() {
+			closeRel()
+			_ = hx.Stop(ctx)
+		}()
+		if isRetry {
+			hx.SetFault(LifecycleFault{SkipReceiverIO: true})
+			if _, err := hx.ClaimAndSend(ctx, "review_alpha", 1, hx.CurrentFence()); err != nil {
+				t.Fatal(err)
+			}
+			hx.SetFault(LifecycleFault{OnBeforeRetryIO: func() { onceEnter.Do(func() { close(entered) }); <-release }})
+		} else {
+			hx.SetFault(LifecycleFault{OnBeforeSendIO: func() { onceEnter.Do(func() { close(entered) }); <-release }})
+		}
+		done := make(chan error, 1)
+		f0 := hx.CurrentFence()
+		go func() {
+			if isRetry {
+				_, err := hx.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, f0)
+				done <- err
+			} else {
+				_, err := hx.ClaimAndSend(ctx, "review_alpha", 1, f0)
+				done <- err
+			}
+		}()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("H04-D3 barrier timeout")
+		}
+		if revoke {
+			hx.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: true})
+		} else if err := hx.BumpFence(0, 0, 1); err != nil {
+			t.Fatal(err)
+		}
+		closeRel()
+		if err := <-done; !errors.Is(err, obligation.ErrGateRejected) {
+			t.Fatalf("H04-D3 expected ErrGateRejected (retry=%v revoke=%v), got %v", isRetry, revoke, err)
+		}
+		if rsx, _ := hx.ReceiverStats(); rsx.SendAttempts != 0 || rsx.ReceiverChanges != 0 || hx.StateSnapshot().Budget.Held != 1 {
+			t.Fatalf("H04-D3 expected 0 sends & held=1 (retry=%v revoke=%v): rs=%+v budget=%+v", isRetry, revoke, rsx, hx.StateSnapshot().Budget)
+		}
+	}
+	runPreIOFenceOrRevoke(false, false) // ClaimAndSend + TaskGen bump
+	runPreIOFenceOrRevoke(true, true)   // RecoverSlot retry + revoke
+	runPreIOFenceOrRevoke(true, false)  // RecoverSlot retry + TaskGen bump
+
+	// Case E: Stop/Drain must wait for active in-flight sender completion and keep owner active until sender drains.
+	cfgE := LifecycleConfig{Scope: TwoReviewScope(mater.Obligation), Dir: t.TempDir(), ReceiverPath: filepath.Join(t.TempDir(), "r_drain.json")}
+	hostE := openFreshHost(t, h, cfgE)
+	if err := hostE.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	authorizeHost(hostE)
+	_, _ = hostE.InjectFact(ctx, initialFact(false))
+	_, _ = hostE.DrivePass(ctx)
+	_, _ = hostE.InjectFact(ctx, correctedFact("1", 2, false))
+	_, _ = hostE.DrivePass(ctx)
+	enteredE := make(chan struct{})
+	releaseE := make(chan struct{})
+	waitingSenders := make(chan struct{})
+	var onceEnterE, onceWaitE, relOnceE sync.Once
+	closeReleaseE := func() { relOnceE.Do(func() { close(releaseE) }) }
+	defer func() {
+		closeReleaseE()
+		_ = hostE.Stop(ctx)
+	}()
+	hostE.SetFault(LifecycleFault{
+		OnBeforeSendIO: func() {
+			onceEnterE.Do(func() { close(enteredE) })
+			<-releaseE
+		},
+		OnStopWaitSenders: func() {
+			onceWaitE.Do(func() { close(waitingSenders) })
+		},
+	})
+	sendDoneE := make(chan error, 1)
+	go func() {
+		_, err := hostE.ClaimAndSend(ctx, "review_alpha", 1, hostE.CurrentFence())
+		sendDoneE <- err
+	}()
+	select {
+	case <-enteredE:
+	case <-ctx.Done():
+		t.Fatal("H04-E timed out waiting for sender")
+	}
+	stopCtx, stopCancel := context.WithCancel(ctx)
+	stopDoneE := make(chan error, 1)
+	go func() { stopDoneE <- hostE.Stop(stopCtx) }()
+	select {
+	case <-waitingSenders:
+	case <-ctx.Done():
+		t.Fatal("H04-E Stop did not enter sender wait after Ada drain")
+	}
+	// Cancel first Stop while sender is blocked -> Stop must return error, owner stays active, second owner refused!
+	stopCancel()
+	if err := <-stopDoneE; err == nil {
+		t.Fatal("H04-E Stop succeeded while sender still blocked")
+	}
+	probeE, err := h.ReopenHost(t, cfgE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := probeE.Start(ctx); err == nil {
+		t.Fatal("H04-E second owner acquired store while sender was still draining")
+	}
+	closeReleaseE()
+	if err := <-sendDoneE; err != nil {
+		t.Fatalf("H04-E released ClaimAndSend failed: %v", err)
+	}
+	if err := hostE.Stop(ctx); err != nil {
+		t.Fatalf("H04-E Stop after sender finished failed: %v", err)
+	}
+
+	// Case F: Terminal receipt delivered during OnBeforeSendIO must fence ClaimAndSend before receiver I/O and preserve accounting.
+	hostF := setupPlannedAlphaHost(t, h, ctx, false)
+	enteredF := make(chan struct{})
+	releaseF := make(chan struct{})
+	var onceF, relOnceF sync.Once
+	closeReleaseF := func() { relOnceF.Do(func() { close(releaseF) }) }
+	defer func() {
+		closeReleaseF()
+		_ = hostF.Stop(ctx)
+	}()
+	hostF.SetFault(LifecycleFault{
+		OnBeforeSendIO: func() {
+			onceF.Do(func() { close(enteredF) })
+			<-releaseF
+		},
+	})
+	sendDoneF := make(chan error, 1)
+	go func() {
+		_, err := hostF.ClaimAndSend(ctx, "review_alpha", 1, hostF.CurrentFence())
+		sendDoneF <- err
+	}()
+	select {
+	case <-enteredF:
+	case <-ctx.Done():
+		t.Fatal("H04-F timed out waiting for OnBeforeSendIO")
+	}
+	opF := hostF.StateSnapshot().Slots["review_alpha"].OperationID
+	if dec, err := hostF.InjectReceipt(ctx, ReceiptInput{
+		SlotName: "review_alpha", OperationID: opF, Applied: true,
+		ReceiptID: "rcpt-f", Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
+		Digest: "df", CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+	}); err != nil || dec.State.Status != obligation.StatusApplied {
+		t.Fatalf("H04-F late receipt during OnBeforeSendIO failed: err=%v dec=%+v", err, dec)
+	}
+	closeReleaseF()
+	if err := <-sendDoneF; err == nil {
+		t.Fatal("H04-F ClaimAndSend succeeded after terminal receipt already settled slot")
+	}
+	if rsF, _ := hostF.ReceiverStats(); rsF.SendAttempts != 0 || rsF.ReceiverChanges != 0 {
+		t.Fatalf("H04-F terminal slot still applied to receiver: %+v", rsF)
+	}
+	if snapF := hostF.StateSnapshot(); snapF.Budget.Spent != 1 || snapF.Budget.Held != 0 || snapF.SettlementCount != 1 {
+		t.Fatalf("H04-F late accounting corrupted: %+v", snapF.Budget)
+	}
+	if repF := hostF.Report("H04-F", nil); repF.UnauthorizedSends == nil || *repF.UnauthorizedSends != 0 {
+		t.Fatalf("H04-F unexpected unauthorized send count: %+v", repF.UnauthorizedSends)
+	}
+
+	// Case G: Terminal receipt delivered during OnBeforeRetryIO must fence retry before receiver I/O and preserve accounting.
+	hostG := setupPlannedAlphaHost(t, h, ctx, false)
+	enteredG := make(chan struct{})
+	releaseG := make(chan struct{})
+	var onceG, relOnceG sync.Once
+	closeReleaseG := func() { relOnceG.Do(func() { close(releaseG) }) }
+	defer func() {
+		closeReleaseG()
+		_ = hostG.Stop(ctx)
+	}()
+	hostG.SetFault(LifecycleFault{SkipReceiverIO: true})
+	if _, err := hostG.ClaimAndSend(ctx, "review_alpha", 1, hostG.CurrentFence()); err != nil {
+		t.Fatal(err)
+	}
+	hostG.SetFault(LifecycleFault{
+		OnBeforeRetryIO: func() {
+			onceG.Do(func() { close(enteredG) })
+			<-releaseG
+		},
+	})
+	retryDoneG := make(chan error, 1)
+	go func() {
+		_, err := hostG.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, hostG.CurrentFence())
+		retryDoneG <- err
+	}()
+	select {
+	case <-enteredG:
+	case <-ctx.Done():
+		t.Fatal("H04-G timed out waiting for OnBeforeRetryIO")
+	}
+	opG := hostG.StateSnapshot().Slots["review_alpha"].OperationID
+	if dec, err := hostG.InjectReceipt(ctx, ReceiptInput{
+		SlotName: "review_alpha", OperationID: opG, Applied: true,
+		ReceiptID: "rcpt-g", Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
+		Digest: "dg", CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+	}); err != nil || dec.State.Status != obligation.StatusApplied {
+		t.Fatalf("H04-G late receipt during OnBeforeRetryIO failed: err=%v dec=%+v", err, dec)
+	}
+	closeReleaseG()
+	if err := <-retryDoneG; err == nil {
+		t.Fatal("H04-G retry succeeded after terminal receipt already settled slot")
+	}
+	if rsG, _ := hostG.ReceiverStats(); rsG.SendAttempts != 0 || rsG.ReceiverChanges != 0 {
+		t.Fatalf("H04-G retry applied to terminal slot: %+v", rsG)
+	}
+	if snapG := hostG.StateSnapshot(); snapG.Budget.Spent != 1 || snapG.Budget.Held != 0 || snapG.SettlementCount != 1 {
+		t.Fatalf("H04-G accounting corrupted: %+v", snapG.Budget)
+	}
+
+	// Case H: CrashStop + takeover while ClaimAndSend is paused at dispatch must fence hostA cleanly before receiver I/O.
+	cfgH := LifecycleConfig{Scope: TwoReviewScope(mater.Obligation), Dir: t.TempDir(), ReceiverPath: filepath.Join(t.TempDir(), "r_dispatch.json")}
+	hostH1 := openFreshHost(t, h, cfgH)
+	if err := hostH1.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	authorizeHost(hostH1)
+	_, _ = hostH1.InjectFact(ctx, initialFact(false))
+	_, _ = hostH1.DrivePass(ctx)
+	_, _ = hostH1.InjectFact(ctx, correctedFact("1", 2, false))
+	_, _ = hostH1.DrivePass(ctx)
+	enteredH := make(chan struct{})
+	releaseH := make(chan struct{})
+	var onceH, relOnceH sync.Once
+	closeReleaseH := func() { relOnceH.Do(func() { close(releaseH) }) }
+	defer closeReleaseH()
+	hostH1.SetFault(LifecycleFault{
+		OnBeforeSendIO: func() {
+			onceH.Do(func() { close(enteredH) })
+			<-releaseH
+		},
+	})
+	sendDoneH := make(chan error, 1)
+	go func() {
+		_, err := hostH1.ClaimAndSend(ctx, "review_alpha", 1, hostH1.CurrentFence())
+		sendDoneH <- err
+	}()
+	select {
+	case <-enteredH:
+	case <-ctx.Done():
+		t.Fatal("H04-H timed out waiting for OnBeforeSendIO")
+	}
+	hostH1.CrashStop()
+	cfgH2 := cfgH
+	cfgH2.TakeoverAfterCrash = true
+	hostH2, err := h.ReopenHost(t, cfgH2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hostH2.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hostH2.Stop(ctx) }()
+	authorizeHost(hostH2)
+	closeReleaseH()
+	if err := <-sendDoneH; err == nil {
+		t.Fatal("H04-H crashed/taken-over hostH1 applied to receiver")
+	}
+	if rsH0, _ := hostH2.ReceiverStats(); rsH0.SendAttempts != 0 || rsH0.ReceiverChanges != 0 {
+		t.Fatalf("H04-H expected 0 receiver changes after fenced hostH1 dispatch, got %+v", rsH0)
+	}
+	decH, err := hostH2.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, hostH2.CurrentFence())
+	if err != nil || decH.State.Status != obligation.StatusSending {
+		t.Fatalf("H04-H hostH2 recovery after fenced dispatch failed: err=%v dec=%+v", err, decH)
+	}
+	if rsH1, _ := hostH2.ReceiverStats(); rsH1.SendAttempts != 1 || rsH1.ReceiverChanges != 1 {
+		t.Fatalf("H04-H expected exactly 1 receiver change after takeover retry, got %+v", rsH1)
+	}
+}
+
+func runH05(t *testing.T, h LifecycleHarness) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	host := setupPlannedAlphaHost(t, h, ctx, true)
+	defer func() { _ = host.Stop(ctx) }()
+	host.SetFault(LifecycleFault{LoseReceiverReply: true})
+	_, _ = host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence())
+	dec, err := host.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, host.CurrentFence())
+	if err != nil || dec.State.Status != obligation.StatusSending || dec.State.Attempt != 2 {
+		t.Fatalf("H05 retry with dedup: err=%v dec=%+v", err, dec)
+	}
+	rs, _ := host.ReceiverStats()
+	if rs.SendAttempts != 2 || rs.ReceiverChanges != 1 {
+		t.Fatalf("H05 dedup stats=%+v, want attempts=2 changes=1", rs)
+	}
+}
+
+func runH06(t *testing.T, h LifecycleHarness) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	host := setupPlannedAlphaHost(t, h, ctx, false)
+	defer func() { _ = host.Stop(ctx) }()
+	host.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: true})
+	if host.InspectView("alpha_check").Current {
+		t.Fatal("H06 revoked view remained readable")
+	}
+	if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); !errors.Is(err, obligation.ErrGateRejected) {
+		t.Fatalf("H06 revoked claim allowed: err=%v", err)
+	}
+	authorizeHost(host)
+	if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err != nil {
+		t.Fatal(err)
+	}
+	opID := host.StateSnapshot().Slots["review_alpha"].OperationID
+	host.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: true})
+	dec, err := host.InjectReceipt(ctx, ReceiptInput{
+		SlotName: "review_alpha", OperationID: opID, Applied: true,
+		ReceiptID: "rcpt-h06", Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
+		Digest: "sha256:h06", CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+	})
+	if err != nil || dec.State.Status != obligation.StatusApplied || dec.AuthorityRestored {
+		t.Fatalf("H06 late receipt: err=%v dec=%+v", err, dec)
+	}
+	if host.InspectView("alpha_check").Current {
+		t.Fatal("H06 late receipt restored old view readability")
+	}
+	if host.StateSnapshot().Budget.Spent != 1 || host.StateSnapshot().Budget.Held != 0 {
+		t.Fatalf("H06 accounting mismatch: %+v", host.StateSnapshot().Budget)
+	}
+}

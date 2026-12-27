@@ -19,10 +19,14 @@ const (
 var pureCorePackages = []string{
 	".",
 	"./activity",
+	"./budget",
 	"./decision",
 	"./durable",
 	"./effect",
+	"./graph",
+	"./kernel",
 	"./memory",
+	"./obligation",
 	"./projection",
 	"./taskpoll",
 }
@@ -221,6 +225,125 @@ func validatePureCoreDeps(allDepsOutput, nonStdDepsOutput string) error {
 	return nil
 }
 
+func validateBudgetLeafDeps(allDepsOutput, nonStdDepsOutput string) error {
+	budgetPkg := materModulePath + "/budget"
+	fariPolicyPkg := materModulePath + "/effect/faripolicy"
+	for _, raw := range strings.Split(strings.ReplaceAll(nonStdDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if pkg != budgetPkg && pkg != fariPolicyPkg {
+			return fmt.Errorf("mater/budget must remain a pure leaf (only %s allowed), found %q", fariPolicyPkg, pkg)
+		}
+	}
+	for _, raw := range strings.Split(strings.ReplaceAll(allDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if isForbiddenNetworkOrSQLPkg(pkg) {
+			return fmt.Errorf("mater/budget must not import %q", pkg)
+		}
+	}
+	return nil
+}
+
+func validateObligationDeps(directImportsOutput, allDepsOutput, nonStdDepsOutput string) error {
+	obligationPkg := materModulePath + "/obligation"
+	obligationInternalPrefix := obligationPkg + "/internal/"
+	effectPkg := materModulePath + "/effect"
+	fariEffectPkg := effectPkg + "/internal/farieffect"
+	for _, raw := range strings.Split(strings.ReplaceAll(directImportsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if pkg == "time" || strings.HasPrefix(pkg, "time/") {
+			return fmt.Errorf("mater/obligation must not directly import %q (no clock reads)", pkg)
+		}
+	}
+	for _, raw := range strings.Split(strings.ReplaceAll(nonStdDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if pkg != obligationPkg && !strings.HasPrefix(pkg, obligationInternalPrefix) && pkg != effectPkg && pkg != fariEffectPkg {
+			return fmt.Errorf("mater/obligation may import only stdlib, mater/effect, and obligation/internal/*, found %q", pkg)
+		}
+	}
+	for _, raw := range strings.Split(strings.ReplaceAll(allDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if isForbiddenNetworkOrSQLPkg(pkg) {
+			return fmt.Errorf("mater/obligation must not import %q", pkg)
+		}
+	}
+	return nil
+}
+
+func validateGraphStdlibOnly(allDepsOutput, nonStdDepsOutput string) error {
+	graphPkg := materModulePath + "/graph"
+	for _, raw := range strings.Split(strings.ReplaceAll(nonStdDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if pkg != graphPkg {
+			return fmt.Errorf("mater/graph must be 100%% stdlib-only and independent of root mater, found %q", pkg)
+		}
+	}
+	for _, raw := range strings.Split(strings.ReplaceAll(allDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if isForbiddenNetworkOrSQLPkg(pkg) {
+			return fmt.Errorf("mater/graph must not import %q", pkg)
+		}
+	}
+	return nil
+}
+
+func validateKernelDeps(directImportsOutput, allDepsOutput, nonStdDepsOutput string) error {
+	graphPkg := materModulePath + "/graph"
+	for _, raw := range strings.Split(strings.ReplaceAll(directImportsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if isForbiddenNetworkOrSQLPkg(pkg) {
+			return fmt.Errorf("mater/kernel must not import %q", pkg)
+		}
+		if isMaterPkg(pkg) {
+			if pkg != materModulePath && pkg != graphPkg {
+				return fmt.Errorf("mater/kernel may import root mater and mater/graph only, found direct import %q", pkg)
+			}
+			continue
+		}
+		if strings.Contains(pkg, ".") {
+			return fmt.Errorf("mater/kernel must not directly import external package %q", pkg)
+		}
+	}
+	return validatePureCoreDeps(allDepsOutput, nonStdDepsOutput)
+}
+
+func validateNoKernelInRootOrGraph(importsOrDepsOutput string) error {
+	kernelPkg := materModulePath + "/kernel"
+	for _, raw := range strings.Split(strings.ReplaceAll(importsOrDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if pkg == kernelPkg || strings.HasPrefix(pkg, kernelPkg+"/") {
+			return fmt.Errorf("root mater and mater/graph must never import %q", pkg)
+		}
+	}
+	return nil
+}
+
 func validateCheckpointProdDeps(allDepsOutput, nonStdDepsOutput string) error {
 	allowedNonStd := map[string]bool{
 		pgwireModulePath + "/cas":                  true,
@@ -309,6 +432,51 @@ func TestPureCorePackagesStdlibOnly(t *testing.T) {
 	allOut := runMaterGoCmd(t, allArgs...)
 	nonStdOut := runMaterGoCmd(t, nonStdArgs...)
 	if err := validatePureCoreDeps(allOut, nonStdOut); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBudgetLeafDeps(t *testing.T) {
+	allOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", "./budget")
+	nonStdOut := runMaterGoCmd(t, "list", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "-deps", "./budget")
+	if err := validateBudgetLeafDeps(allOut, nonStdOut); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestObligationDeps(t *testing.T) {
+	directOut := runMaterGoCmd(t, "list", "-f", `{{range .Imports}}{{.}}{{"\n"}}{{end}}`, "./obligation", "./obligation/internal/fariobligation")
+	allOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", "./obligation")
+	nonStdOut := runMaterGoCmd(t, "list", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "-deps", "./obligation")
+	if err := validateObligationDeps(directOut, allOut, nonStdOut); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGraphStdlibOnly(t *testing.T) {
+	allOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", "./graph")
+	nonStdOut := runMaterGoCmd(t, "list", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "-deps", "./graph")
+	if err := validateGraphStdlibOnly(allOut, nonStdOut); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestKernelPureDependencies(t *testing.T) {
+	directOut := runMaterGoCmd(t, "list", "-f", `{{range .Imports}}{{.}}{{"\n"}}{{end}}`, "./kernel")
+	allOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", "./kernel")
+	nonStdOut := runMaterGoCmd(t, "list", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "-deps", "./kernel")
+	if err := validateKernelDeps(directOut, allOut, nonStdOut); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRootAndGraphNeverImportKernel(t *testing.T) {
+	depsOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", ".", "./graph")
+	if err := validateNoKernelInRootOrGraph(depsOut); err != nil {
+		t.Fatal(err)
+	}
+	testImportsOut := runMaterGoCmd(t, "list", "-f", `{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}`, ".", "./graph")
+	if err := validateNoKernelInRootOrGraph(testImportsOut); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -431,6 +599,112 @@ func TestDependencyPolicyValidators(t *testing.T) {
 		}
 		if err := validatePureCoreDeps("context\nnet\n", ""); err == nil {
 			t.Fatal("expected pure core net import leak to fail")
+		}
+	})
+
+	t.Run("budget_leaf_deps", func(t *testing.T) {
+		budgetPkg := materModulePath + "/budget"
+		fariPolicyPkg := materModulePath + "/effect/faripolicy"
+		validNonStd := budgetPkg + "\n" + fariPolicyPkg + "\n"
+		if err := validateBudgetLeafDeps("errors\nfmt\nsync\n"+validNonStd, validNonStd); err != nil {
+			t.Fatalf("expected valid budget leaf deps, got %v", err)
+		}
+		for _, bad := range []string{
+			materModulePath,
+			materModulePath + "/effect",
+			materModulePath + "/graph",
+			materModulePath + "/kernel",
+			materModulePath + "/checkpoint",
+			pgwireModulePath + "/cas",
+		} {
+			if err := validateBudgetLeafDeps(validNonStd+bad+"\n", validNonStd+bad+"\n"); err == nil {
+				t.Fatalf("expected budget importing %s to fail", bad)
+			}
+		}
+		for _, badStd := range []string{"net", "database/sql"} {
+			if err := validateBudgetLeafDeps(badStd+"\n"+validNonStd, validNonStd); err == nil {
+				t.Fatalf("expected budget importing %s to fail", badStd)
+			}
+		}
+	})
+
+	t.Run("obligation_deps", func(t *testing.T) {
+		obPkg := materModulePath + "/obligation"
+		fariObPkg := obPkg + "/internal/fariobligation"
+		effPkg := materModulePath + "/effect"
+		fariEffPkg := effPkg + "/internal/farieffect"
+		validDirect := "errors\nfmt\n" + effPkg + "\n" + fariObPkg + "\n"
+		validNonStd := obPkg + "\n" + fariObPkg + "\n" + effPkg + "\n" + fariEffPkg + "\n"
+		if err := validateObligationDeps(validDirect, "errors\nfmt\n"+validNonStd, validNonStd); err != nil {
+			t.Fatalf("expected valid obligation deps, got %v", err)
+		}
+		for _, bad := range []string{
+			materModulePath,
+			materModulePath + "/graph",
+			materModulePath + "/kernel",
+			materModulePath + "/budget",
+			materModulePath + "/checkpoint",
+			materModulePath + "/effect/faripolicy",
+			pgwireModulePath + "/cas",
+		} {
+			if err := validateObligationDeps(validDirect, validNonStd+bad+"\n", validNonStd+bad+"\n"); err == nil {
+				t.Fatalf("expected obligation importing %s to fail", bad)
+			}
+		}
+		for _, badStd := range []string{"net", "database/sql"} {
+			if err := validateObligationDeps(validDirect, badStd+"\n"+validNonStd, validNonStd); err == nil {
+				t.Fatalf("expected obligation importing %s to fail", badStd)
+			}
+		}
+		if err := validateObligationDeps(validDirect+"time\n", "time\n"+validNonStd, validNonStd); err == nil {
+			t.Fatal("expected obligation directly importing time to fail")
+		}
+	})
+
+	t.Run("graph_stdlib_only", func(t *testing.T) {
+		graphPkg := materModulePath + "/graph"
+		if err := validateGraphStdlibOnly("crypto/sha256\nencoding/hex\n"+graphPkg+"\n", graphPkg+"\n"); err != nil {
+			t.Fatalf("expected valid graph stdlib deps, got %v", err)
+		}
+		for _, bad := range []string{
+			materModulePath,
+			materModulePath + "/effect",
+			materModulePath + "/checkpoint",
+			pgwireModulePath + "/cas",
+		} {
+			if err := validateGraphStdlibOnly(graphPkg+"\n"+bad+"\n", graphPkg+"\n"+bad+"\n"); err == nil {
+				t.Fatalf("expected graph importing %s to fail", bad)
+			}
+		}
+		if err := validateGraphStdlibOnly("net\n"+graphPkg+"\n", graphPkg+"\n"); err == nil {
+			t.Fatal("expected graph importing net to fail")
+		}
+	})
+
+	t.Run("kernel_pure_deps", func(t *testing.T) {
+		graphPkg := materModulePath + "/graph"
+		validDirect := "crypto/sha256\nencoding/hex\n" + materModulePath + "\n" + graphPkg + "\n"
+		validNonStd := materModulePath + "\n" + graphPkg + "\n" + materModulePath + "/kernel\n"
+		if err := validateKernelDeps(validDirect, "crypto/sha256\n"+validNonStd, validNonStd); err != nil {
+			t.Fatalf("expected valid kernel deps, got %v", err)
+		}
+		for _, badDirect := range []string{
+			materModulePath + "/checkpoint",
+			materModulePath + "/effect",
+			materModulePath + "/memory",
+			pgwireModulePath + "/cas",
+			"net",
+			"database/sql",
+		} {
+			if err := validateKernelDeps(validDirect+badDirect+"\n", validNonStd, validNonStd); err == nil {
+				t.Fatalf("expected kernel direct import %s to fail", badDirect)
+			}
+		}
+		if err := validateNoKernelInRootOrGraph(materModulePath + "\n" + materModulePath + "/activity\n"); err != nil {
+			t.Fatalf("expected valid root imports without kernel, got %v", err)
+		}
+		if err := validateNoKernelInRootOrGraph(materModulePath + "/kernel\n"); err == nil {
+			t.Fatal("expected root/graph importing kernel to fail")
 		}
 	})
 
