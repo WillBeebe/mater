@@ -1,0 +1,562 @@
+fari 5
+
+export application obligation_policy
+
+profile
+    name "mater_obligation_policy"
+    max_loop_steps 4096
+    max_alloc_bytes 1048576
+    max_call_depth 16
+end
+
+export record TransitionInput
+    from_status: UInt8
+    from_acceptance: UInt8
+    state_valid: Bool
+    event_kind: UInt8
+    state_has_op_id: Bool
+    state_has_binding: Bool
+    event_has_op_id: Bool
+    event_has_binding: Bool
+    op_id_matches: Bool
+    binding_matches: Bool
+    ceiling: Int64
+    held: Int64
+    attempt: UInt64
+    claim_hold: Int64
+    has_unexpected_hold: Bool
+    fence_valid: Bool
+    live_gates_valid: Bool
+    replay_gate_current: Bool
+    permission_withdrawn: Bool
+    absence_proof_verified: Bool
+    has_absence_proof: Bool
+    lookup_valid_for_event: Bool
+    lookup_is_proven_absent: Bool
+    recover_disposition: Utf8<0, 32>
+    receipt_present: Bool
+    receipt_struct_valid: Bool
+    receipt_verified: Bool
+    receipt_issuer_matches: Bool
+    receipt_cost_known: Bool
+    receipt_cost: Int64
+    receipt_matches_recorded: Bool
+    receipt_acceptance: UInt8
+    cancel_reason: Utf8<0, 64>
+    cancel_reason_valid: Bool
+    attempt_would_overflow: Bool
+end
+
+export record TransitionOutput
+    outcome: UInt8
+    to_status: UInt8
+    to_acceptance: UInt8
+    reason: Utf8<0, 64>
+    err_code: Utf8<0, 64>
+    quarantine: Bool
+    authority_restored: Bool
+    settle_amount: Int64
+    release_hold_amount: Int64
+    reserve_hold_amount: Int64
+    next_held: Int64
+    next_attempt: UInt64
+    attempt_incremented: Bool
+    conflict_fence: Bool
+    record_receipt: Bool
+    record_absence_proof: Bool
+end
+
+export pure fn is_valid_status(s: UInt8) -> Bool
+    s >= 1u8 && s <= 7u8
+end
+
+export pure fn is_terminal_status(s: UInt8) -> Bool
+    s == 5u8 || s == 6u8 || s == 7u8
+end
+
+export pure fn is_open_status(s: UInt8) -> Bool
+    s == 2u8 || s == 3u8 || s == 4u8
+end
+
+export pure fn status_name(s: UInt8) -> Utf8<0, 32>
+    if s == 1u8 then
+        "planned"
+    else
+        if s == 2u8 then
+            "sending"
+        else
+            if s == 3u8 then
+                "observing"
+            else
+                if s == 4u8 then
+                    "held"
+                else
+                    if s == 5u8 then
+                        "applied"
+                    else
+                        if s == 6u8 then
+                            "rejected"
+                        else
+                            if s == 7u8 then
+                                "refused"
+                            else
+                                "invalid"
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn status_from_name(name: Utf8<0, 32>) -> UInt8
+    if str_eq(name, "planned") then
+        1u8
+    else
+        if str_eq(name, "sending") then
+            2u8
+        else
+            if str_eq(name, "observing") then
+                3u8
+            else
+                if str_eq(name, "held") then
+                    4u8
+                else
+                    if str_eq(name, "applied") then
+                        5u8
+                    else
+                        if str_eq(name, "rejected") then
+                            6u8
+                        else
+                            if str_eq(name, "refused") then
+                                7u8
+                            else
+                                0u8
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn is_valid_acceptance(a: UInt8) -> Bool
+    a >= 1u8 && a <= 4u8
+end
+
+export pure fn acceptance_name(a: UInt8) -> Utf8<0, 32>
+    if a == 1u8 then
+        "pending"
+    else
+        if a == 2u8 then
+            "accepted"
+        else
+            if a == 3u8 then
+                "declined"
+            else
+                if a == 4u8 then
+                    "not_applicable"
+                else
+                    "invalid"
+                end
+            end
+        end
+    end
+end
+
+export pure fn acceptance_from_name(name: Utf8<0, 32>) -> UInt8
+    if str_eq(name, "pending") then
+        1u8
+    else
+        if str_eq(name, "accepted") then
+            2u8
+        else
+            if str_eq(name, "declined") then
+                3u8
+            else
+                if str_eq(name, "not_applicable") then
+                    4u8
+                else
+                    0u8
+                end
+            end
+        end
+    end
+end
+
+export pure fn is_valid_event(e: UInt8) -> Bool
+    e >= 1u8 && e <= 8u8
+end
+
+export pure fn event_name(e: UInt8) -> Utf8<0, 32>
+    if e == 1u8 then
+        "claim"
+    else
+        if e == 2u8 then
+            "cancel"
+        else
+            if e == 3u8 then
+                "receipt_applied"
+            else
+                if e == 4u8 then
+                    "receipt_rejected"
+                else
+                    if e == 5u8 then
+                        "pending"
+                    else
+                        if e == 6u8 then
+                            "uncertain"
+                        else
+                            if e == 7u8 then
+                                "recover"
+                            else
+                                if e == 8u8 then
+                                    "withdraw_absent"
+                                else
+                                    "invalid"
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+export pure fn event_from_name(name: Utf8<0, 32>) -> UInt8
+    if str_eq(name, "claim") then
+        1u8
+    else
+        if str_eq(name, "cancel") then
+            2u8
+        else
+            if str_eq(name, "receipt_applied") then
+                3u8
+            else
+                if str_eq(name, "receipt_rejected") then
+                    4u8
+                else
+                    if str_eq(name, "pending") then
+                        5u8
+                    else
+                        if str_eq(name, "uncertain") then
+                            6u8
+                        else
+                            if str_eq(name, "recover") then
+                                7u8
+                            else
+                                if str_eq(name, "withdraw_absent") then
+                                    8u8
+                                else
+                                    0u8
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn reject(in: TransitionInput, err_code: Utf8<0, 64>, reason: Utf8<0, 64>) -> TransitionOutput
+    TransitionOutput { outcome: 4u8, to_status: in.from_status, to_acceptance: in.from_acceptance, reason: reason, err_code: err_code, quarantine: false, authority_restored: false, settle_amount: 0i64, release_hold_amount: 0i64, reserve_hold_amount: 0i64, next_held: in.held, next_attempt: in.attempt, attempt_incremented: false, conflict_fence: in.from_status == 4u8, record_receipt: false, record_absence_proof: false }
+end
+
+pure fn quarantine_out(in: TransitionInput) -> TransitionOutput
+    TransitionOutput { outcome: 3u8, to_status: in.from_status, to_acceptance: in.from_acceptance, reason: "receipt_conflict", err_code: "receipt_conflict", quarantine: true, authority_restored: false, settle_amount: 0i64, release_hold_amount: 0i64, reserve_hold_amount: 0i64, next_held: in.held, next_attempt: in.attempt, attempt_incremented: false, conflict_fence: false, record_receipt: false, record_absence_proof: false }
+end
+
+pure fn idempotent_out(in: TransitionInput) -> TransitionOutput
+    TransitionOutput { outcome: 2u8, to_status: in.from_status, to_acceptance: in.from_acceptance, reason: "idempotent_receipt", err_code: "", quarantine: false, authority_restored: false, settle_amount: 0i64, release_hold_amount: 0i64, reserve_hold_amount: 0i64, next_held: in.held, next_attempt: in.attempt, attempt_incremented: false, conflict_fence: false, record_receipt: false, record_absence_proof: false }
+end
+
+pure fn eval_open_receipt(in: TransitionInput, target_status: UInt8) -> TransitionOutput
+    if !in.receipt_present || !in.receipt_struct_valid || !in.receipt_verified || !in.receipt_issuer_matches || !is_valid_acceptance(in.receipt_acceptance) then
+        reject(in, "receipt_invalid", "receipt_unverified_or_invalid")
+    else
+        if !in.receipt_cost_known || in.receipt_cost < 0i64 then
+            reject(in, "cost_invalid", "cost_unknown_or_negative")
+        else
+            if in.receipt_cost > in.held then
+                reject(in, "cost_overrun", "cost_exceeds_reservation")
+            else
+                let rsn: Utf8<0, 64> = if target_status == 5u8 then
+                    "receipt_applied"
+                else
+                    "receipt_rejected"
+                end
+                TransitionOutput { outcome: 1u8, to_status: target_status, to_acceptance: in.receipt_acceptance, reason: rsn, err_code: "", quarantine: false, authority_restored: false, settle_amount: in.receipt_cost, release_hold_amount: in.held - in.receipt_cost, reserve_hold_amount: 0i64, next_held: 0i64, next_attempt: in.attempt, attempt_incremented: false, conflict_fence: false, record_receipt: true, record_absence_proof: false }
+            end
+        end
+    end
+end
+
+pure fn eval_withdraw_absent(in: TransitionInput) -> TransitionOutput
+    if !in.permission_withdrawn then
+        reject(in, "gate_rejected", "permission_not_withdrawn")
+    else
+        if in.live_gates_valid || in.replay_gate_current then
+            reject(in, "invalid_event", "contradictory_gate_and_withdrawal")
+        else
+            if !in.lookup_is_proven_absent || !in.absence_proof_verified || !in.has_absence_proof then
+                reject(in, "invalid_event", "absence_proof_required")
+            else
+                TransitionOutput { outcome: 1u8, to_status: 7u8, to_acceptance: 4u8, reason: "withdrawn_proven_absent", err_code: "", quarantine: false, authority_restored: false, settle_amount: 0i64, release_hold_amount: in.held, reserve_hold_amount: 0i64, next_held: 0i64, next_attempt: in.attempt, attempt_incremented: false, conflict_fence: false, record_receipt: false, record_absence_proof: true }
+            end
+        end
+    end
+end
+
+pure fn eval_planned(in: TransitionInput) -> TransitionOutput
+    if in.event_kind == 1u8 then
+        if !in.event_has_op_id || !in.event_has_binding then
+            reject(in, "invalid_event", "missing_identity_or_binding")
+        else
+            if in.state_has_op_id && !in.op_id_matches || in.state_has_binding && !in.binding_matches then
+                reject(in, "identity_mismatch", "identity_mismatch")
+            else
+                if !in.fence_valid || !in.live_gates_valid || in.permission_withdrawn then
+                    reject(in, "gate_rejected", "gates_not_current")
+                else
+                    if in.claim_hold <= 0i64 || in.claim_hold > in.ceiling then
+                        reject(in, "cost_invalid", "invalid_hold_amount")
+                    else
+                        TransitionOutput { outcome: 1u8, to_status: 2u8, to_acceptance: in.from_acceptance, reason: "claimed", err_code: "", quarantine: false, authority_restored: false, settle_amount: 0i64, release_hold_amount: 0i64, reserve_hold_amount: in.claim_hold, next_held: in.claim_hold, next_attempt: 1u64, attempt_incremented: true, conflict_fence: false, record_receipt: false, record_absence_proof: false }
+                    end
+                end
+            end
+        end
+    else
+        if in.event_kind == 2u8 then
+            if in.state_has_op_id && in.event_has_op_id && !in.op_id_matches || in.state_has_binding && in.event_has_binding && !in.binding_matches then
+                reject(in, "identity_mismatch", "identity_mismatch")
+            else
+                if in.has_unexpected_hold || !in.cancel_reason_valid then
+                    reject(in, "invalid_event", "invalid_cancel_event")
+                else
+                    TransitionOutput { outcome: 1u8, to_status: 7u8, to_acceptance: 4u8, reason: in.cancel_reason, err_code: "", quarantine: false, authority_restored: false, settle_amount: 0i64, release_hold_amount: 0i64, reserve_hold_amount: 0i64, next_held: 0i64, next_attempt: 0u64, attempt_incremented: false, conflict_fence: false, record_receipt: false, record_absence_proof: false }
+                end
+            end
+        else
+            reject(in, "invalid_transition", "not_sent")
+        end
+    end
+end
+
+pure fn eval_open_recover(in: TransitionInput) -> TransitionOutput
+    if in.permission_withdrawn && (in.replay_gate_current || in.live_gates_valid) then
+        reject(in, "invalid_event", "contradictory_gate_and_withdrawal")
+    else
+        if in.has_unexpected_hold then
+            reject(in, "invalid_event", "cannot_change_hold")
+        else
+            if str_eq(in.recover_disposition, "record_applied") then
+                eval_open_receipt(in, 5u8)
+            else
+                if str_eq(in.recover_disposition, "record_rejected") then
+                    eval_open_receipt(in, 6u8)
+                else
+                    if str_eq(in.recover_disposition, "observe") then
+                        TransitionOutput { outcome: 1u8, to_status: 3u8, to_acceptance: in.from_acceptance, reason: "pending", err_code: "", quarantine: false, authority_restored: false, settle_amount: 0i64, release_hold_amount: 0i64, reserve_hold_amount: 0i64, next_held: in.held, next_attempt: in.attempt, attempt_incremented: false, conflict_fence: false, record_receipt: false, record_absence_proof: false }
+                    else
+                        if str_eq(in.recover_disposition, "retry_same") then
+                            if !in.fence_valid || !in.live_gates_valid || in.permission_withdrawn then
+                                reject(in, "gate_rejected", "gates_not_current")
+                            else
+                                if in.attempt_would_overflow then
+                                    reject(in, "attempt_overflow", "attempt_overflow")
+                                else
+                                    TransitionOutput { outcome: 1u8, to_status: 2u8, to_acceptance: in.from_acceptance, reason: "retry_same", err_code: "", quarantine: false, authority_restored: false, settle_amount: 0i64, release_hold_amount: 0i64, reserve_hold_amount: 0i64, next_held: in.held, next_attempt: in.attempt + 1u64, attempt_incremented: true, conflict_fence: false, record_receipt: false, record_absence_proof: false }
+                                end
+                            end
+                        else
+                            if str_eq(in.recover_disposition, "hold") then
+                                if in.lookup_is_proven_absent && in.permission_withdrawn then
+                                    eval_withdraw_absent(in)
+                                else
+                                    TransitionOutput { outcome: 1u8, to_status: 4u8, to_acceptance: in.from_acceptance, reason: "held_for_reconciliation", err_code: "", quarantine: false, authority_restored: false, settle_amount: 0i64, release_hold_amount: 0i64, reserve_hold_amount: 0i64, next_held: in.held, next_attempt: in.attempt, attempt_incremented: false, conflict_fence: true, record_receipt: false, record_absence_proof: false }
+                                end
+                            else
+                                reject(in, "invalid_event", "invalid_recovery_disposition")
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn eval_open(in: TransitionInput) -> TransitionOutput
+    if in.event_kind == 1u8 || in.event_kind == 2u8 then
+        reject(in, "invalid_transition", "already_sent")
+    else
+        if !in.event_has_op_id || !in.event_has_binding || !in.op_id_matches || !in.binding_matches then
+            reject(in, "identity_mismatch", "identity_mismatch")
+        else
+            if in.event_kind == 3u8 then
+                if in.has_unexpected_hold then
+                    reject(in, "invalid_event", "cannot_change_hold")
+                else
+                    eval_open_receipt(in, 5u8)
+                end
+            else
+                if in.event_kind == 4u8 then
+                    if in.has_unexpected_hold then
+                        reject(in, "invalid_event", "cannot_change_hold")
+                    else
+                        eval_open_receipt(in, 6u8)
+                    end
+                else
+                    if in.event_kind == 5u8 then
+                        if in.has_unexpected_hold || !in.lookup_valid_for_event then
+                            reject(in, "invalid_event", "invalid_pending_event")
+                        else
+                            TransitionOutput { outcome: 1u8, to_status: 3u8, to_acceptance: in.from_acceptance, reason: "pending", err_code: "", quarantine: false, authority_restored: false, settle_amount: 0i64, release_hold_amount: 0i64, reserve_hold_amount: 0i64, next_held: in.held, next_attempt: in.attempt, attempt_incremented: false, conflict_fence: false, record_receipt: false, record_absence_proof: false }
+                        end
+                    else
+                        if in.event_kind == 6u8 then
+                            if in.has_unexpected_hold || !in.lookup_valid_for_event then
+                                reject(in, "invalid_event", "invalid_uncertain_event")
+                            else
+                                TransitionOutput { outcome: 1u8, to_status: 4u8, to_acceptance: in.from_acceptance, reason: "held_for_reconciliation", err_code: "", quarantine: false, authority_restored: false, settle_amount: 0i64, release_hold_amount: 0i64, reserve_hold_amount: 0i64, next_held: in.held, next_attempt: in.attempt, attempt_incremented: false, conflict_fence: true, record_receipt: false, record_absence_proof: false }
+                            end
+                        else
+                            if in.event_kind == 7u8 then
+                                eval_open_recover(in)
+                            else
+                                if in.event_kind == 8u8 then
+                                    if in.has_unexpected_hold || !in.lookup_valid_for_event then
+                                        reject(in, "invalid_event", "invalid_withdraw_event")
+                                    else
+                                        eval_withdraw_absent(in)
+                                    end
+                                else
+                                    reject(in, "invalid_transition", "already_sent")
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+pure fn eval_terminal(in: TransitionInput) -> TransitionOutput
+    if in.event_kind == 3u8 || in.event_kind == 4u8 then
+        if in.state_has_op_id && (!in.event_has_op_id || !in.op_id_matches) || in.state_has_binding && (!in.event_has_binding || !in.binding_matches) then
+            reject(in, "identity_mismatch", "identity_mismatch")
+        else
+            if in.has_unexpected_hold then
+                reject(in, "invalid_event", "cannot_change_hold")
+            else
+                if !in.receipt_present || !in.receipt_struct_valid || !in.receipt_verified || !in.receipt_issuer_matches || !is_valid_acceptance(in.receipt_acceptance) then
+                    reject(in, "receipt_invalid", "receipt_unverified_or_invalid")
+                else
+                    if !in.receipt_cost_known || in.receipt_cost < 0i64 then
+                        reject(in, "cost_invalid", "cost_unknown_or_negative")
+                    else
+                        let target: UInt8 = if in.event_kind == 3u8 then
+                            5u8
+                        else
+                            6u8
+                        end
+                        if in.from_status == target && in.receipt_matches_recorded then
+                            idempotent_out(in)
+                        else
+                            quarantine_out(in)
+                        end
+                    end
+                end
+            end
+        end
+    else
+        reject(in, "invalid_transition", "terminal_state")
+    end
+end
+
+export pure fn decide_transition(in: TransitionInput) -> TransitionOutput
+    if !in.state_valid || !is_valid_status(in.from_status) || !is_valid_acceptance(in.from_acceptance) then
+        reject(in, "invalid_state", "invalid_state")
+    else
+        if !is_valid_event(in.event_kind) then
+            reject(in, "invalid_event", "invalid_event")
+        else
+            if in.from_status == 1u8 then
+                eval_planned(in)
+            else
+                if is_open_status(in.from_status) then
+                    eval_open(in)
+                else
+                    eval_terminal(in)
+                end
+            end
+        end
+    end
+end
+
+pure fn base_input(from_s: UInt8, ev: UInt8) -> TransitionInput
+    TransitionInput { from_status: from_s, from_acceptance: 1u8, state_valid: true, event_kind: ev, state_has_op_id: from_s >= 2u8 && from_s <= 6u8, state_has_binding: from_s >= 2u8 && from_s <= 6u8, event_has_op_id: true, event_has_binding: true, op_id_matches: true, binding_matches: true, ceiling: 100i64, held: if is_open_status(from_s) then
+        40i64
+    else
+        0i64
+    end, attempt: if from_s >= 2u8 && from_s <= 6u8 then
+        1u64
+    else
+        0u64
+    end, claim_hold: 0i64, has_unexpected_hold: false, fence_valid: true, live_gates_valid: true, replay_gate_current: true, permission_withdrawn: false, absence_proof_verified: false, has_absence_proof: false, lookup_valid_for_event: true, lookup_is_proven_absent: false, recover_disposition: "", receipt_present: false, receipt_struct_valid: false, receipt_verified: false, receipt_issuer_matches: false, receipt_cost_known: false, receipt_cost: 0i64, receipt_matches_recorded: false, receipt_acceptance: 0u8, cancel_reason: "cancelled_before_send", cancel_reason_valid: true, attempt_would_overflow: false }
+end
+
+export pure fn spec_obligation_checks_ok() -> Bool
+    let ok_s: Bool = status_from_name(status_name(4u8)) == 4u8 && status_from_name("unknown") == 0u8
+    let ok_a: Bool = acceptance_from_name(acceptance_name(3u8)) == 3u8 && acceptance_from_name("unknown") == 0u8
+    let ok_e: Bool = event_from_name(event_name(7u8)) == 7u8 && event_from_name("unknown") == 0u8
+    ok_s && ok_a && ok_e
+end
+
+export pure fn spec_claim_ok(hold: Int64) -> Bool
+    let inp: TransitionInput = TransitionInput { ..base_input(1u8, 1u8), claim_hold: hold }
+    let out: TransitionOutput = decide_transition(inp)
+    if hold > 0i64 && hold <= 100i64 then
+        out.outcome == 1u8 && out.to_status == 2u8 && out.next_held == hold && out.next_attempt == 1u64
+    else
+        out.outcome == 4u8 && str_eq(out.err_code, "cost_invalid")
+    end
+end
+
+export pure fn spec_zero_fail_closed() -> Bool
+    let r1: TransitionOutput = decide_transition(base_input(0u8, 1u8))
+    let r2: TransitionOutput = decide_transition(base_input(1u8, 0u8))
+    let r3: TransitionOutput = decide_transition(base_input(99u8, 1u8))
+    let r4: TransitionOutput = decide_transition(base_input(1u8, 99u8))
+    r1.outcome == 4u8 && r2.outcome == 4u8 && r3.outcome == 4u8 && r4.outcome == 4u8
+end
+
+export pure fn spec_terminal_idempotent_and_conflict() -> Bool
+    let dup_in: TransitionInput = TransitionInput { ..base_input(5u8, 3u8), receipt_present: true, receipt_struct_valid: true, receipt_verified: true, receipt_issuer_matches: true, receipt_cost_known: true, receipt_cost: 25i64, receipt_matches_recorded: true, receipt_acceptance: 2u8 }
+    let dup_out: TransitionOutput = decide_transition(dup_in)
+    let conf_in: TransitionInput = TransitionInput { ..dup_in, event_kind: 4u8 }
+    let conf_out: TransitionOutput = decide_transition(conf_in)
+    let ref_in: TransitionInput = TransitionInput { ..base_input(7u8, 3u8), receipt_present: true, receipt_struct_valid: true, receipt_verified: true, receipt_issuer_matches: true, receipt_cost_known: true, receipt_cost: 10i64, receipt_acceptance: 2u8 }
+    let ref_out: TransitionOutput = decide_transition(ref_in)
+    let ok_dup: Bool = dup_out.outcome == 2u8 && dup_out.settle_amount == 0i64
+    let ok_conf: Bool = conf_out.outcome == 3u8 && conf_out.quarantine && conf_out.to_status == 5u8
+    let ok_ref: Bool = ref_out.outcome == 3u8 && ref_out.quarantine && ref_out.to_status == 7u8
+    ok_dup && ok_conf && ok_ref
+end
+
+export pure fn spec_late_receipt_after_revocation() -> Bool
+    let inp: TransitionInput = TransitionInput { ..base_input(4u8, 3u8), fence_valid: false, live_gates_valid: false, permission_withdrawn: true, receipt_present: true, receipt_struct_valid: true, receipt_verified: true, receipt_issuer_matches: true, receipt_cost_known: true, receipt_cost: 30i64, receipt_acceptance: 2u8 }
+    let out: TransitionOutput = decide_transition(inp)
+    out.outcome == 1u8 && out.to_status == 5u8 && !out.authority_restored && out.settle_amount == 30i64 && out.release_hold_amount == 10i64
+end
+
+export pure fn spec_held_refuses_fresh_claim() -> Bool
+    let out: TransitionOutput = decide_transition(TransitionInput { ..base_input(4u8, 1u8), claim_hold: 10i64 })
+    out.outcome == 4u8 && str_eq(out.err_code, "invalid_transition")
+end

@@ -26,6 +26,7 @@ var pureCorePackages = []string{
 	"./graph",
 	"./kernel",
 	"./memory",
+	"./obligation",
 	"./projection",
 	"./taskpoll",
 }
@@ -248,6 +249,41 @@ func validateBudgetLeafDeps(allDepsOutput, nonStdDepsOutput string) error {
 	return nil
 }
 
+func validateObligationDeps(directImportsOutput, allDepsOutput, nonStdDepsOutput string) error {
+	obligationPkg := materModulePath + "/obligation"
+	obligationInternalPrefix := obligationPkg + "/internal/"
+	effectPkg := materModulePath + "/effect"
+	fariEffectPkg := effectPkg + "/internal/farieffect"
+	for _, raw := range strings.Split(strings.ReplaceAll(directImportsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if pkg == "time" || strings.HasPrefix(pkg, "time/") {
+			return fmt.Errorf("mater/obligation must not directly import %q (no clock reads)", pkg)
+		}
+	}
+	for _, raw := range strings.Split(strings.ReplaceAll(nonStdDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if pkg != obligationPkg && !strings.HasPrefix(pkg, obligationInternalPrefix) && pkg != effectPkg && pkg != fariEffectPkg {
+			return fmt.Errorf("mater/obligation may import only stdlib, mater/effect, and obligation/internal/*, found %q", pkg)
+		}
+	}
+	for _, raw := range strings.Split(strings.ReplaceAll(allDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if isForbiddenNetworkOrSQLPkg(pkg) {
+			return fmt.Errorf("mater/obligation must not import %q", pkg)
+		}
+	}
+	return nil
+}
+
 func validateGraphStdlibOnly(allDepsOutput, nonStdDepsOutput string) error {
 	graphPkg := materModulePath + "/graph"
 	for _, raw := range strings.Split(strings.ReplaceAll(nonStdDepsOutput, "\r\n", "\n"), "\n") {
@@ -404,6 +440,15 @@ func TestBudgetLeafDeps(t *testing.T) {
 	allOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", "./budget")
 	nonStdOut := runMaterGoCmd(t, "list", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "-deps", "./budget")
 	if err := validateBudgetLeafDeps(allOut, nonStdOut); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestObligationDeps(t *testing.T) {
+	directOut := runMaterGoCmd(t, "list", "-f", `{{range .Imports}}{{.}}{{"\n"}}{{end}}`, "./obligation", "./obligation/internal/fariobligation")
+	allOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", "./obligation")
+	nonStdOut := runMaterGoCmd(t, "list", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "-deps", "./obligation")
+	if err := validateObligationDeps(directOut, allOut, nonStdOut); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -580,6 +625,39 @@ func TestDependencyPolicyValidators(t *testing.T) {
 			if err := validateBudgetLeafDeps(badStd+"\n"+validNonStd, validNonStd); err == nil {
 				t.Fatalf("expected budget importing %s to fail", badStd)
 			}
+		}
+	})
+
+	t.Run("obligation_deps", func(t *testing.T) {
+		obPkg := materModulePath + "/obligation"
+		fariObPkg := obPkg + "/internal/fariobligation"
+		effPkg := materModulePath + "/effect"
+		fariEffPkg := effPkg + "/internal/farieffect"
+		validDirect := "errors\nfmt\n" + effPkg + "\n" + fariObPkg + "\n"
+		validNonStd := obPkg + "\n" + fariObPkg + "\n" + effPkg + "\n" + fariEffPkg + "\n"
+		if err := validateObligationDeps(validDirect, "errors\nfmt\n"+validNonStd, validNonStd); err != nil {
+			t.Fatalf("expected valid obligation deps, got %v", err)
+		}
+		for _, bad := range []string{
+			materModulePath,
+			materModulePath + "/graph",
+			materModulePath + "/kernel",
+			materModulePath + "/budget",
+			materModulePath + "/checkpoint",
+			materModulePath + "/effect/faripolicy",
+			pgwireModulePath + "/cas",
+		} {
+			if err := validateObligationDeps(validDirect, validNonStd+bad+"\n", validNonStd+bad+"\n"); err == nil {
+				t.Fatalf("expected obligation importing %s to fail", bad)
+			}
+		}
+		for _, badStd := range []string{"net", "database/sql"} {
+			if err := validateObligationDeps(validDirect, badStd+"\n"+validNonStd, validNonStd); err == nil {
+				t.Fatalf("expected obligation importing %s to fail", badStd)
+			}
+		}
+		if err := validateObligationDeps(validDirect+"time\n", "time\n"+validNonStd, validNonStd); err == nil {
+			t.Fatal("expected obligation directly importing time to fail")
 		}
 	})
 

@@ -31,9 +31,24 @@ check-deps:
 	printf '%s\n' "$$mods" | grep -q '^github\.com/WillBeebe/pgwire v' || { \
 		echo "error: expected pinned github.com/WillBeebe/pgwire in go list -m all" >&2; exit 1; \
 	}; \
-	bad_pure="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps . ./activity ./budget ./decision ./durable ./effect ./graph ./kernel ./memory ./projection ./taskpoll | grep -v '^github\.com/WillBeebe/mater' || true)"; \
+	bad_pure="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps . ./activity ./budget ./decision ./durable ./effect ./graph ./kernel ./memory ./obligation ./projection ./taskpoll | grep -v '^github\.com/WillBeebe/mater' || true)"; \
 	if [ -n "$$bad_pure" ]; then \
 		echo "error: pure mater packages must remain stdlib-only, found: $$bad_pure" >&2; \
+		exit 1; \
+	fi; \
+	bad_obligation="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./obligation | grep -Ev '^github\.com/WillBeebe/mater/(obligation(/internal/.*)?|effect(/internal/farieffect)?)$$' || true)"; \
+	if [ -n "$$bad_obligation" ]; then \
+		echo "error: mater/obligation may import only stdlib, mater/effect, and obligation/internal/*, found: $$bad_obligation" >&2; \
+		exit 1; \
+	fi; \
+	bad_obligation_std="$$($(GOENV) $(GO) list -f '{{.ImportPath}}' -deps ./obligation | grep -E '^(net(/|$$)|database/sql(/|$$))' || true)"; \
+	if [ -n "$$bad_obligation_std" ]; then \
+		echo "error: mater/obligation must not import net or database/sql, found: $$bad_obligation_std" >&2; \
+		exit 1; \
+	fi; \
+	bad_obligation_time="$$($(GOENV) $(GO) list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}' ./obligation ./obligation/internal/fariobligation | grep -E '^time(/|$$)' || true)"; \
+	if [ -n "$$bad_obligation_time" ]; then \
+		echo "error: mater/obligation must not directly import time (no clock reads), found: $$bad_obligation_time" >&2; \
 		exit 1; \
 	fi; \
 	bad_budget="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./budget | grep -Ev '^github\.com/WillBeebe/mater/(budget|effect/faripolicy)$$' || true)"; \
