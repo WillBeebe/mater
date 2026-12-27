@@ -21,4 +21,5 @@ scenario obligation_policy_checks
     assert term_receipts spec_terminal_idempotent_and_conflict() == true
     assert late_receipt spec_late_receipt_after_revocation() == true
     assert held_no_claim spec_held_refuses_fresh_claim() == true
+    assert contra_rcpt spec_rejects_contradictory_receipt_on_retry_or_withdraw() == true
 end

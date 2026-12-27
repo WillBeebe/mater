@@ -307,40 +307,41 @@ func (o *Outcome) UnmarshalJSON(data []byte) error {
 type Reason string
 
 const (
-	ReasonPlanned                     Reason = "planned"
-	ReasonClaimed                     Reason = "claimed"
-	ReasonCancelledBeforeSend         Reason = "cancelled_before_send"
-	ReasonRefusedBeforeSend           Reason = "refused_before_send"
-	ReasonReceiptApplied              Reason = "receipt_applied"
-	ReasonReceiptRejected             Reason = "receipt_rejected"
-	ReasonPending                     Reason = "pending"
-	ReasonHeldForReconciliation       Reason = "held_for_reconciliation"
-	ReasonRetrySame                   Reason = "retry_same"
-	ReasonWithdrawnProvenAbsent       Reason = "withdrawn_proven_absent"
-	ReasonIdempotentReceipt           Reason = "idempotent_receipt"
-	ReasonReceiptConflict             Reason = "receipt_conflict"
-	ReasonInvalidState                Reason = "invalid_state"
-	ReasonInvalidEvent                Reason = "invalid_event"
-	ReasonNotSent                     Reason = "not_sent"
-	ReasonAlreadySent                 Reason = "already_sent"
-	ReasonTerminalState               Reason = "terminal_state"
-	ReasonIdentityMismatch            Reason = "identity_mismatch"
-	ReasonMissingIdentityOrBinding    Reason = "missing_identity_or_binding"
-	ReasonGatesNotCurrent             Reason = "gates_not_current"
-	ReasonPermissionNotWithdrawn      Reason = "permission_not_withdrawn"
-	ReasonContradictoryGateWithdrawal Reason = "contradictory_gate_and_withdrawal"
-	ReasonAbsenceProofRequired        Reason = "absence_proof_required"
-	ReasonInvalidHoldAmount           Reason = "invalid_hold_amount"
-	ReasonCannotChangeHold            Reason = "cannot_change_hold"
-	ReasonReceiptUnverifiedOrInvalid  Reason = "receipt_unverified_or_invalid"
-	ReasonCostUnknownOrNegative       Reason = "cost_unknown_or_negative"
-	ReasonCostExceedsReservation      Reason = "cost_exceeds_reservation"
-	ReasonAttemptOverflow             Reason = "attempt_overflow"
-	ReasonInvalidCancelEvent          Reason = "invalid_cancel_event"
-	ReasonInvalidPendingEvent         Reason = "invalid_pending_event"
-	ReasonInvalidUncertainEvent       Reason = "invalid_uncertain_event"
-	ReasonInvalidWithdrawEvent        Reason = "invalid_withdraw_event"
-	ReasonInvalidRecoveryDisposition  Reason = "invalid_recovery_disposition"
+	ReasonPlanned                      Reason = "planned"
+	ReasonClaimed                      Reason = "claimed"
+	ReasonCancelledBeforeSend          Reason = "cancelled_before_send"
+	ReasonRefusedBeforeSend            Reason = "refused_before_send"
+	ReasonReceiptApplied               Reason = "receipt_applied"
+	ReasonReceiptRejected              Reason = "receipt_rejected"
+	ReasonPending                      Reason = "pending"
+	ReasonHeldForReconciliation        Reason = "held_for_reconciliation"
+	ReasonRetrySame                    Reason = "retry_same"
+	ReasonWithdrawnProvenAbsent        Reason = "withdrawn_proven_absent"
+	ReasonIdempotentReceipt            Reason = "idempotent_receipt"
+	ReasonReceiptConflict              Reason = "receipt_conflict"
+	ReasonInvalidState                 Reason = "invalid_state"
+	ReasonInvalidEvent                 Reason = "invalid_event"
+	ReasonNotSent                      Reason = "not_sent"
+	ReasonAlreadySent                  Reason = "already_sent"
+	ReasonTerminalState                Reason = "terminal_state"
+	ReasonIdentityMismatch             Reason = "identity_mismatch"
+	ReasonMissingIdentityOrBinding     Reason = "missing_identity_or_binding"
+	ReasonGatesNotCurrent              Reason = "gates_not_current"
+	ReasonPermissionNotWithdrawn       Reason = "permission_not_withdrawn"
+	ReasonContradictoryGateWithdrawal  Reason = "contradictory_gate_and_withdrawal"
+	ReasonContradictoryReceiptEvidence Reason = "contradictory_receipt_evidence"
+	ReasonAbsenceProofRequired         Reason = "absence_proof_required"
+	ReasonInvalidHoldAmount            Reason = "invalid_hold_amount"
+	ReasonCannotChangeHold             Reason = "cannot_change_hold"
+	ReasonReceiptUnverifiedOrInvalid   Reason = "receipt_unverified_or_invalid"
+	ReasonCostUnknownOrNegative        Reason = "cost_unknown_or_negative"
+	ReasonCostExceedsReservation       Reason = "cost_exceeds_reservation"
+	ReasonAttemptOverflow              Reason = "attempt_overflow"
+	ReasonInvalidCancelEvent           Reason = "invalid_cancel_event"
+	ReasonInvalidPendingEvent          Reason = "invalid_pending_event"
+	ReasonInvalidUncertainEvent        Reason = "invalid_uncertain_event"
+	ReasonInvalidWithdrawEvent         Reason = "invalid_withdraw_event"
+	ReasonInvalidRecoveryDisposition   Reason = "invalid_recovery_disposition"
 )
 
 func (r Reason) Valid() bool {
@@ -507,8 +508,12 @@ func (s State) Validate() error {
 		if !s.Binding.IsZero() && !s.Binding.Valid() {
 			return ErrInvalidState
 		}
-	case StatusSending, StatusObserving, StatusHeld:
+	case StatusSending, StatusObserving:
 		if !isValidToken(s.OperationID) || !s.Binding.Valid() || s.Held <= 0 || s.SettledCost != 0 || s.Attempt == 0 || s.HoldReleased || s.Receipt != nil || s.AbsenceProof != "" {
+			return ErrInvalidState
+		}
+	case StatusHeld:
+		if !isValidToken(s.OperationID) || !s.Binding.Valid() || s.Held <= 0 || s.SettledCost != 0 || s.Attempt == 0 || s.HoldReleased || !s.ConflictFence || s.Receipt != nil || s.AbsenceProof != "" {
 			return ErrInvalidState
 		}
 	case StatusApplied, StatusRejected:
@@ -673,12 +678,8 @@ func Evaluate(state State, ev Event) (Decision, error) {
 		receiptAcceptance = uint8(inEv.Receipt.Acceptance)
 	}
 	receiptIssuerMatches := false
-	if receiptPresent {
-		if inEv.ExpectedIssuer == "" {
-			receiptIssuerMatches = true
-		} else if isValidToken(inEv.ExpectedIssuer) {
-			receiptIssuerMatches = inEv.Receipt.Issuer == inEv.ExpectedIssuer
-		}
+	if receiptPresent && isValidToken(inEv.ExpectedIssuer) {
+		receiptIssuerMatches = inEv.Receipt.Issuer == inEv.ExpectedIssuer
 	}
 	receiptMatchesRecorded := receiptPresent && cur.Receipt != nil && cur.Receipt.Equal(inEv.Receipt)
 

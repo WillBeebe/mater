@@ -737,22 +737,22 @@ func TestH03ToH08PureInvariantsAndEdgeCases(t *testing.T) {
 		// Unknown cost.
 		rUnk := testReceipt("r1", "receiver-a", 0, obligation.AcceptanceAccepted)
 		rUnk.CostKnown = false
-		if next, err := obligation.Transition(sending, obligation.Event{Kind: obligation.EventReceiptApplied, OperationID: "op-1", Binding: testBinding, Receipt: rUnk}); !errors.Is(err, obligation.ErrCostInvalid) || next.Status != obligation.StatusSending {
+		if next, err := obligation.Transition(sending, obligation.Event{Kind: obligation.EventReceiptApplied, OperationID: "op-1", Binding: testBinding, ExpectedIssuer: "receiver-a", Receipt: rUnk}); !errors.Is(err, obligation.ErrCostInvalid) || next.Status != obligation.StatusSending {
 			t.Fatalf("unknown cost: err=%v next=%+v", err, next)
 		}
 		// Negative cost.
 		rNeg := testReceipt("r1", "receiver-a", -1, obligation.AcceptanceAccepted)
-		if _, err := obligation.Transition(sending, obligation.Event{Kind: obligation.EventReceiptApplied, OperationID: "op-1", Binding: testBinding, Receipt: rNeg}); !errors.Is(err, obligation.ErrCostInvalid) {
+		if _, err := obligation.Transition(sending, obligation.Event{Kind: obligation.EventReceiptApplied, OperationID: "op-1", Binding: testBinding, ExpectedIssuer: "receiver-a", Receipt: rNeg}); !errors.Is(err, obligation.ErrCostInvalid) {
 			t.Fatalf("negative cost err=%v, want ErrCostInvalid", err)
 		}
 		// Overrun cost.
 		rOver := testReceipt("r1", "receiver-a", 7, obligation.AcceptanceAccepted)
-		if next, err := obligation.Transition(sending, obligation.Event{Kind: obligation.EventReceiptApplied, OperationID: "op-1", Binding: testBinding, Receipt: rOver}); !errors.Is(err, obligation.ErrCostOverrun) || next.Status != obligation.StatusSending || next.Held != 6 {
+		if next, err := obligation.Transition(sending, obligation.Event{Kind: obligation.EventReceiptApplied, OperationID: "op-1", Binding: testBinding, ExpectedIssuer: "receiver-a", Receipt: rOver}); !errors.Is(err, obligation.ErrCostOverrun) || next.Status != obligation.StatusSending || next.Held != 6 {
 			t.Fatalf("overrun cost: err=%v next=%+v", err, next)
 		}
 		// Zero known cost is valid and releases full hold; also test StatusApplied + AcceptanceDeclined independence!
 		rZero := testReceipt("r0", "receiver-a", 0, obligation.AcceptanceDeclined)
-		dec, err := obligation.Evaluate(sending, obligation.Event{Kind: obligation.EventReceiptApplied, OperationID: "op-1", Binding: testBinding, Receipt: rZero})
+		dec, err := obligation.Evaluate(sending, obligation.Event{Kind: obligation.EventReceiptApplied, OperationID: "op-1", Binding: testBinding, ExpectedIssuer: "receiver-a", Receipt: rZero})
 		if err != nil || dec.State.Status != obligation.StatusApplied || dec.State.Acceptance != obligation.AcceptanceDeclined || dec.SettleAmount != 0 || dec.ReleaseHoldAmount != 6 {
 			t.Fatalf("zero cost applied+declined: err=%v dec=%+v", err, dec)
 		}
@@ -804,7 +804,7 @@ func TestH03ToH08PureInvariantsAndEdgeCases(t *testing.T) {
 		} {
 			r := testReceipt("rcpt-1", "receiver-a", 4, obligation.AcceptanceAccepted)
 			mutate(r)
-			decC, err := obligation.Evaluate(applied, obligation.Event{Kind: obligation.EventReceiptApplied, OperationID: "op-1", Binding: testBinding, Receipt: r})
+			decC, err := obligation.Evaluate(applied, obligation.Event{Kind: obligation.EventReceiptApplied, OperationID: "op-1", Binding: testBinding, ExpectedIssuer: "receiver-a", Receipt: r})
 			if !errors.Is(err, obligation.ErrReceiptConflict) || !decC.Quarantine || decC.Outcome != obligation.OutcomeQuarantined || !reflect.DeepEqual(decC.State, applied) {
 				t.Fatalf("conflict %s: err=%v dec=%+v", name, err, decC)
 			}
@@ -835,7 +835,7 @@ func TestPrePinnedPlannedSlotDeepCopyAndJSON(t *testing.T) {
 
 	// Deep-copy isolation across Event.Receipt -> State.Receipt.
 	rcpt := testReceipt("rcpt-iso", "receiver-a", 1, obligation.AcceptanceAccepted)
-	ev := obligation.Event{Kind: obligation.EventReceiptApplied, OperationID: "op-pinned", Binding: testBinding, Receipt: rcpt}
+	ev := obligation.Event{Kind: obligation.EventReceiptApplied, OperationID: "op-pinned", Binding: testBinding, ExpectedIssuer: "receiver-a", Receipt: rcpt}
 	applied, err := obligation.Transition(sending, ev)
 	if err != nil {
 		t.Fatal(err)
@@ -914,5 +914,71 @@ func TestPrePinnedPlannedSlotDeepCopyAndJSON(t *testing.T) {
 	// Invalid cancel reason (invalid UTF-8 / uppercase) fails closed.
 	if _, err := obligation.Transition(planned, obligation.Event{Kind: obligation.EventCancel, Reason: obligation.Reason("BAD")}); !errors.Is(err, obligation.ErrInvalidEvent) {
 		t.Fatalf("bad cancel reason err=%v, want ErrInvalidEvent", err)
+	}
+}
+
+func TestHeldRequiresConflictFenceTrustedIssuerAndContradictoryEvidence(t *testing.T) {
+	// StatusHeld with ConflictFence=false must fail closed.
+	badHeld := makeState(t, obligation.StatusHeld)
+	badHeld.ConflictFence = false
+	if err := badHeld.Validate(); !errors.Is(err, obligation.ErrInvalidState) {
+		t.Fatalf("Held without ConflictFence validated: err=%v", err)
+	}
+	if _, err := obligation.Transition(badHeld, canonicalEvent(obligation.EventPending, obligation.StatusHeld)); !errors.Is(err, obligation.ErrInvalidState) {
+		t.Fatalf("Transition on Held without ConflictFence err=%v, want ErrInvalidState", err)
+	}
+
+	// Empty or whitespace ExpectedIssuer fails closed (never matches any issuer).
+	held := makeState(t, obligation.StatusHeld)
+	for _, exp := range []string{"", "   "} {
+		ev := canonicalEvent(obligation.EventReceiptApplied, obligation.StatusHeld)
+		ev.ExpectedIssuer = exp
+		if _, err := obligation.Transition(held, ev); !errors.Is(err, obligation.ErrReceiptInvalid) {
+			t.Fatalf("ExpectedIssuer=%q err=%v, want ErrReceiptInvalid", exp, err)
+		}
+	}
+
+	// Contradictory verified receipt on withdraw_absent, retry_same, recover-withdraw, pending, uncertain fails closed and keeps hold!
+	rcpt := testReceipt("rcpt-contra", "receiver-a", 6, obligation.AcceptanceAccepted)
+	wEv := canonicalEvent(obligation.EventWithdrawAbsent, obligation.StatusHeld)
+	wEv.ExpectedIssuer = "receiver-a"
+	wEv.Receipt = rcpt
+	if dec, err := obligation.Evaluate(held, wEv); !errors.Is(err, obligation.ErrInvalidEvent) || dec.State.Held != 6 || dec.ReleaseHoldAmount != 0 {
+		t.Fatalf("withdraw_absent with receipt must reject & keep hold: err=%v dec=%+v", err, dec)
+	}
+
+	recW := obligation.Event{
+		Kind:                 obligation.EventRecover,
+		OperationID:          "op-1",
+		Binding:              testBinding,
+		ExpectedIssuer:       "receiver-a",
+		Lookup:               effect.ProvenAbsent,
+		Replay:               effect.Replay{GateCurrent: false},
+		PermissionWithdrawn:  true,
+		AbsenceProofVerified: true,
+		AbsenceProof:         "proof-1",
+		Receipt:              rcpt,
+	}
+	if dec, err := obligation.Evaluate(held, recW); !errors.Is(err, obligation.ErrInvalidEvent) || dec.State.Held != 6 || dec.ReleaseHoldAmount != 0 {
+		t.Fatalf("recover withdraw_absent with receipt must reject & keep hold: err=%v dec=%+v", err, dec)
+	}
+
+	recRetry := canonicalEvent(obligation.EventRecover, obligation.StatusHeld)
+	recRetry.ExpectedIssuer = "receiver-a"
+	recRetry.Receipt = rcpt
+	if dec, err := obligation.Evaluate(held, recRetry); !errors.Is(err, obligation.ErrInvalidEvent) || dec.State.Held != 6 || dec.State.Attempt != 1 {
+		t.Fatalf("recover retry_same with receipt must reject: err=%v dec=%+v", err, dec)
+	}
+
+	pEv := canonicalEvent(obligation.EventPending, obligation.StatusHeld)
+	pEv.Receipt = rcpt
+	if _, err := obligation.Evaluate(held, pEv); !errors.Is(err, obligation.ErrInvalidEvent) {
+		t.Fatalf("pending with receipt must reject: err=%v", err)
+	}
+
+	uEv := canonicalEvent(obligation.EventUncertain, obligation.StatusHeld)
+	uEv.Receipt = rcpt
+	if _, err := obligation.Evaluate(held, uEv); !errors.Is(err, obligation.ErrInvalidEvent) {
+		t.Fatalf("uncertain with receipt must reject: err=%v", err)
 	}
 }
