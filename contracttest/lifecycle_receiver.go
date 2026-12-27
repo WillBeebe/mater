@@ -111,8 +111,14 @@ func (r *persistedReceiver) dedupState() (bool, uint64, string, error) {
 	if err != nil {
 		return false, 0, "", err
 	}
-	if !existed {
-		return false, 0, "", nil
+	if !existed || d.StoreID == "" {
+		if err := r.saveLocked(d); err != nil {
+			return false, 0, "", err
+		}
+		d, existed, err = r.loadExistingLocked()
+		if err != nil || !existed || d.StoreID == "" {
+			return false, 0, "", errMissingReceiverState
+		}
 	}
 	return d.DedupEnabled, d.DedupEpoch, d.StoreID, nil
 }
@@ -143,7 +149,7 @@ func (r *persistedReceiver) hasApplied(opID, startStoreID string) (bool, error) 
 	if err != nil {
 		return false, err
 	}
-	if startStoreID != "" && (!existed || d.StoreID != startStoreID) {
+	if startStoreID == "" || !existed || d.StoreID != startStoreID {
 		return false, errMissingReceiverState
 	}
 	return d.AppliedOps[opID] > 0, nil
@@ -155,6 +161,9 @@ func (r *persistedReceiver) apply(opID string, forceDup, requireFullIntervalDedu
 	d, existed, err := r.loadExistingLocked()
 	if err != nil {
 		return ReceiverSnapshot{}, err
+	}
+	if !forceDup && (startStoreID == "" || !existed || d.StoreID != startStoreID) {
+		return ReceiverSnapshot{}, errMissingReceiverState
 	}
 	if requireFullIntervalDedup && !forceDup {
 		covered := existed && startCovered && startStoreID != "" &&

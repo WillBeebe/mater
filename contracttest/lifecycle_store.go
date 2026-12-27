@@ -343,6 +343,14 @@ func validateReconciledDisk(d *hostDisk, l *budget.BudgetLedger) error {
 			return fmt.Errorf("%w: latest_slot_op[%s]=%s ignores open duty %s", errStateCorrupt, slotName, opID, openOp)
 		}
 	}
+	for opID, cov := range d.OpDedupStart {
+		if _, ok := d.SlotsByOp[opID]; !ok {
+			return fmt.Errorf("%w: op_dedup_start[%s] references unknown op", errStateCorrupt, opID)
+		}
+		if cov.StoreID == "" {
+			return fmt.Errorf("%w: op_dedup_start[%s] missing pinned receiver store_id", errStateCorrupt, opID)
+		}
+	}
 	for opID, sup := range d.SlotSupport {
 		if _, ok := d.SlotsByOp[opID]; !ok {
 			return fmt.Errorf("%w: slot_support[%s] references unknown op", errStateCorrupt, opID)

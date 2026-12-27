@@ -994,6 +994,118 @@ func runH05(t *testing.T, h LifecycleHarness) {
 			t.Fatalf("H05 lost-receiver ProvenAbsent mutated receiver/hold: rs=%+v budget=%+v", rsPost2, reopened.StateSnapshot().Budget)
 		}
 	})
+
+	// Paired test leg 6: Default first send WITHOUT dedup MUST pin receiver StoreID before I/O so
+	// lost/replaced receiver stores fail closed on RecoverSlot(ProvenAbsent), and replacing at OnBeforeRetryIO
+	// after verified absence check fails closed without touching the replacement store.
+	t.Run("WithoutDedupPinnedReceiverBlocksLostReplacedAndRetrySwap", func(t *testing.T) {
+		for _, mode := range []string{"removed", "replaced"} {
+			t.Run(mode, func(t *testing.T) {
+				cfg := LifecycleConfig{
+					Scope:        TwoReviewScope(mater.Obligation),
+					Dir:          t.TempDir(),
+					ReceiverPath: filepath.Join(t.TempDir(), "recv_h05_nodedup_"+mode+".json"),
+				}
+				host := openFreshHost(t, h, cfg)
+				if err := host.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = host.Stop(ctx) }()
+				authorizeHost(host)
+				_, _ = host.InjectFact(ctx, initialFact(false))
+				_, _ = host.DrivePass(ctx)
+				_, _ = host.InjectFact(ctx, correctedFact("1", 2, false))
+				_, _ = host.DrivePass(ctx)
+				// Default ClaimAndSend WITHOUT dedup (DedupEnabled == false) mutates receiver store once.
+				if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err != nil {
+					t.Fatal(err)
+				}
+				if rsPre, _ := host.ReceiverStats(); rsPre.SendAttempts != 1 || rsPre.ReceiverChanges != 1 {
+					t.Fatalf("H05 non-dedup %s setup mismatch: rs=%+v", mode, rsPre)
+				}
+				host.CrashStop()
+
+				if err := os.Remove(cfg.ReceiverPath); err != nil {
+					t.Fatalf("remove receiver.json: %v", err)
+				}
+				if mode == "replaced" {
+					repRaw, _ := json.Marshal(receiverDisk{
+						StoreID:        "replacement-store-" + mode,
+						AppliedOps:     map[string]int64{},
+						OpDedupCovered: map[string]bool{},
+					})
+					if _, err := durable.ReplaceFile(cfg.ReceiverPath, repRaw, durable.Options{Perm: 0o600}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cfg.TakeoverAfterCrash = true
+				reopened, err := h.ReopenHost(t, cfg)
+				if err != nil {
+					t.Fatalf("H05 non-dedup %s reopen: %v", mode, err)
+				}
+				if err := reopened.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = reopened.Stop(ctx) }()
+				authorizeHost(reopened)
+
+				if _, err := reopened.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-replacement-"+mode, true, reopened.CurrentFence()); !errors.Is(err, errMissingReceiverState) {
+					t.Fatalf("H05 non-dedup %s ProvenAbsent err=%v, want errMissingReceiverState", mode, err)
+				}
+				if mode == "removed" {
+					if _, statErr := os.Stat(cfg.ReceiverPath); !errors.Is(statErr, os.ErrNotExist) {
+						t.Fatalf("H05 non-dedup removed receiver.json was recreated: statErr=%v", statErr)
+					}
+				} else {
+					if rsPost, _ := reopened.ReceiverStats(); rsPost.SendAttempts != 0 || rsPost.ReceiverChanges != 0 {
+						t.Fatalf("H05 non-dedup replaced receiver mutated: rs=%+v", rsPost)
+					}
+				}
+				if reopened.StateSnapshot().Budget.Held != 1 || reopened.StateSnapshot().Slots["review_alpha"].HoldReleased {
+					t.Fatalf("H05 non-dedup %s released/lost hold: snap=%+v", mode, reopened.StateSnapshot())
+				}
+			})
+		}
+
+		t.Run("ReplacementDuringAbsenceRetryOnBeforeRetryIO", func(t *testing.T) {
+			cfg := LifecycleConfig{
+				Scope:        TwoReviewScope(mater.Obligation),
+				Dir:          t.TempDir(),
+				ReceiverPath: filepath.Join(t.TempDir(), "recv_h05_retry_swap.json"),
+			}
+			host := openFreshHost(t, h, cfg)
+			if err := host.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = host.Stop(ctx) }()
+			authorizeHost(host)
+			_, _ = host.InjectFact(ctx, initialFact(false))
+			_, _ = host.DrivePass(ctx)
+			_, _ = host.InjectFact(ctx, correctedFact("1", 2, false))
+			_, _ = host.DrivePass(ctx)
+			host.SetFault(LifecycleFault{SkipReceiverIO: true})
+			if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err != nil {
+				t.Fatal(err)
+			}
+			host.SetFault(LifecycleFault{
+				OnBeforeRetryIO: func() {
+					repRaw, _ := json.Marshal(receiverDisk{
+						StoreID:        "swapped-at-retry-io",
+						AppliedOps:     map[string]int64{},
+						OpDedupCovered: map[string]bool{},
+					})
+					_, _ = durable.ReplaceFile(cfg.ReceiverPath, repRaw, durable.Options{Perm: 0o600})
+				},
+			})
+			dec, err := host.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-preio-absent", true, host.CurrentFence())
+			if !errors.Is(err, errMissingReceiverState) || dec.State.Status != obligation.StatusHeld {
+				t.Fatalf("H05 OnBeforeRetryIO swap expected errMissingReceiverState + StatusHeld, got err=%v dec=%+v", err, dec)
+			}
+			if rsSwap, _ := host.ReceiverStats(); rsSwap.SendAttempts != 0 || rsSwap.ReceiverChanges != 0 || host.StateSnapshot().Budget.Held != 1 {
+				t.Fatalf("H05 OnBeforeRetryIO swap mutated replacement store or dropped hold: rs=%+v budget=%+v", rsSwap, host.StateSnapshot().Budget)
+			}
+		})
+	})
 }
 
 func runH06(t *testing.T, h LifecycleHarness) {
@@ -1463,6 +1575,67 @@ func runH06(t *testing.T, h LifecycleHarness) {
 		}
 		if snapFin := hRetry2.StateSnapshot(); snapFin.Budget.Spent != 1 || snapFin.Budget.Held != 0 {
 			t.Fatalf("late receipt accounting mismatch: %+v", snapFin.Budget)
+		}
+	})
+
+	// 4. Intake preflight validates the full new kernel.Input vector against latest admitted state
+	// without mutating unconsumed backlog or views, so subsequent valid corrections drain cleanly.
+	t.Run("InvalidIntakePreflightRefusesWithoutPoisoningQueue", func(t *testing.T) {
+		hostUnseeded := openFreshHost(t, h, LifecycleConfig{Scope: TwoReviewScope(mater.Obligation)})
+		if err := hostUnseeded.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = hostUnseeded.Stop(ctx) }()
+		// Missing beta seed on initial pass must fail preflight without enqueuing.
+		if resMissing, err := hostUnseeded.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "missing-beta-seed", RequestSource: "alpha",
+			Updates: []FactUpdate{{SourceID: "alpha", Revision: 1, Value: "0"}},
+		}); err == nil || resMissing.Accepted {
+			t.Fatalf("unseeded missing-beta intake accepted: res=%+v err=%v", resMissing, err)
+		}
+		if hostUnseeded.StateSnapshot().UnconsumedCount != 0 {
+			t.Fatalf("missing-beta intake poisoned unconsumed queue: %+v", hostUnseeded.StateSnapshot())
+		}
+		if resInit, err := hostUnseeded.InjectFact(ctx, initialFact(false)); err != nil || !resInit.Accepted {
+			t.Fatalf("valid initial after rejected unseeded intake failed: res=%+v err=%v", resInit, err)
+		}
+		if ok, err := hostUnseeded.DrivePass(ctx); err != nil || !ok {
+			t.Fatalf("valid initial DrivePass failed: ok=%v err=%v", ok, err)
+		}
+		// New request key after T01 with RequestSource=alpha and identical rev1 value 0 must fail preflight
+		// without incrementing UnconsumedCount or invalidating readable views!
+		if resNoChange, err := hostUnseeded.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "new-key-identical-rev1", RequestSource: "alpha",
+			Updates: []FactUpdate{{SourceID: "alpha", Revision: 1, Value: "0"}},
+		}); err == nil || resNoChange.Accepted {
+			t.Fatalf("unchanged rev1 new-key intake accepted: res=%+v err=%v", resNoChange, err)
+		}
+		// RequestSource outside Changed must fail preflight.
+		if resReqOut, err := hostUnseeded.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "req-src-outside-changed", RequestSource: "alpha",
+			Updates: []FactUpdate{{SourceID: "beta", Revision: 2, Value: "0"}},
+		}); err == nil || resReqOut.Accepted {
+			t.Fatalf("request source outside changed intake accepted: res=%+v err=%v", resReqOut, err)
+		}
+		// Invalid fixture bytes ("2") must fail preflight.
+		if resBadBytes, err := hostUnseeded.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "invalid-fixture-bytes", RequestSource: "alpha",
+			Updates: []FactUpdate{{SourceID: "alpha", Revision: 2, Value: "2"}},
+		}); err == nil || resBadBytes.Accepted {
+			t.Fatalf("invalid count_v1 byte intake accepted: res=%+v err=%v", resBadBytes, err)
+		}
+		if snap := hostUnseeded.StateSnapshot(); snap.UnconsumedCount != 0 || snap.DecisionCount != 1 || !hostUnseeded.InspectView("alpha_check").Current || !hostUnseeded.InspectView("beta_check").Current {
+			t.Fatalf("rejected preflight intakes mutated queue/views: snap=%+v alpha=%v beta=%v", snap, hostUnseeded.InspectView("alpha_check").Current, hostUnseeded.InspectView("beta_check").Current)
+		}
+		// Queue drains cleanly on next valid correction!
+		if resCorr, err := hostUnseeded.InjectFact(ctx, correctedFact("1", 2, false)); err != nil || !resCorr.Accepted {
+			t.Fatalf("valid correction after rejected preflight intakes failed: res=%+v err=%v", resCorr, err)
+		}
+		if ok, err := hostUnseeded.DrivePass(ctx); err != nil || !ok {
+			t.Fatalf("valid correction DrivePass blocked after rejected preflights: ok=%v err=%v", ok, err)
+		}
+		if sl := hostUnseeded.StateSnapshot().Slots["review_alpha"]; sl.Status != obligation.StatusPlanned || hostUnseeded.StateSnapshot().DecisionCount != 2 {
+			t.Fatalf("valid correction post-preflight state mismatch: slot=%+v decs=%d", sl, hostUnseeded.StateSnapshot().DecisionCount)
 		}
 	})
 }

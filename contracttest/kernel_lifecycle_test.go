@@ -646,6 +646,21 @@ func TestKernelSubprocessCrashDurability(t *testing.T) {
 					rs.ReceiverChanges != 0 || rs.SendAttempts != 0 || snap.Budget.Held != 1 || snap.Budget.Spent != 0 {
 					t.Fatalf("%s post-crash state unexpected: slot=%+v wantOp=%s rs=%+v budget=%+v", phase, sl, wantOpID, rs, snap.Budget)
 				}
+				// Explicitly distinguish initialized empty receiver store (store_id pinned before I/O, 0 mutations)
+				// from a missing receiver store.
+				recvRaw, rerr := os.ReadFile(recvPath)
+				if rerr != nil {
+					t.Fatalf("%s expected initialized pre-IO receiver.json at %s: %v", phase, recvPath, rerr)
+				}
+				var rxPre struct {
+					StoreID         string           `json:"store_id"`
+					SendAttempts    int64            `json:"send_attempts"`
+					ReceiverChanges int64            `json:"receiver_changes"`
+					AppliedOps      map[string]int64 `json:"applied_ops"`
+				}
+				if jerr := json.Unmarshal(recvRaw, &rxPre); jerr != nil || rxPre.StoreID == "" || rxPre.SendAttempts != 0 || rxPre.ReceiverChanges != 0 || len(rxPre.AppliedOps) != 0 {
+					t.Fatalf("%s initialized pre-IO receiver.json mismatch: raw=%s err=%v", phase, string(recvRaw), jerr)
+				}
 				if err := reopened.Start(ctx); err != nil {
 					t.Fatal(err)
 				}

@@ -151,7 +151,7 @@ func (h *refLifecycleHost) executeReceiverSend(opID string, attemptFence mater.F
 	// gate/fence changes, dedup coverage loss, or InjectReceipt cannot race past
 	// authorization or emit a second mutation.
 	_, err := h.receiver.apply(opID, false, requireFullIntervalDedup, cov.Covered, cov.Epoch, cov.StoreID)
-	if errors.Is(err, errDedupCoverageLost) {
+	if errors.Is(err, errDedupCoverageLost) || errors.Is(err, errMissingReceiverState) {
 		// Revert slot from sending to held with conflict fence while preserving
 		// the original hold and zero extra receiver attempts/mutations.
 		if heldDec, herr := obligation.Evaluate(st, obligation.Event{
@@ -421,7 +421,7 @@ func (h *refLifecycleHost) RecoverSlot(_ context.Context, slotName string, looku
 			return dec, errHostStopped
 		}
 		if aerr := h.executeReceiverSend(opID, fence, dupBug, retry && !h.cfg.ShadowOnly, requireDedup); aerr != nil {
-			if errors.Is(aerr, errDedupCoverageLost) {
+			if errors.Is(aerr, errDedupCoverageLost) || errors.Is(aerr, errMissingReceiverState) {
 				h.mu.Lock()
 				if cur, exists := h.disk.SlotsByOp[opID]; exists {
 					dec.State = cur.Clone()

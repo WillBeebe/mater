@@ -513,6 +513,16 @@ func (h *refLifecycleHost) InjectFact(_ context.Context, in FactInput) (IntakeRe
 			}
 		}
 	}
+	if _, _, perr := h.prepareFromBaseLocked(h.disk.Sources, in, binding.Digest(), false); perr != nil {
+		h.mu.Unlock()
+		verdict := mater.ReplayNew
+		rej := "invalid_input"
+		if errors.Is(perr, kernel.ErrSourceConflict) {
+			verdict = mater.ReplayConflict
+			rej = "source_conflict"
+		}
+		return IntakeResult{Verdict: verdict, Accepted: false, Rejected: rej}, perr
+	}
 
 	staged, err := cloneHostDisk(h.disk)
 	if err != nil {
@@ -635,6 +645,45 @@ func buildSourceEntries(m map[string]storedSource) []kernel.SourceEntry {
 	return out
 }
 
+func (h *refLifecycleHost) prepareFromBaseLocked(baseSources map[string]storedSource, in FactInput, bindingDigest string, simulateCleanBranch bool) (kernel.Input, kernel.Prepared, error) {
+	curSources := maps.Clone(baseSources)
+	if curSources == nil {
+		curSources = make(map[string]storedSource, len(in.Updates))
+	}
+	changed := make([]string, 0, len(in.Updates)+1)
+	for _, u := range in.Updates {
+		curSources[u.SourceID] = storedSource{Revision: u.Revision, Value: u.Value, Status: u.Status}
+		changed = append(changed, u.SourceID)
+	}
+	if simulateCleanBranch && !slices.Contains(changed, "beta") {
+		if b, ok := curSources["beta"]; ok {
+			b.Revision++
+			curSources["beta"] = b
+			changed = append(changed, "beta")
+		}
+	}
+	var prior []kernel.SourceEntry
+	if len(baseSources) > 0 {
+		prior = buildSourceEntries(baseSources)
+	}
+	kIn := kernel.Input{
+		Trigger:              in.RequestID,
+		TriggerBindingDigest: bindingDigest,
+		Sources:              buildSourceEntries(curSources),
+		PriorSources:         prior,
+		Changed:              changed,
+	}
+	if h.cfg.Scope.Kind == mater.Obligation {
+		if in.FollowUp {
+			kIn.FollowUp = true
+		} else {
+			kIn.RequestSource = in.RequestSource
+		}
+	}
+	prep, err := h.prog.Prepare(kIn)
+	return kIn, prep, err
+}
+
 func (h *refLifecycleHost) Next(_ context.Context, owner mater.Owner, _ mater.Limits) (mater.Snapshot[kernel.Prepared], bool, error) {
 	var zero mater.Snapshot[kernel.Prepared]
 	h.mu.Lock()
@@ -647,38 +696,7 @@ func (h *refLifecycleHost) Next(_ context.Context, owner mater.Owner, _ mater.Li
 		return zero, false, nil
 	}
 	req := h.disk.Requests[h.disk.Unconsumed[0]]
-	curSources := maps.Clone(h.disk.CommittedSources)
-	changed := make([]string, 0, len(req.Input.Updates)+1)
-	for _, u := range req.Input.Updates {
-		curSources[u.SourceID] = storedSource{Revision: u.Revision, Value: u.Value, Status: u.Status}
-		changed = append(changed, u.SourceID)
-	}
-	if h.fault.RecomputeCleanBranch && !slices.Contains(changed, "beta") {
-		if b, ok := curSources["beta"]; ok {
-			b.Revision++
-			curSources["beta"] = b
-			changed = append(changed, "beta")
-		}
-	}
-	var prior []kernel.SourceEntry
-	if len(h.disk.CommittedSources) > 0 {
-		prior = buildSourceEntries(h.disk.CommittedSources)
-	}
-	kIn := kernel.Input{
-		Trigger:              req.Input.RequestID,
-		TriggerBindingDigest: req.BindingDigest,
-		Sources:              buildSourceEntries(curSources),
-		PriorSources:         prior,
-		Changed:              changed,
-	}
-	if h.cfg.Scope.Kind == mater.Obligation {
-		if req.Input.FollowUp {
-			kIn.FollowUp = true
-		} else {
-			kIn.RequestSource = req.Input.RequestSource
-		}
-	}
-	prep, err := h.prog.Prepare(kIn)
+	kIn, prep, err := h.prepareFromBaseLocked(h.disk.CommittedSources, req.Input, req.BindingDigest, h.fault.RecomputeCleanBranch)
 	if err != nil {
 		return zero, false, err
 	}
@@ -692,7 +710,7 @@ func (h *refLifecycleHost) Next(_ context.Context, owner mater.Owner, _ mater.Li
 			Version:  prep.Version(),
 			Step:     req.Seq,
 		},
-		Items: len(req.Input.Updates),
+		Items: len(kIn.Sources) + len(kIn.PriorSources),
 		Bytes: prep.ByteSize(),
 		Input: prep,
 	}, true, nil
