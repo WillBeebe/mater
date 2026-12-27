@@ -1000,6 +1000,69 @@ func TestP17ProposalImmutabilityAndConcurrency(t *testing.T) {
 			t.Fatalf("worker %d trace/version diverged", i)
 		}
 	}
+
+	// Concurrent Decide calls with distinct isolated Prepared inputs on one shared *Program
+	// produce their own exact version, trace, and slots with zero cross-contamination.
+	combos := []struct {
+		name      string
+		alpha     string
+		beta      string
+		wantSlots []string
+	}{
+		{"a0_b0", "0", "0", nil},
+		{"a1_b0", "1", "0", []string{"review_alpha"}},
+		{"a0_b1", "0", "1", []string{"review_beta"}},
+		{"a1_b1", "1", "1", []string{"review_alpha", "review_beta"}},
+	}
+	preps := make([]kernel.Prepared, len(combos))
+	expected := make([]kernel.Proposal, len(combos))
+	for i, c := range combos {
+		p, err := prog.Prepare(kernel.Input{
+			Trigger:              "iso-" + c.name,
+			TriggerBindingDigest: "bind-iso-" + c.name,
+			RequestSource:        "alpha",
+			Sources: []kernel.SourceEntry{
+				validSource("alpha", 1, "lin-a", []byte(c.alpha)),
+				validSource("beta", 1, "lin-b", []byte(c.beta)),
+			},
+			Changed: []string{"alpha", "beta"},
+		})
+		if err != nil {
+			t.Fatalf("Prepare(%s): %v", c.name, err)
+		}
+		preps[i] = p
+		prop, err := prog.Decide(p)
+		if err != nil {
+			t.Fatalf("Decide baseline(%s): %v", c.name, err)
+		}
+		expected[i] = prop
+	}
+
+	var isoWG sync.WaitGroup
+	for i := range workers {
+		idx := i % len(combos)
+		isoWG.Add(1)
+		go func(worker, idx int) {
+			defer isoWG.Done()
+			got, err := prog.Decide(preps[idx])
+			if err != nil {
+				t.Errorf("isolated worker %d (%s) Decide: %v", worker, combos[idx].name, err)
+				return
+			}
+			if got.Version() != expected[idx].Version() || !reflect.DeepEqual(got.Trace(), expected[idx].Trace()) {
+				t.Errorf("isolated worker %d (%s) trace/version cross-contaminated", worker, combos[idx].name)
+				return
+			}
+			var gotSlots []string
+			for _, s := range got.Slots() {
+				gotSlots = append(gotSlots, s.Name)
+			}
+			if !slices.Equal(gotSlots, combos[idx].wantSlots) {
+				t.Errorf("isolated worker %d (%s) slots=%v, want %v", worker, combos[idx].name, gotSlots, combos[idx].wantSlots)
+			}
+		}(i, idx)
+	}
+	isoWG.Wait()
 }
 
 type fakeClock struct {
@@ -1360,5 +1423,46 @@ func TestP16RunnerIntegrationWithMaterNewWithReducer(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	})
+
+	// (f) Last-node slot payload exhausts MaxTransientBytes across two decisions:
+	// first branch succeeds (3 bytes + 1-byte slot = 4 bytes), second branch emits
+	// 3 bytes + 1-byte slot on the last node exceeding MaxTransientBytes (7),
+	// discarding the entire candidate with zero views, decisions, or slots published.
+	t.Run("last_node_slot_payload_exhausts_transient_limit", func(t *testing.T) {
+		twoPlan := loadTwoReviewPlan(t)
+		tightSpec := testProfileSpec(mater.Obligation)
+		tightSpec.PassLimits.MaxPayloadBytes = 4
+		tightSpec.PassLimits.MaxTransientBytes = 7 // alpha(1+1+1+slot1=4) + beta(1+1+1=3) = 7, beta slot (+1) = 8 > 7!
+		tightProf, err := kernel.NewProfile(tightSpec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tightProg, err := kernel.Bind(twoPlan, tightProf, twoReviewBindings())
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := &runnerTestHost{
+			prog: tightProg,
+			inbox: []kernel.Input{{
+				Trigger:              "both-slot-overflow",
+				TriggerBindingDigest: "bind-both-slot-overflow",
+				RequestSource:        "alpha",
+				Sources: []kernel.SourceEntry{
+					validSource("alpha", 1, "lin-alpha", []byte("1")),
+					validSource("beta", 1, "lin-beta", []byte("1")),
+				},
+				Changed: []string{"alpha", "beta"},
+			}},
+		}
+		ada, err := mater.NewWithReducer[kernel.Prepared, kernel.Proposal](scope, h, tightProg, limits, mater.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = ada.Run(t.Context())
+		assertKernelError(t, err, kernel.ErrProposal, kernel.CodeTransientLimit)
+		if h.attempts != 0 || len(h.published) != 0 || h.cursor != 0 || h.active {
+			t.Fatalf("last-node slot overflow leaked partial state: attempts=%d published=%d cursor=%d active=%v", h.attempts, len(h.published), h.cursor, h.active)
+		}
 	})
 }
