@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/WillBeebe/mater"
 	"github.com/WillBeebe/mater/budget"
@@ -71,10 +72,11 @@ func (h *refLifecycleHost) hasOpenOtherDutyLocked(slotName, opID string) bool {
 }
 
 // executeReceiverSend serializes actual receiver mutation with crash/takeover,
-// live gate/fence checks, and terminal receipt transitions, failing closed on any
-// lost authority or terminal slot except when the explicit negative-control
-// duplicate-send fault is active.
-func (h *refLifecycleHost) executeReceiverSend(opID string, attemptFence mater.Fence, forceDup, authorized bool) error {
+// live gate/fence checks, uninterrupted full-interval dedup coverage, and terminal
+// receipt transitions, failing closed on any lost authority, broken dedup interval,
+// or terminal slot except when the explicit negative-control duplicate-send fault
+// is active.
+func (h *refLifecycleHost) executeReceiverSend(opID string, attemptFence mater.Fence, forceDup, authorized, requireFullIntervalDedup bool) error {
 	h.mu.Lock()
 	if h.crashed || h.released {
 		h.mu.Unlock()
@@ -90,6 +92,7 @@ func (h *refLifecycleHost) executeReceiverSend(opID string, attemptFence mater.F
 	dupAllowed := forceDup && h.fault.DuplicateSendOnRetry
 	fenceOK := h.gate.FenceValid && mater.ValidateFence(h.liveFenceLocked(), attemptFence) == nil
 	gateCurrent := fenceOK && h.gate.LiveGatesValid && !h.gate.Revoked
+	cov := h.disk.OpDedupStart[opID]
 
 	actuallyAuthorized := authorized &&
 		gateCurrent &&
@@ -114,7 +117,7 @@ func (h *refLifecycleHost) executeReceiverSend(opID string, attemptFence mater.F
 					h.disk = staged
 				}
 			}
-			_, err := h.receiver.apply(opID, forceDup)
+			_, err := h.receiver.apply(opID, forceDup, false, cov.Covered, cov.Epoch)
 			h.store.mu.Unlock()
 			h.mu.Unlock()
 			return err
@@ -140,8 +143,27 @@ func (h *refLifecycleHost) executeReceiverSend(opID string, attemptFence mater.F
 	}
 
 	// Hold h.mu and h.store.mu across leaf receiver.apply so CrashStop/takeover,
-	// gate/fence changes, or InjectReceipt cannot race past authorization.
-	_, err := h.receiver.apply(opID, false)
+	// gate/fence changes, dedup coverage loss, or InjectReceipt cannot race past
+	// authorization or emit a second mutation.
+	_, err := h.receiver.apply(opID, false, requireFullIntervalDedup, cov.Covered, cov.Epoch)
+	if errors.Is(err, errDedupCoverageLost) {
+		// Revert slot from sending to held with conflict fence while preserving
+		// the original hold and zero extra receiver attempts/mutations.
+		if heldDec, herr := obligation.Evaluate(st, obligation.Event{
+			Kind:        obligation.EventUncertain,
+			OperationID: st.OperationID,
+			Binding:     st.Binding,
+		}); herr == nil {
+			if staged, serr := cloneHostDisk(h.disk); serr == nil {
+				staged.WriteGen++
+				staged.SlotsByOp[opID] = heldDec.State.Clone()
+				staged.Budget = h.ledger.Snapshot()
+				if validateReconciledDisk(&staged, h.ledger) == nil && h.writeDiskFileLocked(staged) == nil {
+					h.disk = staged
+				}
+			}
+		}
+	}
 	h.store.mu.Unlock()
 	h.mu.Unlock()
 	return err
@@ -217,8 +239,14 @@ func (h *refLifecycleHost) ClaimAndSend(_ context.Context, slotName string, hold
 		h.mu.Unlock()
 		return obligation.Decision{}, rerr
 	}
+	dedupOn, dedupEpoch, derr := h.receiver.dedupState()
+	if derr != nil {
+		h.mu.Unlock()
+		return obligation.Decision{}, derr
+	}
+	staged.OpDedupStart[opID] = opDedupCoverage{Covered: dedupOn, Epoch: dedupEpoch}
 	staged.SlotsByOp[opID] = dec.State.Clone()
-	// Persist reservation + sending mark together BEFORE receiver I/O (T05).
+	// Persist reservation + sending mark + initial dedup coverage epoch together BEFORE receiver I/O (T05).
 	if perr := h.commitStagedLocked(staged, stagedLedger); perr != nil {
 		h.mu.Unlock()
 		return obligation.Decision{}, perr
@@ -247,7 +275,7 @@ func (h *refLifecycleHost) ClaimAndSend(_ context.Context, slotName string, hold
 	if h.isCrashed() {
 		return dec, errHostStopped
 	}
-	if aerr := h.executeReceiverSend(opID, fence, false, true); aerr != nil {
+	if aerr := h.executeReceiverSend(opID, fence, false, true, false); aerr != nil {
 		return dec, aerr
 	}
 	if onAfterSend != nil {
@@ -268,10 +296,6 @@ func (h *refLifecycleHost) RecoverSlot(_ context.Context, slotName string, looku
 			return obligation.Decision{}, errShadowNoSend
 		}
 	}
-	dedup, err := h.receiver.dedupEnabled()
-	if err != nil {
-		return obligation.Decision{}, err
-	}
 	h.mu.Lock()
 	if h.crashed || h.released {
 		h.mu.Unlock()
@@ -290,6 +314,13 @@ func (h *refLifecycleHost) RecoverSlot(_ context.Context, slotName string, looku
 		h.mu.Unlock()
 		return obligation.Decision{State: st.Clone(), Outcome: obligation.OutcomeRejected}, errSendInFlight
 	}
+	cov := h.disk.OpDedupStart[opID]
+	dedup, err := h.receiver.isFullIntervalDedupCovered(st.OperationID, cov.Covered, cov.Epoch)
+	if err != nil {
+		h.mu.Unlock()
+		return obligation.Decision{}, err
+	}
+	effectiveLookup := lookup
 	if lookup == effect.ProvenAbsent {
 		applied, herr := h.receiver.hasApplied(st.OperationID)
 		if herr != nil {
@@ -300,6 +331,15 @@ func (h *refLifecycleHost) RecoverSlot(_ context.Context, slotName string, looku
 			h.mu.Unlock()
 			return obligation.Decision{State: st.Clone(), Outcome: obligation.OutcomeRejected}, errAbsenceFalse
 		}
+		// Host-boundary classification: ProvenAbsent requires verified nonempty
+		// evidence excluding delayed execution. Without it, non-revoked recovery
+		// downgrades to Uncertain without dedup (Hold); revoked withdrawal fails closed.
+		if !absenceVerified || strings.TrimSpace(absenceProof) == "" {
+			if !h.gate.Revoked {
+				effectiveLookup = effect.Uncertain
+				dedup = false
+			}
+		}
 	}
 	fenceOK := h.gate.FenceValid && mater.ValidateFence(h.liveFenceLocked(), fence) == nil
 	gateCurrent := fenceOK && h.gate.LiveGatesValid && !h.gate.Revoked
@@ -307,7 +347,7 @@ func (h *refLifecycleHost) RecoverSlot(_ context.Context, slotName string, looku
 		Kind:                 obligation.EventRecover,
 		OperationID:          st.OperationID,
 		Binding:              st.Binding,
-		Lookup:               lookup,
+		Lookup:               effectiveLookup,
 		Replay:               effect.Replay{GateCurrent: gateCurrent, DurableDeduplication: dedup},
 		FenceValid:           fenceOK,
 		LiveGatesValid:       h.gate.LiveGatesValid,
@@ -321,6 +361,7 @@ func (h *refLifecycleHost) RecoverSlot(_ context.Context, slotName string, looku
 		return dec, err
 	}
 	retry := dec.Disposition == effect.RetrySame && dec.State.Status == obligation.StatusSending
+	requireDedup := retry && effectiveLookup == effect.Uncertain
 	if retry && (!h.running || h.stopping || h.crashed || !h.disk.Active) {
 		h.mu.Unlock()
 		return obligation.Decision{State: st.Clone(), Outcome: obligation.OutcomeRejected}, errHostStopped
@@ -362,7 +403,14 @@ func (h *refLifecycleHost) RecoverSlot(_ context.Context, slotName string, looku
 		if !dupBug && h.isCrashed() {
 			return dec, errHostStopped
 		}
-		if aerr := h.executeReceiverSend(opID, fence, dupBug, retry && !h.cfg.ShadowOnly); aerr != nil {
+		if aerr := h.executeReceiverSend(opID, fence, dupBug, retry && !h.cfg.ShadowOnly, requireDedup); aerr != nil {
+			if errors.Is(aerr, errDedupCoverageLost) {
+				h.mu.Lock()
+				if cur, exists := h.disk.SlotsByOp[opID]; exists {
+					dec.State = cur.Clone()
+				}
+				h.mu.Unlock()
+			}
 			return dec, aerr
 		}
 	}

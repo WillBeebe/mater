@@ -13,9 +13,11 @@ import (
 
 type receiverDisk struct {
 	DedupEnabled    bool             `json:"dedup_enabled"`
+	DedupEpoch      uint64           `json:"dedup_epoch"`
 	SendAttempts    int64            `json:"send_attempts"`
 	ReceiverChanges int64            `json:"receiver_changes"`
 	AppliedOps      map[string]int64 `json:"applied_ops"`
+	OpDedupCovered  map[string]bool  `json:"op_dedup_covered,omitempty"`
 }
 
 // persistedReceiver is a separate synthetic receiver store surviving sender restarts.
@@ -25,7 +27,10 @@ type persistedReceiver struct {
 }
 
 func (r *persistedReceiver) loadLocked() (receiverDisk, error) {
-	d := receiverDisk{AppliedOps: make(map[string]int64)}
+	d := receiverDisk{
+		AppliedOps:     make(map[string]int64),
+		OpDedupCovered: make(map[string]bool),
+	}
 	raw, err := os.ReadFile(r.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return d, nil
@@ -38,6 +43,9 @@ func (r *persistedReceiver) loadLocked() (receiverDisk, error) {
 	}
 	if d.AppliedOps == nil {
 		d.AppliedOps = make(map[string]int64)
+	}
+	if d.OpDedupCovered == nil {
+		d.OpDedupCovered = make(map[string]bool)
 	}
 	return d, nil
 }
@@ -61,15 +69,47 @@ func (r *persistedReceiver) setDedup(enabled bool) error {
 	if err != nil {
 		return err
 	}
+	if d.DedupEnabled == enabled {
+		return nil
+	}
 	d.DedupEnabled = enabled
+	d.DedupEpoch++
+	if !enabled {
+		// Disabling dedup permanently breaks full-interval coverage for all existing ops.
+		for id := range d.OpDedupCovered {
+			d.OpDedupCovered[id] = false
+		}
+		for id := range d.AppliedOps {
+			d.OpDedupCovered[id] = false
+		}
+	}
 	return r.saveLocked(d)
 }
 
-func (r *persistedReceiver) dedupEnabled() (bool, error) {
+func (r *persistedReceiver) dedupState() (bool, uint64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d, err := r.loadLocked()
-	return d.DedupEnabled, err
+	return d.DedupEnabled, d.DedupEpoch, err
+}
+
+func (r *persistedReceiver) isFullIntervalDedupCovered(opID string, startCovered bool, startEpoch uint64) (bool, error) {
+	if !startCovered {
+		return false, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	d, err := r.loadLocked()
+	if err != nil {
+		return false, err
+	}
+	if !d.DedupEnabled || d.DedupEpoch != startEpoch {
+		return false, nil
+	}
+	if d.AppliedOps[opID] > 0 && !d.OpDedupCovered[opID] {
+		return false, nil
+	}
+	return true, nil
 }
 
 func (r *persistedReceiver) hasApplied(opID string) (bool, error) {
@@ -82,15 +122,25 @@ func (r *persistedReceiver) hasApplied(opID string) (bool, error) {
 	return d.AppliedOps[opID] > 0, nil
 }
 
-func (r *persistedReceiver) apply(opID string, forceDup bool) (ReceiverSnapshot, error) {
+func (r *persistedReceiver) apply(opID string, forceDup, requireFullIntervalDedup, startCovered bool, startEpoch uint64) (ReceiverSnapshot, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d, err := r.loadLocked()
 	if err != nil {
 		return ReceiverSnapshot{}, err
 	}
+	if requireFullIntervalDedup && !forceDup {
+		covered := startCovered && d.DedupEnabled && d.DedupEpoch == startEpoch && (d.AppliedOps[opID] == 0 || d.OpDedupCovered[opID])
+		if !covered {
+			return ReceiverSnapshot{}, errDedupCoverageLost
+		}
+	}
 	d.SendAttempts++
-	if _, seen := d.AppliedOps[opID]; !seen || !d.DedupEnabled || forceDup {
+	if _, seen := d.AppliedOps[opID]; !seen {
+		d.OpDedupCovered[opID] = startCovered && d.DedupEnabled && d.DedupEpoch == startEpoch
+		d.AppliedOps[opID]++
+		d.ReceiverChanges++
+	} else if !d.DedupEnabled || !d.OpDedupCovered[opID] || forceDup {
 		d.AppliedOps[opID]++
 		d.ReceiverChanges++
 	}

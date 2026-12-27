@@ -165,7 +165,7 @@ func runSenderlessShadow(t *testing.T, h LifecycleHarness) {
 	if _, err := shadow.ClaimAndSend(ctx, "review_alpha", 1, fence); err == nil {
 		t.Fatal("ModeShadow: ClaimAndSend succeeded (must refuse side effects)")
 	}
-	if _, err := shadow.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, fence); err == nil {
+	if _, err := shadow.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-shadow-absent", true, fence); err == nil {
 		t.Fatal("ModeShadow: RecoverSlot retry succeeded (must refuse side effects)")
 	}
 	rs, err := shadow.ReceiverStats()
@@ -539,7 +539,7 @@ func runT01ToT08(t *testing.T, h LifecycleHarness) {
 		if _, err := shadow.ClaimAndSend(ctx, "review_alpha", 1, shadow.CurrentFence()); err == nil {
 			t.Fatal("T08 shadow host permitted send")
 		}
-		if _, err := shadow.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, shadow.CurrentFence()); err == nil {
+		if _, err := shadow.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-t08-shadow-absent", true, shadow.CurrentFence()); err == nil {
 			t.Fatal("T08 shadow host permitted retry")
 		}
 		srs, _ := shadow.ReceiverStats()

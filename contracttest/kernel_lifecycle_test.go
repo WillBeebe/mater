@@ -651,11 +651,14 @@ func TestKernelSubprocessCrashDurability(t *testing.T) {
 				}
 				defer func() { _ = reopened.Stop(ctx) }()
 				reopened.SetGate(contracttest.GateState{FenceValid: true, LiveGatesValid: true})
-				// Missing -> hold; verified ProvenAbsent -> retry same ID -> SINGLE receiver change (1).
+				// Missing -> hold; empty/unverified ProvenAbsent -> hold; verified nonempty ProvenAbsent -> retry same ID -> SINGLE receiver change (1).
 				if dec, err := reopened.RecoverSlot(ctx, "review_alpha", effect.Lookup("missing"), "", false, reopened.CurrentFence()); err != nil || dec.State.Status != obligation.StatusHeld {
 					t.Fatalf("%s missing->hold failed: err=%v dec=%+v", phase, err, dec)
 				}
-				if dec, err := reopened.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, reopened.CurrentFence()); err != nil || dec.State.Status != obligation.StatusSending || dec.State.OperationID != wantOpID {
+				if decUnv, err := reopened.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, reopened.CurrentFence()); err != nil || decUnv.State.Status != obligation.StatusHeld || decUnv.State.Attempt != 1 {
+					t.Fatalf("%s unverified proven_absent must stay held: err=%v dec=%+v", phase, err, decUnv)
+				}
+				if dec, err := reopened.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-crash-preio-absent", true, reopened.CurrentFence()); err != nil || dec.State.Status != obligation.StatusSending || dec.State.OperationID != wantOpID {
 					t.Fatalf("%s proven_absent retry failed: err=%v dec=%+v", phase, err, dec)
 				}
 				afterRS, _ := reopened.ReceiverStats()

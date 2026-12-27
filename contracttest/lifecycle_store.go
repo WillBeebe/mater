@@ -41,6 +41,7 @@ var (
 	errStateCorrupt      = errors.New("contracttest: persisted slot/budget invariant mismatch")
 	errAbsenceFalse      = errors.New("contracttest: receiver records operation as already applied")
 	errSendInFlight      = errors.New("contracttest: send attempt currently in flight")
+	errDedupCoverageLost = errors.New("contracttest: full-interval durable receiver deduplication coverage broken")
 )
 
 type storeEntry struct {
@@ -97,6 +98,11 @@ type persistedCounters struct {
 	CrossScopeReads   *int64 `json:"cross_scope_reads"`
 }
 
+type opDedupCoverage struct {
+	Covered bool   `json:"covered"`
+	Epoch   uint64 `json:"epoch"`
+}
+
 type hostDisk struct {
 	Scope            mater.Scope                 `json:"scope"`
 	HostVersion      string                      `json:"host_version"`
@@ -122,6 +128,7 @@ type hostDisk struct {
 	SlotsByOp        map[string]obligation.State `json:"slots_by_op"`
 	LatestSlotOp     map[string]string           `json:"latest_slot_op"`
 	TerminalOps      map[string]int64            `json:"terminal_ops"`
+	OpDedupStart     map[string]opDedupCoverage  `json:"op_dedup_start,omitempty"`
 	Budget           budget.BudgetLedgerSnapshot `json:"budget"`
 	CommittedTrace   []TraceRecord               `json:"committed_trace"`
 	AttemptedTrace   []TraceRecord               `json:"attempted_trace"`
@@ -165,6 +172,9 @@ func ensureDiskMaps(d *hostDisk) {
 	}
 	if d.TerminalOps == nil {
 		d.TerminalOps = make(map[string]int64)
+	}
+	if d.OpDedupStart == nil {
+		d.OpDedupStart = make(map[string]opDedupCoverage)
 	}
 }
 

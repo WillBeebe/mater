@@ -208,7 +208,7 @@ func runH03(t *testing.T, h LifecycleHarness) {
 	if err := retryHost.BumpFence(0, 0, 1); err != nil {
 		t.Fatal(err)
 	}
-	decStale, err := retryHost.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, staleF)
+	decStale, err := retryHost.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-h03-absent", true, staleF)
 	if err != nil || decStale.State.Status != obligation.StatusHeld || decStale.State.Attempt != 1 {
 		t.Fatalf("H03 stale retry must hold without retrying: err=%v dec=%+v", err, decStale)
 	}
@@ -283,8 +283,9 @@ func runH04(t *testing.T, h LifecycleHarness) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	// Case A: mark sending + hold persisted, crash BEFORE receiver I/O -> 0 changes;
-	// ordinary missing/timeout and Ada-style exhausted-evidence Uncertain all hold (0 sends);
-	// Nectere-style authoritative ProvenAbsent excluding delayed execution -> same-ID/hold/binding retry -> 1 change.
+	// ordinary missing/timeout, Ada-style exhausted-evidence Uncertain, AND unverified/empty
+	// ProvenAbsent proofs all hold (0 sends); only verified nonempty exclusion proof allows
+	// Nectere-style ProvenAbsent same-ID/hold/binding retry -> 1 change.
 	hostA := setupPlannedAlphaHost(t, h, ctx, false)
 	defer func() { _ = hostA.Stop(ctx) }()
 	hostA.SetFault(LifecycleFault{SkipReceiverIO: true})
@@ -298,14 +299,35 @@ func runH04(t *testing.T, h LifecycleHarness) {
 	}
 	for _, nonProof := range []effect.Lookup{effect.Lookup("missing"), effect.Lookup("timeout"), effect.Uncertain} {
 		dec, err := hostA.RecoverSlot(ctx, "review_alpha", nonProof, "", false, hostA.CurrentFence())
-		if err != nil || dec.State.Status != obligation.StatusHeld || dec.State.OperationID != origOp || dec.State.Held != origSlotA.Held || !dec.State.Binding.Equal(origSlotA.Binding) {
+		if err != nil || dec.State.Status != obligation.StatusHeld || dec.State.Attempt != 1 || dec.State.OperationID != origOp || dec.State.Held != origSlotA.Held || !dec.State.Binding.Equal(origSlotA.Binding) {
 			t.Fatalf("H04-A lookup %q must hold with same ID/hold/binding: err=%v dec=%+v", nonProof, err, dec)
 		}
 		if rsMid, _ := hostA.ReceiverStats(); rsMid.SendAttempts != 0 || rsMid.ReceiverChanges != 0 {
 			t.Fatalf("H04-A lookup %q caused unexpected send: %+v", nonProof, rsMid)
 		}
 	}
-	dec2, err := hostA.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, hostA.CurrentFence())
+	// Empty or unverified ProvenAbsent exclusion evidence MUST stay Held (0 sends, 0 changes).
+	for _, badProof := range []struct {
+		name     string
+		proof    string
+		verified bool
+	}{
+		{"empty_unverified", "", false},
+		{"empty_claimed_verified", "", true},
+		{"whitespace_claimed_verified", "   ", true},
+		{"nonempty_unverified", "unverified-exclusion-proof", false},
+	} {
+		decBad, err := hostA.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, badProof.proof, badProof.verified, hostA.CurrentFence())
+		if err != nil || decBad.State.Status != obligation.StatusHeld || decBad.State.Attempt != 1 ||
+			decBad.State.OperationID != origOp || decBad.State.Held != origSlotA.Held || !decBad.State.Binding.Equal(origSlotA.Binding) {
+			t.Fatalf("H04-A bad exclusion proof (%s) must remain Held: err=%v dec=%+v", badProof.name, err, decBad)
+		}
+		if rsBad, _ := hostA.ReceiverStats(); rsBad.SendAttempts != 0 || rsBad.ReceiverChanges != 0 {
+			t.Fatalf("H04-A bad exclusion proof (%s) triggered send: %+v", badProof.name, rsBad)
+		}
+	}
+	// Positive verified nonempty exclusion evidence permits same-ID retry -> 1 send, 1 receiver change.
+	dec2, err := hostA.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-h04a-absent-excl-delayed", true, hostA.CurrentFence())
 	if err != nil || dec2.State.Status != obligation.StatusSending || dec2.State.Attempt != 2 ||
 		dec2.State.OperationID != origOp || dec2.State.Held != origSlotA.Held || !dec2.State.Binding.Equal(origSlotA.Binding) {
 		t.Fatalf("H04-A proven absent retry must preserve ID/hold/binding: err=%v dec=%+v", err, dec2)
@@ -356,7 +378,7 @@ func runH04(t *testing.T, h LifecycleHarness) {
 	case <-ctx.Done():
 		t.Fatal("H04-C timed out waiting for OnBeforeSendIO")
 	}
-	if _, err := hostC.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, fenceC); err == nil {
+	if _, err := hostC.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-h04c-inflight", true, fenceC); err == nil {
 		t.Fatal("H04-C RecoverSlot(ProvenAbsent) succeeded while ClaimAndSend was still in flight")
 	}
 	if rsMid, _ := hostC.ReceiverStats(); rsMid.SendAttempts != 0 || rsMid.ReceiverChanges != 0 {
@@ -369,7 +391,7 @@ func runH04(t *testing.T, h LifecycleHarness) {
 	if rsEnd, _ := hostC.ReceiverStats(); rsEnd.SendAttempts != 1 || rsEnd.ReceiverChanges != 1 {
 		t.Fatalf("H04-C expected exactly 1 send and 1 receiver change after delayed completion, got %+v", rsEnd)
 	}
-	if _, err := hostC.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, fenceC); err == nil {
+	if _, err := hostC.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-h04c-after-apply", true, fenceC); err == nil {
 		t.Fatal("H04-C post-completion ProvenAbsent unexpectedly retried applied operation")
 	}
 
@@ -491,7 +513,7 @@ func runH04(t *testing.T, h LifecycleHarness) {
 		f0 := hx.CurrentFence()
 		go func() {
 			if isRetry {
-				_, err := hx.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, f0)
+				_, err := hx.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-h04d3-absent", true, f0)
 				done <- err
 			} else {
 				_, err := hx.ClaimAndSend(ctx, "review_alpha", 1, f0)
@@ -657,7 +679,7 @@ func runH04(t *testing.T, h LifecycleHarness) {
 	})
 	retryDoneG := make(chan error, 1)
 	go func() {
-		_, err := hostG.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, hostG.CurrentFence())
+		_, err := hostG.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-h04g-absent", true, hostG.CurrentFence())
 		retryDoneG <- err
 	}()
 	select {
@@ -735,7 +757,7 @@ func runH04(t *testing.T, h LifecycleHarness) {
 	if rsH0, _ := hostH2.ReceiverStats(); rsH0.SendAttempts != 0 || rsH0.ReceiverChanges != 0 {
 		t.Fatalf("H04-H expected 0 receiver changes after fenced hostH1 dispatch, got %+v", rsH0)
 	}
-	decH, err := hostH2.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, hostH2.CurrentFence())
+	decH, err := hostH2.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-h04h-absent", true, hostH2.CurrentFence())
 	if err != nil || decH.State.Status != obligation.StatusSending {
 		t.Fatalf("H04-H hostH2 recovery after fenced dispatch failed: err=%v dec=%+v", err, decH)
 	}
@@ -800,6 +822,111 @@ func runH05(t *testing.T, h LifecycleHarness) {
 		rs, _ := host.ReceiverStats()
 		if rs.SendAttempts != 2 || rs.ReceiverChanges != 1 || host.StateSnapshot().SettlementCount != 0 {
 			t.Fatalf("H05 with-dedup stats=%+v settlements=%d, want attempts=2 changes=1 settlements=0", rs, host.StateSnapshot().SettlementCount)
+		}
+	})
+
+	// Paired test leg 3: Dedup disabled inside OnBeforeRetryIO (TOCTOU race) MUST be caught
+	// atomically with receiver mutation -> 1 attempt / 1 mutation, original hold retained, slot held,
+	// and re-enabling dedup afterwards cannot restore broken full-interval coverage.
+	t.Run("DedupDisabledBeforeRetryIO", func(t *testing.T) {
+		host := setupPlannedAlphaHost(t, h, ctx, true)
+		defer func() { _ = host.Stop(ctx) }()
+		host.SetFault(LifecycleFault{LoseReceiverReply: true})
+		if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err == nil {
+			t.Fatal("H05 dedup-disabled-before-retry expected lost receiver reply error")
+		}
+		before := host.StateSnapshot().Slots["review_alpha"]
+		host.SetFault(LifecycleFault{
+			OnBeforeRetryIO: func() {
+				if err := host.SetReceiverDedup(false); err != nil {
+					t.Errorf("OnBeforeRetryIO SetReceiverDedup(false): %v", err)
+				}
+			},
+		})
+		dec, err := host.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, host.CurrentFence())
+		if err == nil {
+			t.Fatalf("H05 dedup-disabled-before-retry unexpectedly succeeded: dec=%+v", dec)
+		}
+		snap := host.StateSnapshot()
+		sl := snap.Slots["review_alpha"]
+		if sl.Status != obligation.StatusHeld || !sl.ConflictFence || sl.Held != before.Held ||
+			sl.OperationID != before.OperationID || !sl.Binding.Equal(before.Binding) ||
+			snap.Budget.Held != 1 || snap.Budget.Spent != 0 || snap.SettlementCount != 0 {
+			t.Fatalf("H05 dedup-disabled-before-retry state/hold corrupted: slot=%+v budget=%+v settlements=%d", sl, snap.Budget, snap.SettlementCount)
+		}
+		if rs, _ := host.ReceiverStats(); rs.SendAttempts != 1 || rs.ReceiverChanges != 1 {
+			t.Fatalf("H05 dedup-disabled-before-retry emitted duplicate attempt/mutation: %+v", rs)
+		}
+
+		// Re-enabling dedup after a gap CANNOT restore full-interval coverage for this op.
+		host.SetFault(LifecycleFault{})
+		if err := host.SetReceiverDedup(true); err != nil {
+			t.Fatal(err)
+		}
+		decAfter, err := host.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, host.CurrentFence())
+		if err != nil || decAfter.State.Status != obligation.StatusHeld || decAfter.State.Held != before.Held {
+			t.Fatalf("H05 re-enabled dedup after gap must still hold: err=%v dec=%+v", err, decAfter)
+		}
+		if rs2, _ := host.ReceiverStats(); rs2.SendAttempts != 1 || rs2.ReceiverChanges != 1 {
+			t.Fatalf("H05 re-enabled dedup after gap triggered send: %+v", rs2)
+		}
+	})
+
+	// Paired test leg 4: Enabling dedup ONLY after the first send is NOT full-interval coverage
+	// (including across reopen from persisted bytes) -> must stay Held with 1 attempt / 1 mutation,
+	// original hold retained.
+	t.Run("DedupEnabledOnlyAfterFirstSend", func(t *testing.T) {
+		cfg := LifecycleConfig{
+			Scope:        TwoReviewScope(mater.Obligation),
+			Dir:          t.TempDir(),
+			ReceiverPath: filepath.Join(t.TempDir(), "r_late_dedup.json"),
+		}
+		host := openFreshHost(t, h, cfg)
+		if err := host.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		authorizeHost(host)
+		if err := host.SetReceiverDedup(false); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = host.InjectFact(ctx, initialFact(false))
+		_, _ = host.DrivePass(ctx)
+		_, _ = host.InjectFact(ctx, correctedFact("1", 2, false))
+		_, _ = host.DrivePass(ctx)
+
+		host.SetFault(LifecycleFault{LoseReceiverReply: true})
+		if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err == nil {
+			t.Fatal("H05 late-dedup expected lost receiver reply error")
+		}
+		before := host.StateSnapshot().Slots["review_alpha"]
+
+		// Enable dedup AFTER first send and crash-reopen to prove persisted per-op coverage.
+		if err := host.SetReceiverDedup(true); err != nil {
+			t.Fatal(err)
+		}
+		host.CrashStop()
+		cfg.TakeoverAfterCrash = true
+		reopened, err := h.ReopenHost(t, cfg)
+		if err != nil {
+			t.Fatalf("H05 late-dedup reopen: %v", err)
+		}
+		if err := reopened.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = reopened.Stop(ctx) }()
+		authorizeHost(reopened)
+
+		dec, err := reopened.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, reopened.CurrentFence())
+		if err != nil || dec.State.Status != obligation.StatusHeld || dec.State.Attempt != 1 ||
+			dec.State.OperationID != before.OperationID || dec.State.Held != before.Held || !dec.State.Binding.Equal(before.Binding) {
+			t.Fatalf("H05 late-dedup must hold without retry: err=%v dec=%+v", err, dec)
+		}
+		snap := reopened.StateSnapshot()
+		if snap.Budget.Held != 1 || snap.Budget.Spent != 0 || snap.SettlementCount != 0 {
+			t.Fatalf("H05 late-dedup hold/accounting corrupted: budget=%+v settlements=%d", snap.Budget, snap.SettlementCount)
+		}
+		if rs, _ := reopened.ReceiverStats(); rs.SendAttempts != 1 || rs.ReceiverChanges != 1 {
+			t.Fatalf("H05 late-dedup emitted duplicate attempt/mutation: %+v", rs)
 		}
 	})
 }
