@@ -343,7 +343,7 @@ func validateAndIndexBindings(profile Profile, bindings []Binding) (map[string]B
 			}
 			if !purposeOK {
 				detail := "binding slot purpose not allowed by profile"
-				if len(profile.slotPairSet) > 0 {
+				if profile.hasSlotPairPolicy {
 					detail = "binding slot capability and purpose pair not authorized by profile"
 				}
 				err := newKernelError(ErrBinding, ClassBinding, CodeDisallowedPurpose, detail)
@@ -439,7 +439,7 @@ func checkPlanAgainstProfile(spec graph.Spec, profile Profile) error {
 			}
 			if !purposeOK {
 				detail := "slot purpose not in profile AllowedPurposes"
-				if len(profile.slotPairSet) > 0 {
+				if profile.hasSlotPairPolicy {
 					detail = "slot capability and purpose pair not authorized by profile"
 				}
 				err := newKernelError(ErrInvalidProfile, ClassBinding, CodeDisallowedPurpose, detail)

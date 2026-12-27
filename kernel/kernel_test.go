@@ -1553,6 +1553,91 @@ func TestProfileAllowedSlotPairsAndCrossPairRefusal(t *testing.T) {
 	badPurpose.AllowedSlotPairs = []kernel.CapabilityPurpose{{Capability: "review", Purpose: "alert"}}
 	_, err = kernel.NewProfile(badPurpose)
 	assertKernelError(t, err, kernel.ErrInvalidProfile, kernel.CodeDisallowedPurpose)
+
+	// Explicitly empty non-nil AllowedPurposes with non-empty AllowedSlotPairs fails closed
+	// (clearing AllowedPurposes cannot be bypassed by AllowedSlotPairs).
+	emptyPurposesWithPairs := testProfileSpec(mater.Obligation)
+	emptyPurposesWithPairs.Manifest.AllowedRights = []string{"review"}
+	emptyPurposesWithPairs.AllowedPurposes = []string{}
+	emptyPurposesWithPairs.AllowedSlotPairs = []kernel.CapabilityPurpose{{Capability: "review", Purpose: "check"}}
+	_, err = kernel.NewProfile(emptyPurposesWithPairs)
+	assertKernelError(t, err, kernel.ErrInvalidProfile, kernel.CodeDisallowedPurpose)
+
+	// nil vs explicitly empty AllowedSlotPairs:
+	// - nil preserves legacy AllowedRights + AllowedPurposes semantics and exact legacy ProfileDigest.
+	// - non-nil empty []CapabilityPurpose{} denies all slots (clearing an explicit allowlist
+	//   cannot silently widen permissions) and has a distinct ProfileDigest from nil.
+	legacySpec := testProfileSpec(mater.Obligation)
+	legacySpec.AllowedSlotPairs = nil
+	legacyProf, err := kernel.NewProfile(legacySpec)
+	if err != nil {
+		t.Fatalf("NewProfile legacy nil pairs: %v", err)
+	}
+	if legacyProf.AllowedSlotPairs() != nil {
+		t.Fatalf("legacy nil AllowedSlotPairs getter returned non-nil: %#v", legacyProf.AllowedSlotPairs())
+	}
+
+	// Pin exact legacy 7-element mater.kernel.profile/v1 digest formula when AllowedSlotPairs == nil.
+	m := legacySpec.Manifest
+	gl := legacySpec.GraphLimits
+	pl := legacySpec.PassLimits
+	wantLegacyManifest := mater.TupleDigest(
+		"mater.kernel.manifest/v1",
+		m.Scope.Tenant, m.Scope.Application, m.Scope.Subject, m.Scope.Kind.String(),
+		m.ProfileVersion, m.InputSchema, m.OutputSchema,
+		strconv.Itoa(m.Limits.MaxItems), strconv.Itoa(m.Limits.MaxBytes),
+		strconv.FormatInt(int64(m.Limits.PassTimeout), 10),
+		strconv.FormatInt(int64(m.Limits.Reconcile), 10),
+		strconv.FormatInt(int64(m.Limits.Yield), 10),
+		strconv.Itoa(m.Limits.StaleRetries),
+		mater.TupleDigest("mater.kernel.evidence/v1", "count_v1"),
+		mater.TupleDigest("mater.kernel.outputs/v1", "result_v1"),
+		mater.TupleDigest("mater.kernel.rights/v1", "review"),
+		mater.TupleDigest("mater.kernel.specialists/v1"),
+	)
+	wantLegacyLimits := mater.TupleDigest(
+		"mater.kernel.limits/v1",
+		strconv.Itoa(gl.MaxSpecBytes), strconv.Itoa(gl.MaxNodes), strconv.Itoa(gl.MaxEdges),
+		strconv.Itoa(gl.MaxFanOut), strconv.Itoa(gl.MaxSlots),
+		strconv.Itoa(pl.MaxEvaluations), strconv.Itoa(pl.MaxPayloadBytes), strconv.Itoa(pl.MaxTransientBytes),
+		strconv.Itoa(pl.MaxTraceEntries), strconv.Itoa(pl.MaxProposedSlots), strconv.FormatInt(pl.MaxSlotCost, 10),
+	)
+	wantLegacyDigest := mater.TupleDigest(
+		"mater.kernel.profile/v1",
+		wantLegacyManifest,
+		wantLegacyLimits,
+		legacySpec.CostUnit,
+		mater.TupleDigest("mater.kernel.purposes/v1", "check"),
+		mater.TupleDigest("mater.kernel.codecs/v1",
+			"count_v1", "1", "codec-count-v1",
+			"request_v1", "1", "codec-request-v1",
+			"result_v1", "1", "codec-result-v1",
+		),
+		mater.TupleDigest("mater.kernel.policies/v1"),
+	)
+	if legacyProf.Digest() != wantLegacyDigest {
+		t.Fatalf("legacy nil AllowedSlotPairs digest drifted:\ngot:  %s\nwant: %s", legacyProf.Digest(), wantLegacyDigest)
+	}
+
+	clearedSpec := testProfileSpec(mater.Obligation)
+	clearedSpec.AllowedSlotPairs = []kernel.CapabilityPurpose{} // explicitly cleared allowlist!
+	clearedProf, err := kernel.NewProfile(clearedSpec)
+	if err != nil {
+		t.Fatalf("NewProfile cleared empty pairs: %v", err)
+	}
+	if clearedProf.AllowedSlotPairs() == nil || len(clearedProf.AllowedSlotPairs()) != 0 {
+		t.Fatalf("cleared AllowedSlotPairs getter = %#v, want non-nil empty", clearedProf.AllowedSlotPairs())
+	}
+	if clearedProf.Digest() == legacyProf.Digest() {
+		t.Fatal("explicit empty AllowedSlotPairs collided with legacy nil ProfileDigest")
+	}
+	// Negative control: clearing an explicit allowlist MUST refuse previously-allowed slots,
+	// never widening back to AllowedRights x AllowedPurposes.
+	_, err = kernel.Bind(twoPlan, clearedProf, twoReviewBindings())
+	assertKernelError(t, err, kernel.ErrBinding, kernel.CodeDisallowedPurpose)
+	// Plan-side check also refuses slots when bindings have no slots.
+	_, err = kernel.Bind(twoPlan, clearedProf, []kernel.Binding{twoReviewBindings()[0]})
+	assertKernelError(t, err, kernel.ErrInvalidProfile, kernel.CodeDisallowedPurpose)
 }
 
 func TestP12StatusOnlyChangeAndSameRevStatusConflict(t *testing.T) {
