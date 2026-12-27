@@ -536,12 +536,14 @@ func mergeSupport(nodes []boundNode, producerIdx []int) []int {
 	return out
 }
 
-// Plan returns the immutable *graph.Plan bound to p.
+// Plan returns an independent *graph.Plan header pointing to p's immutable
+// compiled plan data so assigning *p.Plan() = *otherPlan cannot mutate p.
 func (p *Program) Plan() *graph.Plan {
-	if p == nil {
+	if p == nil || p.plan == nil {
 		return nil
 	}
-	return p.plan
+	cp := *p.plan
+	return &cp
 }
 
 // Profile returns the immutable Profile bound to p.

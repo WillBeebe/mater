@@ -71,12 +71,25 @@ type CachedValue struct {
 }
 
 // Input supplies the host-constructed snapshot evidence for one pure pass.
-// PriorSources may be omitted on first trigger intake; when supplied, Prepare
-// checks every source change against PriorSources for rollbacks, same-revision
-// mutations, and omitted changes.
+//
+// In mater.Obligation scopes (non-rebuild):
+//   - New obligation intake (FollowUp == false) requires RequestSource to name
+//     the declared input node carrying the admitted request; that source must
+//     be SourceValid with verified bytes, listed in Changed, actually changed
+//     relative to PriorSources (when supplied), and TriggerBindingDigest must
+//     be distinct from the request source's raw ContentDigest.
+//   - Follow-up fact passes (FollowUp == true) require PriorSources to be
+//     populated, RequestSource to be empty, and at least one actually changed
+//     source.
+//
+// In mater.Projection scopes, FollowUp and RequestSource must be empty; zero
+// changes with PriorSources runs an idle reconciliation pass (zero reducer
+// calls).
 type Input struct {
 	Trigger              string
 	TriggerBindingDigest string
+	RequestSource        string
+	FollowUp             bool
 	Sources              []SourceEntry
 	PriorSources         []SourceEntry
 	Changed              []string
@@ -92,6 +105,8 @@ type Prepared struct {
 	profileDigest        string
 	trigger              string
 	triggerBindingDigest string
+	requestSource        string
+	followUp             bool
 	version              string
 	readOnlyRebuild      bool
 	changed              []string
@@ -135,9 +150,128 @@ func (p *Program) Prepare(in Input) (Prepared, error) {
 		return Prepared{}, err
 	}
 
-	if len(priorSources) > 0 {
-		if err := compareSourceVectors(priorSources, currSources, changedSet); err != nil {
-			return Prepared{}, err
+	if in.FollowUp && in.ReadOnlyRebuild {
+		return Prepared{}, newKernelError(ErrInvalidInput, ClassSnapshot, CodeInvalidInput, "followup and readonly rebuild modes are mutually exclusive")
+	}
+
+	reqSource := strings.TrimSpace(in.RequestSource)
+	scopeKind := p.profile.Scope().Kind
+
+	if scopeKind == mater.Projection {
+		if in.FollowUp {
+			return Prepared{}, newKernelError(ErrInvalidInput, ClassSnapshot, CodeInvalidInput, "projection scope cannot use obligation followup mode")
+		}
+		if reqSource != "" {
+			return Prepared{}, newKernelError(ErrInvalidInput, ClassSnapshot, CodeInvalidInput, "projection scope cannot bind an obligation request source")
+		}
+		if in.ReadOnlyRebuild {
+			if len(priorSources) > 0 {
+				if _, err := compareSourceVectors(priorSources, currSources, changedSet, false); err != nil {
+					return Prepared{}, err
+				}
+			}
+		} else if len(priorSources) == 0 {
+			for _, id := range p.inputIDs {
+				if _, seeded := changedSet[id]; !seeded {
+					err := newKernelError(ErrInvalidInput, ClassSnapshot, CodeIncompleteInitialSeed, "initial pass without prior source vector must seed all declared inputs")
+					err.Source = id
+					return Prepared{}, err
+				}
+			}
+		} else {
+			if _, err := compareSourceVectors(priorSources, currSources, changedSet, true); err != nil {
+				return Prepared{}, err
+			}
+		}
+	} else {
+		// mater.Obligation scope: distinguish ReadOnlyRebuild, FollowUp, and new intake.
+		switch {
+		case in.ReadOnlyRebuild:
+			if reqSource != "" {
+				return Prepared{}, newKernelError(ErrInvalidInput, ClassSnapshot, CodeInvalidInput, "readonly rebuild cannot bind an intake request source")
+			}
+			if len(priorSources) > 0 {
+				if _, err := compareSourceVectors(priorSources, currSources, changedSet, false); err != nil {
+					return Prepared{}, err
+				}
+			}
+		case in.FollowUp:
+			if reqSource != "" {
+				return Prepared{}, newKernelError(ErrInvalidInput, ClassSnapshot, CodeInvalidInput, "followup pass cannot bind an intake request source")
+			}
+			if len(priorSources) == 0 {
+				return Prepared{}, newKernelError(ErrInvalidInput, ClassSnapshot, CodeMissingPriorSources, "obligation followup pass requires prior committed source vector")
+			}
+			actualChanges, err := compareSourceVectors(priorSources, currSources, changedSet, true)
+			if err != nil {
+				return Prepared{}, err
+			}
+			if actualChanges == 0 || len(dirty) == 0 {
+				return Prepared{}, newKernelError(ErrInvalidInput, ClassSnapshot, CodeMissingChangedInput, "obligation followup pass requires at least one actually changed source")
+			}
+		default:
+			// New obligation intake requires an explicit host-identified RequestSource that is
+			// valid with verified bytes, changed/versioned, and bound via a host binding digest
+			// distinct from the raw payload digest.
+			if reqSource == "" {
+				return Prepared{}, newKernelError(ErrInvalidInput, ClassSnapshot, CodeMissingRequestBinding, "obligation intake requires an explicit host-identified RequestSource")
+			}
+			reqIdx, ok := sourceByID[reqSource]
+			if !ok {
+				err := newKernelError(ErrInvalidInput, ClassSnapshot, CodeMissingRequestBinding, "RequestSource does not name a declared input node")
+				if isValidName(reqSource) {
+					err.Source = reqSource
+				}
+				return Prepared{}, err
+			}
+			reqEntry := currSources[reqIdx]
+			if reqEntry.Status != SourceValid {
+				err := newKernelError(ErrInvalidInput, ClassSnapshot, CodeMissingRequestBinding, "obligation intake RequestSource must be valid")
+				err.Source = reqSource
+				return Prepared{}, err
+			}
+			if reqEntry.Bytes == nil {
+				err := newKernelError(ErrInvalidInput, ClassSnapshot, CodeMissingSourceBytes, "valid obligation intake RequestSource is missing verified bytes")
+				err.Source = reqSource
+				return Prepared{}, err
+			}
+			if in.TriggerBindingDigest == reqEntry.ContentDigest {
+				err := newKernelError(ErrInvalidInput, ClassSnapshot, CodeBindingDigestCollision, "TriggerBindingDigest must be a host binding digest distinct from raw payload ContentDigest")
+				err.Source = reqSource
+				return Prepared{}, err
+			}
+			if len(priorSources) == 0 {
+				for _, id := range p.inputIDs {
+					if _, seeded := changedSet[id]; !seeded {
+						err := newKernelError(ErrInvalidInput, ClassSnapshot, CodeIncompleteInitialSeed, "initial pass without prior source vector must seed all declared inputs")
+						err.Source = id
+						return Prepared{}, err
+					}
+				}
+			} else {
+				actualChanges, err := compareSourceVectors(priorSources, currSources, changedSet, true)
+				if err != nil {
+					return Prepared{}, err
+				}
+				if actualChanges == 0 || len(dirty) == 0 {
+					return Prepared{}, newKernelError(ErrInvalidInput, ClassSnapshot, CodeMissingChangedInput, "new obligation intake requires at least one actually changed source")
+				}
+				priorReq := priorSources[reqIdx]
+				reqChanged := reqEntry.LineageDigest != priorReq.LineageDigest ||
+					reqEntry.Revision != priorReq.Revision ||
+					reqEntry.Status != priorReq.Status ||
+					reqEntry.ContentDigest != priorReq.ContentDigest
+				if !reqChanged {
+					err := newKernelError(ErrInvalidInput, ClassSnapshot, CodeMissingRequestBinding, "obligation intake RequestSource must be changed and versioned")
+					err.Source = reqSource
+					return Prepared{}, err
+				}
+			}
+			if _, listed := changedSet[reqSource]; !listed {
+				err := newKernelError(ErrInvalidInput, ClassSnapshot, CodeMissingRequestBinding, "obligation intake RequestSource must be listed in Changed")
+				err.Source = reqSource
+				return Prepared{}, err
+			}
 		}
 	}
 
@@ -213,6 +347,8 @@ func (p *Program) Prepare(in Input) (Prepared, error) {
 		profileDigest:        p.profileDigest,
 		trigger:              in.Trigger,
 		triggerBindingDigest: in.TriggerBindingDigest,
+		requestSource:        reqSource,
+		followUp:             in.FollowUp,
 		version:              version,
 		readOnlyRebuild:      in.ReadOnlyRebuild,
 		changed:              changedCopy,
@@ -294,6 +430,11 @@ func (p *Program) validateSourceVector(entries []SourceEntry, checkCodec bool) (
 				}
 				if checkCodec {
 					if err := p.profile.validateSchemaBytes(e.Schema, e.Bytes); err != nil {
+						if errors.Is(err, errCodecPanicked) {
+							ke := newKernelError(ErrInvalidInput, ClassSnapshot, CodeCodecPanic, "source schema codec panicked")
+							ke.Source = e.ID
+							return nil, nil, 0, ke
+						}
 						ke := newKernelError(ErrInvalidInput, ClassType, CodeDisallowedSchema, "source payload failed schema codec validation")
 						ke.Source = e.ID
 						return nil, nil, 0, ke
@@ -366,7 +507,8 @@ func (p *Program) resolveDirtySet(in Input) ([]string, []string, map[string]stru
 	return dirty, changedCopy, changedSet, nil
 }
 
-func compareSourceVectors(prior, curr []SourceEntry, changedSet map[string]struct{}) error {
+func compareSourceVectors(prior, curr []SourceEntry, changedSet map[string]struct{}, strictChanged bool) (int, error) {
+	actualChanges := 0
 	for i := range curr {
 		pr := prior[i]
 		cu := curr[i]
@@ -374,27 +516,33 @@ func compareSourceVectors(prior, curr []SourceEntry, changedSet map[string]struc
 			if cu.Revision < pr.Revision {
 				err := newKernelError(ErrSourceConflict, ClassSnapshot, CodeRevisionRollback, "source revision decreased within stable lineage")
 				err.Source = cu.ID
-				return err
+				return 0, err
 			}
 			if cu.Revision == pr.Revision && (cu.Status != pr.Status || cu.ContentDigest != pr.ContentDigest || cu.Schema != pr.Schema) {
 				err := newKernelError(ErrSourceConflict, ClassSnapshot, CodeSameRevisionMutated, "source content or status changed without advancing revision")
 				err.Source = cu.ID
-				return err
+				return 0, err
 			}
 		}
 		changed := cu.LineageDigest != pr.LineageDigest ||
 			cu.Revision != pr.Revision ||
 			cu.Status != pr.Status ||
 			cu.ContentDigest != pr.ContentDigest
+		_, listed := changedSet[cu.ID]
 		if changed {
-			if _, listed := changedSet[cu.ID]; !listed {
+			actualChanges++
+			if strictChanged && !listed {
 				err := newKernelError(ErrSourceConflict, ClassSnapshot, CodeOmittedChange, "changed source omitted from Changed list")
 				err.Source = cu.ID
-				return err
+				return 0, err
 			}
+		} else if strictChanged && listed {
+			err := newKernelError(ErrSourceConflict, ClassSnapshot, CodeSpuriousChange, "unchanged source listed in Changed list")
+			err.Source = cu.ID
+			return 0, err
 		}
 	}
-	return nil
+	return actualChanges, nil
 }
 
 func (p *Program) indexCachedValues(entries []CachedValue) (map[string]CachedValue, error) {
@@ -439,27 +587,8 @@ func (p *Program) validateCachedParent(prod *boundNode, cv CachedValue, currSour
 	if !cv.Outcome.IsValid() {
 		return CachedValue{}, rebuildErr("cached parent outcome is invalid")
 	}
-
-	var clonedVal DataValue
-	if cv.Outcome == OutcomeValue {
-		if !cv.Value.IsSet() || cv.Value.Schema() != prod.node.Output {
-			return CachedValue{}, rebuildErr("cached parent value unset or wrong schema")
-		}
-		if cv.Value.Len() > p.profile.PassLimits().MaxPayloadBytes {
-			return CachedValue{}, rebuildErr("cached parent value exceeds MaxPayloadBytes")
-		}
-		if !isValidPolicy(cv.ContentDigest) || cv.Value.Digest() != cv.ContentDigest {
-			return CachedValue{}, rebuildErr("cached parent digest mismatch")
-		}
-		payload := cv.Value.Bytes()
-		if err := p.profile.validateSchemaBytes(cv.Schema, payload); err != nil {
-			return CachedValue{}, rebuildErr("cached parent failed codec validation")
-		}
-		clonedVal = NewDataValue(cv.Schema, payload)
-	} else {
-		if strings.TrimSpace(cv.Reason) == "" || cv.ContentDigest != "" || cv.Value.IsSet() {
-			return CachedValue{}, rebuildErr("cached non-value parent malformed")
-		}
+	if !isValidName(cv.Reason) {
+		return CachedValue{}, rebuildErr("cached parent reason code is invalid")
 	}
 
 	if len(cv.Support) != len(prod.support) {
@@ -474,6 +603,7 @@ func (p *Program) validateCachedParent(prod *boundNode, cv CachedValue, currSour
 	}
 
 	clonedSupport := make([]SourceSupport, len(prod.support))
+	hasUnavailable := false
 	for i, sidx := range prod.support {
 		id := p.inputIDs[sidx]
 		curr := currSources[sourceByID[id]]
@@ -484,6 +614,7 @@ func (p *Program) validateCachedParent(prod *boundNode, cv CachedValue, currSour
 		expectedDigest := curr.ContentDigest
 		if curr.Status != SourceValid {
 			expectedDigest = ""
+			hasUnavailable = true
 		}
 		if got.Revision != curr.Revision ||
 			got.LineageDigest != curr.LineageDigest ||
@@ -492,6 +623,30 @@ func (p *Program) validateCachedParent(prod *boundNode, cv CachedValue, currSour
 			return CachedValue{}, rebuildErr("cached parent transitive source support stale or mismatched")
 		}
 		clonedSupport[i] = got
+	}
+
+	var clonedVal DataValue
+	if cv.Outcome == OutcomeValue {
+		if hasUnavailable {
+			return CachedValue{}, rebuildErr("cached value parent cannot have unavailable transitive source support")
+		}
+		if !cv.Value.IsSet() || cv.Value.Schema() != prod.node.Output {
+			return CachedValue{}, rebuildErr("cached parent value unset or wrong schema")
+		}
+		if cv.Value.Len() > p.profile.PassLimits().MaxPayloadBytes {
+			return CachedValue{}, rebuildErr("cached parent value exceeds MaxPayloadBytes")
+		}
+		if !isValidPolicy(cv.ContentDigest) || cv.Value.Digest() != cv.ContentDigest {
+			return CachedValue{}, rebuildErr("cached parent digest mismatch")
+		}
+		if err := p.profile.validateSchemaBytes(cv.Schema, cv.Value.bytes); err != nil {
+			return CachedValue{}, rebuildErr("cached parent failed codec validation")
+		}
+		clonedVal = cv.Value
+	} else {
+		if cv.ContentDigest != "" || cv.Value.IsSet() || cv.Value.Schema() != "" {
+			return CachedValue{}, rebuildErr("cached non-value parent malformed")
+		}
 	}
 
 	return CachedValue{
@@ -550,6 +705,13 @@ func (p Prepared) ProfileDigest() string { return p.profileDigest }
 // IsReadOnlyRebuild reports whether p was prepared for a read-only rebuild
 // with effects suppressed.
 func (p Prepared) IsReadOnlyRebuild() bool { return p.readOnlyRebuild }
+
+// RequestSource returns the host-identified intake request source ID (or ""
+// for follow-up, projection, or read-only rebuild passes).
+func (p Prepared) RequestSource() string { return p.requestSource }
+
+// IsFollowUp reports whether p was prepared as an obligation follow-up pass.
+func (p Prepared) IsFollowUp() bool { return p.followUp }
 
 // Changed returns a caller-owned sorted copy of the changed input IDs.
 func (p Prepared) Changed() []string { return slices.Clone(p.changed) }

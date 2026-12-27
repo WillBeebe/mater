@@ -26,6 +26,11 @@ var (
 	ErrRebuildRequired = errors.New("kernel: read-only rebuild required")
 	// ErrProgramMismatch indicates a zero-value Prepared or one originating from a different Program.
 	ErrProgramMismatch = errors.New("kernel: prepared snapshot does not belong to program")
+	// ErrReducer indicates a reducer returned an error, panicked, mutated its input slice,
+	// or returned malformed output.
+	ErrReducer = errors.New("kernel: reducer contract failure")
+	// ErrProposal indicates a candidate proposal violated slot rules or pass ceilings.
+	ErrProposal = errors.New("kernel: invalid proposal")
 )
 
 // ErrorClass identifies the validation phase in CONTRACT.md §1.4 order.
@@ -45,30 +50,53 @@ const (
 type ErrorCode string
 
 const (
-	CodeInvalidProfile      ErrorCode = "invalid_profile"
-	CodeProfileDigest       ErrorCode = "profile_digest_mismatch"
-	CodeInvalidPlan         ErrorCode = "invalid_plan"
-	CodeProjectionSlots     ErrorCode = "projection_slots_forbidden"
-	CodeCeilingExceeded     ErrorCode = "ceiling_exceeded"
-	CodeCeilingOverflow     ErrorCode = "ceiling_overflow"
-	CodeInvalidBinding      ErrorCode = "invalid_binding"
-	CodeMissingBinding      ErrorCode = "missing_binding"
-	CodeDuplicateBinding    ErrorCode = "duplicate_binding"
-	CodeSignatureMismatch   ErrorCode = "signature_mismatch"
-	CodeDisallowedRight     ErrorCode = "disallowed_right"
-	CodeDisallowedPurpose   ErrorCode = "disallowed_purpose"
-	CodeDisallowedSchema    ErrorCode = "disallowed_schema"
-	CodeDisallowedPolicy    ErrorCode = "disallowed_policy"
-	CodeInvalidInput        ErrorCode = "invalid_input"
-	CodeMissingSource       ErrorCode = "missing_source"
-	CodeMissingSourceBytes  ErrorCode = "missing_source_bytes"
-	CodeDigestMismatch      ErrorCode = "digest_mismatch"
-	CodeInvalidRevision     ErrorCode = "invalid_revision"
-	CodeRevisionRollback    ErrorCode = "revision_rollback"
-	CodeSameRevisionMutated ErrorCode = "same_revision_conflict"
-	CodeOmittedChange       ErrorCode = "omitted_changed_source"
-	CodeRebuildRequired     ErrorCode = "rebuild_required"
-	CodeProgramMismatch     ErrorCode = "program_mismatch"
+	CodeInvalidProfile         ErrorCode = "invalid_profile"
+	CodeProfileDigest          ErrorCode = "profile_digest_mismatch"
+	CodeInvalidPlan            ErrorCode = "invalid_plan"
+	CodeProjectionSlots        ErrorCode = "projection_slots_forbidden"
+	CodeCeilingExceeded        ErrorCode = "ceiling_exceeded"
+	CodeCeilingOverflow        ErrorCode = "ceiling_overflow"
+	CodeInvalidBinding         ErrorCode = "invalid_binding"
+	CodeMissingBinding         ErrorCode = "missing_binding"
+	CodeDuplicateBinding       ErrorCode = "duplicate_binding"
+	CodeSignatureMismatch      ErrorCode = "signature_mismatch"
+	CodeDisallowedRight        ErrorCode = "disallowed_right"
+	CodeDisallowedPurpose      ErrorCode = "disallowed_purpose"
+	CodeDisallowedSchema       ErrorCode = "disallowed_schema"
+	CodeDisallowedPolicy       ErrorCode = "disallowed_policy"
+	CodeInvalidInput           ErrorCode = "invalid_input"
+	CodeMissingSource          ErrorCode = "missing_source"
+	CodeMissingSourceBytes     ErrorCode = "missing_source_bytes"
+	CodeDigestMismatch         ErrorCode = "digest_mismatch"
+	CodeInvalidRevision        ErrorCode = "invalid_revision"
+	CodeRevisionRollback       ErrorCode = "revision_rollback"
+	CodeSameRevisionMutated    ErrorCode = "same_revision_conflict"
+	CodeOmittedChange          ErrorCode = "omitted_changed_source"
+	CodeSpuriousChange         ErrorCode = "spurious_changed_source"
+	CodeIncompleteInitialSeed  ErrorCode = "incomplete_initial_seed"
+	CodeMissingChangedInput    ErrorCode = "missing_changed_input"
+	CodeMissingRequestBinding  ErrorCode = "missing_request_binding"
+	CodeMissingPriorSources    ErrorCode = "missing_prior_sources"
+	CodeBindingDigestCollision ErrorCode = "binding_digest_collision"
+	CodeCodecPanic             ErrorCode = "codec_panic"
+	CodeRebuildRequired        ErrorCode = "rebuild_required"
+	CodeProgramMismatch        ErrorCode = "program_mismatch"
+	CodeReducerError           ErrorCode = "reducer_error"
+	CodeReducerPanic           ErrorCode = "reducer_panic"
+	CodeInputAliased           ErrorCode = "input_slice_aliased"
+	CodeInvalidOutcome         ErrorCode = "invalid_outcome"
+	CodeInvalidReason          ErrorCode = "invalid_reason"
+	CodeInvalidValue           ErrorCode = "invalid_value"
+	CodeInvalidSlot            ErrorCode = "invalid_slot"
+	CodeDuplicateSlot          ErrorCode = "duplicate_slot"
+	CodeSlotOrder              ErrorCode = "slot_order_invalid"
+	CodeSlotCostInvalid        ErrorCode = "slot_cost_invalid"
+	CodeSlotForbidden          ErrorCode = "slot_forbidden"
+	CodeEvaluationLimit        ErrorCode = "evaluation_limit_exceeded"
+	CodeTransientLimit         ErrorCode = "transient_bytes_exceeded"
+	CodeTraceLimit             ErrorCode = "trace_limit_exceeded"
+	CodeSlotLimit              ErrorCode = "slot_limit_exceeded"
+	CodeSlotCostLimit          ErrorCode = "slot_cost_limit_exceeded"
 )
 
 // Error is a typed, payload-free diagnostic returned by kernel validation and
@@ -495,17 +523,40 @@ func (p Profile) AllowedPurposes() []string { return slices.Clone(p.allowedPurpo
 // ApprovedPolicies returns a defensive copy of the sorted policy approvals.
 func (p Profile) ApprovedPolicies() []PolicyApproval { return slices.Clone(p.approvedPolicies) }
 
+var (
+	errCodecFailed   = errors.New("kernel: schema codec validation failed")
+	errCodecPanicked = errors.New("kernel: schema codec panicked")
+)
+
 func (p Profile) validateSchemaBytes(schema string, payload []byte) error {
 	codec, ok := p.codecBySchema[schema]
 	if !ok {
 		return newKernelError(ErrInvalidProfile, ClassType, CodeDisallowedSchema, "schema is not allowed by profile")
 	}
-	if codec.Validate != nil {
-		if err := codec.Validate(slices.Clone(payload)); err != nil {
-			return fmt.Errorf("schema %s codec check failed: %w", schema, err)
-		}
+	if codec.Validate == nil {
+		return nil
+	}
+	panicked, err := invokeCodecValidator(codec.Validate, slices.Clone(payload))
+	if panicked {
+		return errCodecPanicked
+	}
+	if err != nil {
+		return errCodecFailed
 	}
 	return nil
+}
+
+func invokeCodecValidator(fn func([]byte) error, payload []byte) (panicked bool, err error) {
+	completed := false
+	defer func() {
+		if r := recover(); r != nil || !completed {
+			panicked = true
+			err = nil
+		}
+	}()
+	err = fn(payload)
+	completed = true
+	return false, err
 }
 
 func isValidName(s string) bool {

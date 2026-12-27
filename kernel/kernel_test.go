@@ -686,6 +686,7 @@ func TestSupportAndP12VectorComparisonAndUnavailableSources(t *testing.T) {
 	prep1, err := prog.Prepare(kernel.Input{
 		Trigger:              "initial",
 		TriggerBindingDigest: "bind-initial",
+		RequestSource:        "alpha",
 		Sources:              rev1Sources,
 		Changed:              []string{"alpha", "beta"},
 	})
@@ -718,6 +719,7 @@ func TestSupportAndP12VectorComparisonAndUnavailableSources(t *testing.T) {
 			prep, err := prog.Prepare(kernel.Input{
 				Trigger:              "unavail",
 				TriggerBindingDigest: "bind-unavail",
+				FollowUp:             true,
 				PriorSources:         rev1Sources,
 				Sources:              srcs,
 				Changed:              []string{"alpha"},
@@ -735,8 +737,9 @@ func TestSupportAndP12VectorComparisonAndUnavailableSources(t *testing.T) {
 			if _, err := prog.Prepare(kernel.Input{
 				Trigger:              "bad-unavail",
 				TriggerBindingDigest: "bind-bad",
+				RequestSource:        "beta",
 				Sources:              withBytes,
-				Changed:              []string{"alpha"},
+				Changed:              []string{"alpha", "beta"},
 			}); !errors.Is(err, kernel.ErrInvalidInput) {
 				t.Fatalf("unavailable(%s) with bytes accepted: %v", st, err)
 			}
@@ -746,8 +749,9 @@ func TestSupportAndP12VectorComparisonAndUnavailableSources(t *testing.T) {
 			if _, err := prog.Prepare(kernel.Input{
 				Trigger:              "bad-unavail-digest",
 				TriggerBindingDigest: "bind-bad",
+				RequestSource:        "beta",
 				Sources:              withDigest,
-				Changed:              []string{"alpha"},
+				Changed:              []string{"alpha", "beta"},
 			}); !errors.Is(err, kernel.ErrInvalidInput) {
 				t.Fatalf("unavailable(%s) with digest accepted: %v", st, err)
 			}
@@ -758,6 +762,7 @@ func TestSupportAndP12VectorComparisonAndUnavailableSources(t *testing.T) {
 	_, err = prog.Prepare(kernel.Input{
 		Trigger:              "omitted",
 		TriggerBindingDigest: "bind-2",
+		FollowUp:             true,
 		PriorSources:         rev1Sources,
 		Sources: []kernel.SourceEntry{
 			validSource("alpha", 2, "lin-alpha", []byte("1")),
@@ -770,6 +775,7 @@ func TestSupportAndP12VectorComparisonAndUnavailableSources(t *testing.T) {
 	_, err = prog.Prepare(kernel.Input{
 		Trigger:              "same-rev-diff-bytes",
 		TriggerBindingDigest: "bind-2",
+		RequestSource:        "alpha",
 		PriorSources:         rev1Sources,
 		Sources: []kernel.SourceEntry{
 			validSource("alpha", 1, "lin-alpha", []byte("1")),
@@ -782,6 +788,7 @@ func TestSupportAndP12VectorComparisonAndUnavailableSources(t *testing.T) {
 	_, err = prog.Prepare(kernel.Input{
 		Trigger:              "rev-rollback",
 		TriggerBindingDigest: "bind-2",
+		RequestSource:        "alpha",
 		PriorSources: []kernel.SourceEntry{
 			validSource("alpha", 2, "lin-alpha", []byte("1")),
 			validSource("beta", 1, "lin-beta", []byte("0")),
@@ -803,6 +810,7 @@ func TestSupportAndP12VectorComparisonAndUnavailableSources(t *testing.T) {
 	prep3, err := prog.Prepare(kernel.Input{
 		Trigger:              "initial",
 		TriggerBindingDigest: "bind-initial",
+		RequestSource:        "alpha",
 		PriorSources:         rev2Revoked,
 		Sources:              rev3Returned,
 		Changed:              []string{"alpha"},
@@ -822,6 +830,7 @@ func TestSupportAndP12VectorComparisonAndUnavailableSources(t *testing.T) {
 	if _, err := prog.Prepare(kernel.Input{
 		Trigger:              "lineage-omit",
 		TriggerBindingDigest: "bind-lin",
+		FollowUp:             true,
 		PriorSources:         rev1Sources,
 		Sources:              switchedLineage,
 		Changed:              nil,
@@ -831,6 +840,7 @@ func TestSupportAndP12VectorComparisonAndUnavailableSources(t *testing.T) {
 	if _, err := prog.Prepare(kernel.Input{
 		Trigger:              "lineage-ok",
 		TriggerBindingDigest: "bind-lin",
+		RequestSource:        "alpha",
 		PriorSources:         rev1Sources,
 		Sources:              switchedLineage,
 		Changed:              []string{"alpha"},
@@ -903,11 +913,12 @@ func TestSupportAndP12VectorComparisonAndUnavailableSources(t *testing.T) {
 			in := kernel.Input{
 				Trigger:              "t1",
 				TriggerBindingDigest: "b1",
+				RequestSource:        "alpha",
 				Sources: []kernel.SourceEntry{
 					validSource("alpha", 1, "lin-alpha", []byte("0")),
 					validSource("beta", 1, "lin-beta", []byte("0")),
 				},
-				Changed: []string{"alpha"},
+				Changed: []string{"alpha", "beta"},
 			}
 			tc.mutate(&in)
 			_, err := prog.Prepare(in)
@@ -971,6 +982,7 @@ func TestP13CleanBoundaryParentCacheAndRebuild(t *testing.T) {
 	prep, err := prog.Prepare(kernel.Input{
 		Trigger:              "corrected",
 		TriggerBindingDigest: "bind-corrected",
+		RequestSource:        "alpha",
 		PriorSources:         priorSources,
 		Sources:              currSources,
 		Changed:              []string{"alpha"},
@@ -991,6 +1003,7 @@ func TestP13CleanBoundaryParentCacheAndRebuild(t *testing.T) {
 	_, err = prog.Prepare(kernel.Input{
 		Trigger:              "corrected",
 		TriggerBindingDigest: "bind-corrected",
+		RequestSource:        "alpha",
 		PriorSources:         priorSources,
 		Sources:              currSources,
 		Changed:              []string{"alpha"},
@@ -1023,6 +1036,7 @@ func TestP13CleanBoundaryParentCacheAndRebuild(t *testing.T) {
 			_, err := prog.Prepare(kernel.Input{
 				Trigger:              "corrected",
 				TriggerBindingDigest: "bind-corrected",
+				RequestSource:        "alpha",
 				PriorSources:         priorSources,
 				Sources:              currSources,
 				Changed:              []string{"alpha"},
@@ -1069,9 +1083,15 @@ func TestP13CleanBoundaryParentCacheAndRebuild(t *testing.T) {
 		validSource("alpha", 2, "lin-alpha", []byte("1")),
 		{ID: "beta", Revision: 2, LineageDigest: "lin-beta", Schema: "count_v1", Status: kernel.SourceMissing},
 	}
+	priorMissingBeta := []kernel.SourceEntry{
+		validSource("alpha", 1, "lin-alpha", []byte("0")),
+		{ID: "beta", Revision: 2, LineageDigest: "lin-beta", Schema: "count_v1", Status: kernel.SourceMissing},
+	}
 	if _, err := prog.Prepare(kernel.Input{
 		Trigger:              "corrected",
 		TriggerBindingDigest: "bind-corrected",
+		RequestSource:        "alpha",
+		PriorSources:         priorMissingBeta,
 		Sources:              missingBetaSources,
 		Changed:              []string{"alpha"},
 		CachedValues:         []kernel.CachedValue{abstainCache},
@@ -1083,6 +1103,8 @@ func TestP13CleanBoundaryParentCacheAndRebuild(t *testing.T) {
 	if _, err := prog.Prepare(kernel.Input{
 		Trigger:              "dup-cache",
 		TriggerBindingDigest: "bind-dup",
+		RequestSource:        "alpha",
+		PriorSources:         priorSources,
 		Sources:              rebuildSources,
 		Changed:              []string{"alpha"},
 		CachedValues:         []kernel.CachedValue{validBetaCache, validBetaCache},
@@ -1094,6 +1116,8 @@ func TestP13CleanBoundaryParentCacheAndRebuild(t *testing.T) {
 	if _, err := prog.Prepare(kernel.Input{
 		Trigger:              "decision-cache",
 		TriggerBindingDigest: "bind-dec",
+		RequestSource:        "alpha",
+		PriorSources:         priorSources,
 		Sources:              rebuildSources,
 		Changed:              []string{"alpha"},
 		CachedValues:         []kernel.CachedValue{badNodeCache},
@@ -1136,6 +1160,7 @@ func TestP15VersionDerivationIsolationAndImmutability(t *testing.T) {
 	prepA, err := progA.Prepare(kernel.Input{
 		Trigger:              "initial",
 		TriggerBindingDigest: "bind-initial",
+		RequestSource:        "alpha",
 		Sources:              []kernel.SourceEntry{srcAlpha, srcBeta},
 		Changed:              []string{"alpha", "beta"},
 	})
@@ -1160,6 +1185,7 @@ func TestP15VersionDerivationIsolationAndImmutability(t *testing.T) {
 	prepShuffled, err := progShuffled.Prepare(kernel.Input{
 		Trigger:              "initial",
 		TriggerBindingDigest: "bind-initial",
+		RequestSource:        "alpha",
 		Sources:              []kernel.SourceEntry{srcBeta, srcAlpha},
 		Changed:              []string{"beta", "alpha"},
 	})
@@ -1174,6 +1200,7 @@ func TestP15VersionDerivationIsolationAndImmutability(t *testing.T) {
 	prepDiffTrig, err := progA.Prepare(kernel.Input{
 		Trigger:              "initial",
 		TriggerBindingDigest: "bind-other",
+		RequestSource:        "alpha",
 		Sources:              []kernel.SourceEntry{srcAlpha, srcBeta},
 		Changed:              []string{"alpha", "beta"},
 	})
@@ -1191,6 +1218,7 @@ func TestP15VersionDerivationIsolationAndImmutability(t *testing.T) {
 	prepUpgrade, err := progUpgrade.Prepare(kernel.Input{
 		Trigger:              "initial",
 		TriggerBindingDigest: "bind-initial",
+		RequestSource:        "alpha",
 		Sources:              []kernel.SourceEntry{srcAlpha, srcBeta},
 		Changed:              []string{"alpha", "beta"},
 	})
@@ -1227,8 +1255,13 @@ func TestP15VersionDerivationIsolationAndImmutability(t *testing.T) {
 	mutInput := kernel.Input{
 		Trigger:              "t-mut",
 		TriggerBindingDigest: "bind-mut",
+		RequestSource:        "alpha",
+		PriorSources: []kernel.SourceEntry{
+			validSource("alpha", 1, "lin-alpha", []byte("9")),
+			validSource("beta", 1, "lin-beta", []byte("1")),
+		},
 		Sources: []kernel.SourceEntry{
-			validSource("alpha", 1, "lin-alpha", mutBytes),
+			validSource("alpha", 2, "lin-alpha", mutBytes),
 			validSource("beta", 1, "lin-beta", []byte("1")),
 		},
 		Changed: []string{"alpha"},
@@ -1275,6 +1308,7 @@ func TestP15VersionDerivationIsolationAndImmutability(t *testing.T) {
 			p, err := progA.Prepare(kernel.Input{
 				Trigger:              "initial",
 				TriggerBindingDigest: "bind-initial",
+				RequestSource:        "alpha",
 				Sources:              []kernel.SourceEntry{srcAlpha, srcBeta},
 				Changed:              []string{"alpha", "beta"},
 			})
@@ -1357,6 +1391,7 @@ func TestExampleHostNextReturnsVersionedSnapshot(t *testing.T) {
 		pending: &kernel.Input{
 			Trigger:              reqKey.RequestID,
 			TriggerBindingDigest: reqBind.Digest(),
+			RequestSource:        "alpha",
 			Sources: []kernel.SourceEntry{
 				validSource("alpha", 1, "lin-alpha", []byte("0")),
 				validSource("beta", 1, "lin-beta", []byte("0")),
