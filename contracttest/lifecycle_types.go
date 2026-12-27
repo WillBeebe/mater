@@ -364,13 +364,13 @@ func resolveLifecycleHarness(t *testing.T, h LifecycleHarness) LifecycleHarness 
 	if h.NewHost == nil {
 		h.NewHost = func(t *testing.T, cfg LifecycleConfig) (LifecycleHost, error) {
 			t.Helper()
-			return OpenReferenceLifecycleHost(cfg)
+			return NewReferenceLifecycleHost(cfg)
 		}
 	}
 	if h.ReopenHost == nil {
 		h.ReopenHost = func(t *testing.T, cfg LifecycleConfig) (LifecycleHost, error) {
 			t.Helper()
-			return OpenReferenceLifecycleHost(cfg)
+			return ReopenReferenceLifecycleHost(cfg)
 		}
 	}
 	if h.ClassifyCheckpoint == nil {

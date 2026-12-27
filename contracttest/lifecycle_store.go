@@ -28,21 +28,23 @@ var (
 		supportedHostVersionV1:  true,
 		supportedHostVersionV11: true,
 	}
-	errLostCommitReply   = errors.New("contracttest: lost commit reply")
-	errLostReceiverReply = errors.New("contracttest: lost receiver reply")
-	errUnknownHostVer    = errors.New("contracttest: unknown persisted host version")
-	errScopeMismatch     = errors.New("contracttest: persisted scope mismatch")
-	errOwnerActive       = errors.New("contracttest: owner already active")
-	errOwnerConflict     = errors.New("contracttest: durable owner or generation changed")
-	errHostStopped       = errors.New("contracttest: stopped host cannot mutate or send")
-	errShadowNoSend      = errors.New("contracttest: shadow mode cannot execute side effects")
-	errSendNotAuthorized = errors.New("contracttest: send not authorized at dispatch")
-	errInjectedPersist   = errors.New("contracttest: injected persistence failure")
-	errStateCorrupt      = errors.New("contracttest: persisted slot/budget invariant mismatch")
-	errAbsenceFalse      = errors.New("contracttest: receiver records operation as already applied")
-	errSendInFlight      = errors.New("contracttest: send attempt currently in flight")
-	errDedupCoverageLost = errors.New("contracttest: full-interval durable receiver deduplication coverage broken")
-	errBlockedReceipt    = errors.New("contracttest: operation blocked pending cost reconciliation")
+	errLostCommitReply      = errors.New("contracttest: lost commit reply")
+	errLostReceiverReply    = errors.New("contracttest: lost receiver reply")
+	errUnknownHostVer       = errors.New("contracttest: unknown persisted host version")
+	errScopeMismatch        = errors.New("contracttest: persisted scope mismatch")
+	errOwnerActive          = errors.New("contracttest: owner already active")
+	errOwnerConflict        = errors.New("contracttest: durable owner or generation changed")
+	errHostStopped          = errors.New("contracttest: stopped host cannot mutate or send")
+	errShadowNoSend         = errors.New("contracttest: shadow mode cannot execute side effects")
+	errSendNotAuthorized    = errors.New("contracttest: send not authorized at dispatch")
+	errInjectedPersist      = errors.New("contracttest: injected persistence failure")
+	errStateCorrupt         = errors.New("contracttest: persisted slot/budget invariant mismatch")
+	errAbsenceFalse         = errors.New("contracttest: receiver records operation as already applied")
+	errSendInFlight         = errors.New("contracttest: send attempt currently in flight")
+	errDedupCoverageLost    = errors.New("contracttest: full-interval durable receiver deduplication coverage broken")
+	errBlockedReceipt       = errors.New("contracttest: operation blocked pending cost reconciliation")
+	errMissingHostState     = errors.New("contracttest: persisted host state missing on reopen")
+	errMissingReceiverState = errors.New("contracttest: persisted receiver state missing or replaced")
 )
 
 type storeEntry struct {
@@ -102,11 +104,13 @@ type persistedCounters struct {
 type opDedupCoverage struct {
 	Covered bool   `json:"covered"`
 	Epoch   uint64 `json:"epoch"`
+	StoreID string `json:"store_id,omitempty"`
 }
 
 type storedSlotSupport struct {
-	SourceID string `json:"source_id"`
-	Revision uint64 `json:"revision"`
+	SourceID      string `json:"source_id"`
+	Revision      uint64 `json:"revision"`
+	ContentDigest string `json:"content_digest"`
 }
 
 type storedBlockedReceipt struct {
@@ -347,7 +351,7 @@ func validateReconciledDisk(d *hostDisk, l *budget.BudgetLedger) error {
 			return fmt.Errorf("%w: slot_support[%s] is empty", errStateCorrupt, opID)
 		}
 		for _, entry := range sup {
-			if entry.SourceID == "" || entry.Revision == 0 {
+			if entry.SourceID == "" || entry.Revision == 0 || entry.ContentDigest == "" {
 				return fmt.Errorf("%w: slot_support[%s] has invalid entry %+v", errStateCorrupt, opID, entry)
 			}
 		}
@@ -367,12 +371,15 @@ func validateReconciledDisk(d *hostDisk, l *budget.BudgetLedger) error {
 	return nil
 }
 
-func (h *refLifecycleHost) loadOrInit(cfg LifecycleConfig) error {
+func (h *refLifecycleHost) loadOrInit(cfg LifecycleConfig, requireExisting bool) error {
 	h.store.mu.Lock()
 	defer h.store.mu.Unlock()
 
 	raw, err := os.ReadFile(h.hostPath)
 	if errors.Is(err, os.ErrNotExist) {
+		if requireExisting || cfg.TakeoverAfterCrash {
+			return fmt.Errorf("%w: %s", errMissingHostState, h.hostPath)
+		}
 		l, lerr := budget.NewBoundedBudgetLedger(cfg.TotalBudget, cfg.MaxSettledOps)
 		if lerr != nil {
 			return lerr

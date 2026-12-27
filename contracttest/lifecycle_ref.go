@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,10 +56,29 @@ type refLifecycleHost struct {
 	released      bool
 }
 
+// NewReferenceLifecycleHost initializes or attaches a synthetic two-review reference host
+// under cfg.Dir. When cfg.TakeoverAfterCrash is set, existing persisted host state is required.
+func NewReferenceLifecycleHost(cfg LifecycleConfig) (LifecycleHost, error) {
+	return openReferenceLifecycleHost(cfg, cfg.TakeoverAfterCrash)
+}
+
+// ReopenReferenceLifecycleHost recovers an existing synthetic two-review reference host
+// strictly from existing persisted bytes under cfg.Dir, failing closed if host.json is missing.
+func ReopenReferenceLifecycleHost(cfg LifecycleConfig) (LifecycleHost, error) {
+	return openReferenceLifecycleHost(cfg, true)
+}
+
 // OpenReferenceLifecycleHost opens or reopens the synthetic two-review reference host
 // strictly from bytes under cfg.Dir. Intended solely for tests and conformance harnesses.
 // Gates start fail-closed and must be explicitly authorized by the caller.
 func OpenReferenceLifecycleHost(cfg LifecycleConfig) (LifecycleHost, error) {
+	return openReferenceLifecycleHost(cfg, cfg.TakeoverAfterCrash)
+}
+
+func openReferenceLifecycleHost(cfg LifecycleConfig, requireExisting bool) (LifecycleHost, error) {
+	if (requireExisting || cfg.TakeoverAfterCrash) && strings.TrimSpace(cfg.Dir) == "" {
+		return nil, fmt.Errorf("%w: host directory is required on reopen", errMissingHostState)
+	}
 	if cfg.Scope == (mater.Scope{}) {
 		cfg.Scope = TwoReviewScope(mater.Obligation)
 	}
@@ -107,7 +127,7 @@ func OpenReferenceLifecycleHost(cfg LifecycleConfig) (LifecycleHost, error) {
 		crashCh:        make(chan struct{}),
 	}
 
-	if err := h.loadOrInit(cfg); err != nil {
+	if err := h.loadOrInit(cfg, requireExisting); err != nil {
 		return nil, err
 	}
 	plan, prof, prog, err := h.buildProgram(h.disk.BetaPolicy, h.disk.ProfileVersion)
@@ -456,6 +476,43 @@ func (h *refLifecycleHost) InjectFact(_ context.Context, in FactInput) (IntakeRe
 		h.mu.Unlock()
 		return IntakeResult{Verdict: mater.ReplayNew, Accepted: false, Rejected: "capacity_exceeded"}, nil
 	}
+	seenUpdates := make(map[string]struct{}, len(in.Updates))
+	for _, u := range in.Updates {
+		if u.SourceID != "alpha" && u.SourceID != "beta" {
+			h.mu.Unlock()
+			return IntakeResult{Verdict: mater.ReplayConflict, Accepted: false, Rejected: "unknown_source"}, fmt.Errorf("%w: unknown source %q", kernel.ErrInvalidInput, u.SourceID)
+		}
+		if _, dup := seenUpdates[u.SourceID]; dup {
+			h.mu.Unlock()
+			return IntakeResult{Verdict: mater.ReplayConflict, Accepted: false, Rejected: "duplicate_source"}, fmt.Errorf("%w: duplicate update for source %s", kernel.ErrInvalidInput, u.SourceID)
+		}
+		seenUpdates[u.SourceID] = struct{}{}
+		if u.Revision == 0 {
+			h.mu.Unlock()
+			return IntakeResult{Verdict: mater.ReplayConflict, Accepted: false, Rejected: "invalid_revision"}, fmt.Errorf("%w: zero revision for source %s", kernel.ErrInvalidInput, u.SourceID)
+		}
+		effStatus := effectiveSourceStatus(u.Status)
+		if !effStatus.IsValid() {
+			h.mu.Unlock()
+			return IntakeResult{Verdict: mater.ReplayConflict, Accepted: false, Rejected: "invalid_status"}, fmt.Errorf("%w: invalid status %q for source %s", kernel.ErrInvalidInput, u.Status, u.SourceID)
+		}
+		if effStatus != kernel.SourceValid && u.Value != "" {
+			h.mu.Unlock()
+			return IntakeResult{Verdict: mater.ReplayConflict, Accepted: false, Rejected: "unavailable_source_has_value"}, fmt.Errorf("%w: unavailable source %s carries value bytes", kernel.ErrInvalidInput, u.SourceID)
+		}
+		if prev, hasPrev := h.disk.Sources[u.SourceID]; hasPrev {
+			prevStatus := effectiveSourceStatus(prev.Status)
+			if u.Revision < prev.Revision {
+				h.mu.Unlock()
+				return IntakeResult{Verdict: mater.ReplayConflict, Accepted: false, Rejected: "revision_rollback"}, fmt.Errorf("%w: source %s revision %d < latest admitted %d", kernel.ErrSourceConflict, u.SourceID, u.Revision, prev.Revision)
+			}
+			cand := storedSource{Revision: u.Revision, Value: u.Value, Status: effStatus}
+			if u.Revision == prev.Revision && (effStatus != prevStatus || sourceContentDigest(cand) != sourceContentDigest(prev)) {
+				h.mu.Unlock()
+				return IntakeResult{Verdict: mater.ReplayConflict, Accepted: false, Rejected: "same_revision_conflict"}, fmt.Errorf("%w: source %s revision %d conflicts with admitted state", kernel.ErrSourceConflict, u.SourceID, u.Revision)
+			}
+		}
+	}
 
 	staged, err := cloneHostDisk(h.disk)
 	if err != nil {
@@ -514,6 +571,13 @@ func effectiveSourceStatus(st kernel.SourceStatus) kernel.SourceStatus {
 	return st
 }
 
+func sourceContentDigest(st storedSource) string {
+	if effectiveSourceStatus(st.Status) != kernel.SourceValid {
+		return ""
+	}
+	return kernel.ContentDigest([]byte(st.Value))
+}
+
 func (h *refLifecycleHost) slotSupportValidLocked(opID string) bool {
 	sup, ok := h.disk.SlotSupport[opID]
 	if !ok || len(sup) == 0 {
@@ -521,11 +585,17 @@ func (h *refLifecycleHost) slotSupportValidLocked(opID string) bool {
 	}
 	for _, entry := range sup {
 		live, okLive := h.disk.Sources[entry.SourceID]
-		if !okLive || effectiveSourceStatus(live.Status) != kernel.SourceValid || live.Revision != entry.Revision {
+		if !okLive ||
+			effectiveSourceStatus(live.Status) != kernel.SourceValid ||
+			live.Revision != entry.Revision ||
+			sourceContentDigest(live) != entry.ContentDigest {
 			return false
 		}
 		com, okCom := h.disk.CommittedSources[entry.SourceID]
-		if !okCom || effectiveSourceStatus(com.Status) != kernel.SourceValid || com.Revision != entry.Revision {
+		if !okCom ||
+			effectiveSourceStatus(com.Status) != kernel.SourceValid ||
+			com.Revision != entry.Revision ||
+			sourceContentDigest(com) != entry.ContentDigest {
 			return false
 		}
 	}
@@ -846,8 +916,9 @@ func (h *refLifecycleHost) Commit(ctx context.Context, g mater.Guard, prop kerne
 				return mater.Result{}, fmt.Errorf("%w: slot %s support source %s unavailable", errStateCorrupt, sl.Name, srcID)
 			}
 			sup = append(sup, storedSlotSupport{
-				SourceID: srcID,
-				Revision: cs.Revision,
+				SourceID:      srcID,
+				Revision:      cs.Revision,
+				ContentDigest: sourceContentDigest(cs),
 			})
 		}
 		staged.SlotSupport[opID] = sup

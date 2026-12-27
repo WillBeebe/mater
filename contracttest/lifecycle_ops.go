@@ -120,7 +120,7 @@ func (h *refLifecycleHost) executeReceiverSend(opID string, attemptFence mater.F
 					h.disk = staged
 				}
 			}
-			_, err := h.receiver.apply(opID, forceDup, false, cov.Covered, cov.Epoch)
+			_, err := h.receiver.apply(opID, forceDup, false, cov.Covered, cov.Epoch, cov.StoreID)
 			h.store.mu.Unlock()
 			h.mu.Unlock()
 			return err
@@ -150,7 +150,7 @@ func (h *refLifecycleHost) executeReceiverSend(opID string, attemptFence mater.F
 	// Hold h.mu and h.store.mu across leaf receiver.apply so CrashStop/takeover,
 	// gate/fence changes, dedup coverage loss, or InjectReceipt cannot race past
 	// authorization or emit a second mutation.
-	_, err := h.receiver.apply(opID, false, requireFullIntervalDedup, cov.Covered, cov.Epoch)
+	_, err := h.receiver.apply(opID, false, requireFullIntervalDedup, cov.Covered, cov.Epoch, cov.StoreID)
 	if errors.Is(err, errDedupCoverageLost) {
 		// Revert slot from sending to held with conflict fence while preserving
 		// the original hold and zero extra receiver attempts/mutations.
@@ -250,12 +250,12 @@ func (h *refLifecycleHost) ClaimAndSend(_ context.Context, slotName string, hold
 		h.mu.Unlock()
 		return obligation.Decision{}, rerr
 	}
-	dedupOn, dedupEpoch, derr := h.receiver.dedupState()
+	dedupOn, dedupEpoch, dedupStoreID, derr := h.receiver.dedupState()
 	if derr != nil {
 		h.mu.Unlock()
 		return obligation.Decision{}, derr
 	}
-	staged.OpDedupStart[opID] = opDedupCoverage{Covered: dedupOn, Epoch: dedupEpoch}
+	staged.OpDedupStart[opID] = opDedupCoverage{Covered: dedupOn, Epoch: dedupEpoch, StoreID: dedupStoreID}
 	staged.SlotsByOp[opID] = dec.State.Clone()
 	// Persist reservation + sending mark + initial dedup coverage epoch together BEFORE receiver I/O (T05).
 	if perr := h.commitStagedLocked(staged, stagedLedger); perr != nil {
@@ -331,14 +331,14 @@ func (h *refLifecycleHost) RecoverSlot(_ context.Context, slotName string, looku
 		return obligation.Decision{State: cp, Outcome: obligation.OutcomeRejected}, fmt.Errorf("%w: operation %s blocked pending cost reconciliation (%s)", errBlockedReceipt, opID, blk.Reason)
 	}
 	cov := h.disk.OpDedupStart[opID]
-	dedup, err := h.receiver.isFullIntervalDedupCovered(st.OperationID, cov.Covered, cov.Epoch)
+	dedup, err := h.receiver.isFullIntervalDedupCovered(st.OperationID, cov.Covered, cov.Epoch, cov.StoreID)
 	if err != nil {
 		h.mu.Unlock()
 		return obligation.Decision{}, err
 	}
 	effectiveLookup := lookup
 	if lookup == effect.ProvenAbsent {
-		applied, herr := h.receiver.hasApplied(st.OperationID)
+		applied, herr := h.receiver.hasApplied(st.OperationID, cov.StoreID)
 		if herr != nil {
 			h.mu.Unlock()
 			return obligation.Decision{}, herr

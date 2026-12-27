@@ -184,7 +184,65 @@ func runH08(t *testing.T, h LifecycleHarness) {
 			}
 		})
 	}
-	// 2. Malformed JSON and shrunk budget total fail closed.
+	// 2. Missing host.json on reopen (e.g. lost after T05 while receiver survives) must fail closed
+	// without recreating host.json, resetting budget/duty, or emitting another send.
+	t.Run("MissingHostStateOnReopenRefused", func(t *testing.T) {
+		cfg := LifecycleConfig{
+			Scope:        TwoReviewScope(mater.Obligation),
+			Dir:          t.TempDir(),
+			ReceiverPath: filepath.Join(t.TempDir(), "r_h08_missing_host.json"),
+		}
+		host := openFreshHost(t, h, cfg)
+		if err := host.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = host.Stop(ctx) }()
+		if err := host.SetReceiverDedup(true); err != nil {
+			t.Fatal(err)
+		}
+		authorizeHost(host)
+		_, _ = host.InjectFact(ctx, initialFact(false))
+		_, _ = host.DrivePass(ctx)
+		_, _ = host.InjectFact(ctx, correctedFact("1", 2, false))
+		_, _ = host.DrivePass(ctx)
+		if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err != nil {
+			t.Fatal(err)
+		}
+		if rs, _ := host.ReceiverStats(); rs.SendAttempts != 1 || rs.ReceiverChanges != 1 || host.StateSnapshot().Budget.Held != 1 {
+			t.Fatalf("H08 missing-host T05 setup mismatch: rs=%+v budget=%+v", rs, host.StateSnapshot().Budget)
+		}
+		host.CrashStop()
+
+		hostPath := filepath.Join(cfg.Dir, "host.json")
+		if err := os.Remove(hostPath); err != nil {
+			t.Fatalf("remove host.json: %v", err)
+		}
+
+		for _, takeover := range []bool{false, true} {
+			reopenCfg := cfg
+			reopenCfg.TakeoverAfterCrash = takeover
+			if _, err := h.ReopenHost(t, reopenCfg); err == nil {
+				t.Fatalf("H08 missing host.json reopen (takeover=%v) succeeded cleanly", takeover)
+			}
+			if _, statErr := os.Stat(hostPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("H08 missing host.json recreated on failed reopen (takeover=%v): statErr=%v", takeover, statErr)
+			}
+		}
+		takeoverCfg := cfg
+		takeoverCfg.TakeoverAfterCrash = true
+		if _, err := OpenReferenceLifecycleHost(takeoverCfg); !errors.Is(err, errMissingHostState) {
+			t.Fatalf("H08 OpenReferenceLifecycleHost(TakeoverAfterCrash=true) on missing host.json err=%v, want errMissingHostState", err)
+		}
+		if _, statErr := os.Stat(hostPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("H08 OpenReferenceLifecycleHost recreated missing host.json: statErr=%v", statErr)
+		}
+		rxStats, rxErr := (&persistedReceiver{path: cfg.ReceiverPath}).stats()
+		if rxErr != nil || rxStats.SendAttempts != 1 || rxStats.ReceiverChanges != 1 {
+			t.Fatalf("H08 missing-host reopen altered receiver state: stats=%+v err=%v", rxStats, rxErr)
+		}
+	})
+
+	// 3. Malformed JSON and shrunk budget total fail closed.
 	badDir := t.TempDir()
 	_, _ = durable.ReplaceFile(filepath.Join(badDir, "host.json"), []byte("{corrupt"), durable.Options{Perm: 0o600})
 	if _, err := h.ReopenHost(t, LifecycleConfig{Scope: TwoReviewScope(mater.Obligation), Dir: badDir}); err == nil {

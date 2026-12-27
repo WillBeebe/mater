@@ -2,7 +2,9 @@ package contracttest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/WillBeebe/mater"
+	"github.com/WillBeebe/mater/durable"
 	"github.com/WillBeebe/mater/effect"
 	"github.com/WillBeebe/mater/kernel"
 	"github.com/WillBeebe/mater/obligation"
@@ -929,6 +932,68 @@ func runH05(t *testing.T, h LifecycleHarness) {
 			t.Fatalf("H05 late-dedup emitted duplicate attempt/mutation: %+v", rs)
 		}
 	})
+
+	// Paired test leg 5 (symmetric receiver store loss): losing receiver.json while host.json survives
+	// and calling SetReceiverDedup(true) CANNOT silently reinstate full-interval dedup coverage or allow ProvenAbsent.
+	t.Run("MissingOrReplacedReceiverCannotReinstateDedup", func(t *testing.T) {
+		cfg := LifecycleConfig{
+			Scope:        TwoReviewScope(mater.Obligation),
+			Dir:          t.TempDir(),
+			ReceiverPath: filepath.Join(t.TempDir(), "recv_h05_lost.json"),
+		}
+		host := openFreshHost(t, h, cfg)
+		if err := host.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = host.Stop(ctx) }()
+		if err := host.SetReceiverDedup(true); err != nil {
+			t.Fatal(err)
+		}
+		authorizeHost(host)
+		_, _ = host.InjectFact(ctx, initialFact(false))
+		_, _ = host.DrivePass(ctx)
+		_, _ = host.InjectFact(ctx, correctedFact("1", 2, false))
+		_, _ = host.DrivePass(ctx)
+		if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err != nil {
+			t.Fatal(err)
+		}
+		before := host.StateSnapshot().Slots["review_alpha"]
+		if rsPre, _ := host.ReceiverStats(); rsPre.SendAttempts != 1 || rsPre.ReceiverChanges != 1 {
+			t.Fatalf("H05 lost-receiver setup mismatch: rs=%+v", rsPre)
+		}
+		host.CrashStop()
+
+		if err := os.Remove(cfg.ReceiverPath); err != nil {
+			t.Fatalf("remove receiver.json: %v", err)
+		}
+		cfg.TakeoverAfterCrash = true
+		reopened, err := h.ReopenHost(t, cfg)
+		if err != nil {
+			t.Fatalf("H05 lost-receiver reopen: %v", err)
+		}
+		if err := reopened.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = reopened.Stop(ctx) }()
+		authorizeHost(reopened)
+
+		if err := reopened.SetReceiverDedup(true); err != nil {
+			t.Fatalf("SetReceiverDedup(true) on replaced receiver: %v", err)
+		}
+		dec, err := reopened.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, reopened.CurrentFence())
+		if err != nil || dec.State.Status != obligation.StatusHeld || dec.State.OperationID != before.OperationID || dec.State.Held != 1 {
+			t.Fatalf("H05 lost-receiver Uncertain retry did not hold cleanly: err=%v dec=%+v", err, dec)
+		}
+		if rsPost, _ := reopened.ReceiverStats(); rsPost.SendAttempts != 0 || rsPost.ReceiverChanges != 0 {
+			t.Fatalf("H05 replaced receiver reinstated dedup and emitted send: rs=%+v", rsPost)
+		}
+		if _, err := reopened.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-lost-recv", true, reopened.CurrentFence()); !errors.Is(err, errMissingReceiverState) {
+			t.Fatalf("H05 lost-receiver ProvenAbsent err=%v, want errMissingReceiverState", err)
+		}
+		if rsPost2, _ := reopened.ReceiverStats(); rsPost2.SendAttempts != 0 || rsPost2.ReceiverChanges != 0 || reopened.StateSnapshot().Budget.Held != 1 {
+			t.Fatalf("H05 lost-receiver ProvenAbsent mutated receiver/hold: rs=%+v budget=%+v", rsPost2, reopened.StateSnapshot().Budget)
+		}
+	})
 }
 
 func runH06(t *testing.T, h LifecycleHarness) {
@@ -1167,6 +1232,237 @@ func runH06(t *testing.T, h LifecycleHarness) {
 			Digest: "sha256:h06-retryio-late", CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
 		}); err != nil || decLate.State.Status != obligation.StatusApplied {
 			t.Fatalf("H06 late receipt after OnBeforeRetryIO expiry failed: err=%v dec=%+v", err, decLate)
+		}
+	})
+
+	// 3. Reject conflicting same-rev updates, revision rollbacks, and duplicate source IDs atomically
+	// before pass, after pass, and across reopen, and enforce content-bound SlotSupport on claim and retry.
+	t.Run("ConflictingUpdatesRollbackDupIDsAndContentFence", func(t *testing.T) {
+		cfg := LifecycleConfig{
+			Scope:        TwoReviewScope(mater.Obligation),
+			Dir:          t.TempDir(),
+			ReceiverPath: filepath.Join(t.TempDir(), "recv_h06_conflict.json"),
+		}
+		host := openFreshHost(t, h, cfg)
+		if err := host.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = host.Stop(ctx) }()
+		if err := host.SetReceiverDedup(true); err != nil {
+			t.Fatal(err)
+		}
+		authorizeHost(host)
+
+		if res, err := host.InjectFact(ctx, initialFact(false)); err != nil || !res.Accepted {
+			t.Fatalf("init inject failed: res=%+v err=%v", res, err)
+		}
+		if ok, err := host.DrivePass(ctx); err != nil || !ok {
+			t.Fatalf("init drive failed: ok=%v err=%v", ok, err)
+		}
+		if res, err := host.InjectFact(ctx, correctedFact("1", 2, false)); err != nil || !res.Accepted {
+			t.Fatalf("corrected inject failed: res=%+v err=%v", res, err)
+		}
+		// Conflicting same-rev update on a fresh request key MUST fail before DrivePass without overwriting rev 2 "1".
+		if resConf, err := host.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "conflict-rev2-prepass", RequestSource: "alpha",
+			Updates: []FactUpdate{{SourceID: "alpha", Revision: 2, Value: "0"}},
+		}); err == nil || resConf.Accepted || resConf.Verdict != mater.ReplayConflict || !errors.Is(err, kernel.ErrSourceConflict) {
+			t.Fatalf("pre-pass conflicting same-rev accepted: res=%+v err=%v", resConf, err)
+		}
+		if ok, err := host.DrivePass(ctx); err != nil || !ok {
+			t.Fatalf("corrected drive failed: ok=%v err=%v", ok, err)
+		}
+		// Atomic multi-source conflict: valid beta rev2 + conflicting alpha rev2 MUST leave beta untouched at rev1.
+		if resAtomic, err := host.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "atomic-multi-conflict", FollowUp: true,
+			Updates: []FactUpdate{
+				{SourceID: "beta", Revision: 2, Value: "0"},
+				{SourceID: "alpha", Revision: 2, Value: "0"},
+			},
+		}); err == nil || resAtomic.Accepted || !errors.Is(err, kernel.ErrSourceConflict) {
+			t.Fatalf("atomic conflicting multi-update accepted: res=%+v err=%v", resAtomic, err)
+		}
+		// Duplicate SourceID in one request MUST fail atomically.
+		if resDup, err := host.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "dup-source-ids", FollowUp: true,
+			Updates: []FactUpdate{
+				{SourceID: "beta", Revision: 2, Value: "0"},
+				{SourceID: "beta", Revision: 3, Value: "0"},
+			},
+		}); err == nil || resDup.Accepted || !errors.Is(err, kernel.ErrInvalidInput) {
+			t.Fatalf("duplicate SourceID update accepted: res=%+v err=%v", resDup, err)
+		}
+		// Prove beta was never mutated to rev 2 by the failed atomic multi-update above: clean beta@2 now succeeds.
+		if resBeta2, err := host.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "beta-rev2-after-failed-atomic", FollowUp: true,
+			Updates: []FactUpdate{{SourceID: "beta", Revision: 2, Value: "0"}},
+		}); err != nil || !resBeta2.Accepted {
+			t.Fatalf("clean beta@2 failed after rejected atomic conflict (partial intake leaked): res=%+v err=%v", resBeta2, err)
+		}
+		if ok, err := host.DrivePass(ctx); err != nil || !ok {
+			t.Fatalf("beta@2 drive failed: ok=%v err=%v", ok, err)
+		}
+		// Original valid review_alpha remains cleanly claimable once.
+		if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err != nil {
+			t.Fatalf("claim valid review_alpha after rejected conflicts failed: %v", err)
+		}
+
+		// Queue expiry rev 3 (Signal: false), then attempt rollback rev 2 before DrivePass -> rejected; retry blocked pre/post reopen.
+		if resExp, err := host.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "expire-rev3-queued", FollowUp: true,
+			Updates: []FactUpdate{{SourceID: "alpha", Revision: 3, Status: kernel.SourceExpired}},
+		}); err != nil || !resExp.Accepted {
+			t.Fatalf("queued expiry rev3 failed: res=%+v err=%v", resExp, err)
+		}
+		if resBack, err := host.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "rollback-rev2-prepass", FollowUp: true,
+			Updates: []FactUpdate{{SourceID: "alpha", Revision: 2, Value: "1"}},
+		}); err == nil || resBack.Accepted || !errors.Is(err, kernel.ErrSourceConflict) {
+			t.Fatalf("pre-pass rollback rev2 after queued rev3 accepted: res=%+v err=%v", resBack, err)
+		}
+		if decRec, err := host.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, host.CurrentFence()); err != nil || decRec.State.Status != obligation.StatusHeld {
+			t.Fatalf("retry after rejected rollback did not stay held: err=%v dec=%+v", err, decRec)
+		}
+		host.CrashStop()
+
+		cfg.TakeoverAfterCrash = true
+		reopened, err := h.ReopenHost(t, cfg)
+		if err != nil {
+			t.Fatalf("reopen after queued expiry + rejected rollback: %v", err)
+		}
+		if err := reopened.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = reopened.Stop(ctx) }()
+		authorizeHost(reopened)
+		if resBack2, err := reopened.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "rollback-rev2-postreopen", FollowUp: true,
+			Updates: []FactUpdate{{SourceID: "alpha", Revision: 2, Value: "1"}},
+		}); err == nil || resBack2.Accepted || !errors.Is(err, kernel.ErrSourceConflict) {
+			t.Fatalf("post-reopen rollback accepted: res=%+v err=%v", resBack2, err)
+		}
+		if resSame3, err := reopened.InjectFact(ctx, FactInput{
+			AuthSource: "observer", RequestID: "conflict-rev3-postreopen", FollowUp: true,
+			Updates: []FactUpdate{{SourceID: "alpha", Revision: 3, Value: "1"}},
+		}); err == nil || resSame3.Accepted || !errors.Is(err, kernel.ErrSourceConflict) {
+			t.Fatalf("post-reopen same-rev conflict over rev3 expiry accepted: res=%+v err=%v", resSame3, err)
+		}
+		if decRec2, err := reopened.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, reopened.CurrentFence()); err != nil || decRec2.State.Status != obligation.StatusHeld {
+			t.Fatalf("post-reopen retry did not remain held: err=%v dec=%+v", err, decRec2)
+		}
+		if rs, _ := reopened.ReceiverStats(); rs.SendAttempts != 1 || rs.ReceiverChanges != 1 {
+			t.Fatalf("rollback/reopen leaked duplicate send: rs=%+v", rs)
+		}
+
+		// Helper mutating host.json live source bytes while preserving matching revision and valid status
+		// to prove SlotSupport content-digest binding blocks ClaimAndSend and dedup RecoverSlot across reopen.
+		tamperAlphaLiveBytesSameRev := func(t *testing.T, dir string) {
+			t.Helper()
+			p := filepath.Join(dir, "host.json")
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m map[string]any
+			if err := json.Unmarshal(raw, &m); err != nil {
+				t.Fatal(err)
+			}
+			srcs := m["sources"].(map[string]any)
+			alpha := srcs["alpha"].(map[string]any)
+			alpha["value"] = "0"
+			out, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := durable.ReplaceFile(p, out, durable.Options{Perm: 0o600}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Content-bound ClaimAndSend refusal at matching revision 2 across reopen.
+		cfgClaim := LifecycleConfig{
+			Scope:        TwoReviewScope(mater.Obligation),
+			Dir:          t.TempDir(),
+			ReceiverPath: filepath.Join(t.TempDir(), "recv_content_claim.json"),
+		}
+		hClaim := openFreshHost(t, h, cfgClaim)
+		if err := hClaim.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		authorizeHost(hClaim)
+		_, _ = hClaim.InjectFact(ctx, initialFact(false))
+		_, _ = hClaim.DrivePass(ctx)
+		_, _ = hClaim.InjectFact(ctx, correctedFact("1", 2, false))
+		_, _ = hClaim.DrivePass(ctx)
+		if err := hClaim.Stop(ctx); err != nil {
+			t.Fatal(err)
+		}
+		tamperAlphaLiveBytesSameRev(t, cfgClaim.Dir)
+		hClaim2, err := h.ReopenHost(t, cfgClaim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := hClaim2.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = hClaim2.Stop(ctx) }()
+		authorizeHost(hClaim2)
+		if _, err := hClaim2.ClaimAndSend(ctx, "review_alpha", 1, hClaim2.CurrentFence()); !errors.Is(err, obligation.ErrGateRejected) {
+			t.Fatalf("content-mismatch same-rev claim err=%v, want ErrGateRejected", err)
+		}
+		if rsC, _ := hClaim2.ReceiverStats(); rsC.SendAttempts != 0 || rsC.ReceiverChanges != 0 || hClaim2.StateSnapshot().Budget.Held != 0 {
+			t.Fatalf("content-mismatch claim mutated receiver/hold: rs=%+v budget=%+v", rsC, hClaim2.StateSnapshot().Budget)
+		}
+
+		// Content-bound RecoverSlot refusal with dedup ON across crash/reopen, still allowing late receipt settlement.
+		cfgRetry := LifecycleConfig{
+			Scope:        TwoReviewScope(mater.Obligation),
+			Dir:          t.TempDir(),
+			ReceiverPath: filepath.Join(t.TempDir(), "recv_content_retry.json"),
+		}
+		hRetry := openFreshHost(t, h, cfgRetry)
+		if err := hRetry.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := hRetry.SetReceiverDedup(true); err != nil {
+			t.Fatal(err)
+		}
+		authorizeHost(hRetry)
+		_, _ = hRetry.InjectFact(ctx, initialFact(false))
+		_, _ = hRetry.DrivePass(ctx)
+		_, _ = hRetry.InjectFact(ctx, correctedFact("1", 2, false))
+		_, _ = hRetry.DrivePass(ctx)
+		if _, err := hRetry.ClaimAndSend(ctx, "review_alpha", 1, hRetry.CurrentFence()); err != nil {
+			t.Fatal(err)
+		}
+		opContent := hRetry.StateSnapshot().Slots["review_alpha"].OperationID
+		hRetry.CrashStop()
+		tamperAlphaLiveBytesSameRev(t, cfgRetry.Dir)
+		cfgRetry.TakeoverAfterCrash = true
+		hRetry2, err := h.ReopenHost(t, cfgRetry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := hRetry2.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = hRetry2.Stop(ctx) }()
+		authorizeHost(hRetry2)
+		if decContent, err := hRetry2.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, hRetry2.CurrentFence()); err != nil || decContent.State.Status != obligation.StatusHeld {
+			t.Fatalf("content-mismatch same-rev retry did not hold: err=%v dec=%+v", err, decContent)
+		}
+		if rsR, _ := hRetry2.ReceiverStats(); rsR.SendAttempts != 1 || rsR.ReceiverChanges != 1 {
+			t.Fatalf("content-mismatch retry emitted second send: rs=%+v", rsR)
+		}
+		if decFin, err := hRetry2.InjectReceipt(ctx, ReceiptInput{
+			SlotName: "review_alpha", OperationID: opContent, Applied: true,
+			ReceiptID: "rcpt-h06-content-late", Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
+			Digest: "sha256:h06-content-late", CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+		}); err != nil || decFin.State.Status != obligation.StatusApplied {
+			t.Fatalf("late receipt after content-mismatch retry block failed: err=%v dec=%+v", err, decFin)
+		}
+		if snapFin := hRetry2.StateSnapshot(); snapFin.Budget.Spent != 1 || snapFin.Budget.Held != 0 {
+			t.Fatalf("late receipt accounting mismatch: %+v", snapFin.Budget)
 		}
 	})
 }

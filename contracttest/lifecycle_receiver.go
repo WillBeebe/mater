@@ -1,6 +1,8 @@
 package contracttest
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,6 +14,7 @@ import (
 )
 
 type receiverDisk struct {
+	StoreID         string           `json:"store_id,omitempty"`
 	DedupEnabled    bool             `json:"dedup_enabled"`
 	DedupEpoch      uint64           `json:"dedup_epoch"`
 	SendAttempts    int64            `json:"send_attempts"`
@@ -26,20 +29,28 @@ type persistedReceiver struct {
 	path string
 }
 
-func (r *persistedReceiver) loadLocked() (receiverDisk, error) {
+func newReceiverStoreID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func (r *persistedReceiver) loadExistingLocked() (receiverDisk, bool, error) {
 	d := receiverDisk{
 		AppliedOps:     make(map[string]int64),
 		OpDedupCovered: make(map[string]bool),
 	}
 	raw, err := os.ReadFile(r.path)
 	if errors.Is(err, os.ErrNotExist) {
-		return d, nil
+		return d, false, nil
 	}
 	if err != nil {
-		return d, err
+		return d, false, err
 	}
 	if err := json.Unmarshal(raw, &d); err != nil {
-		return d, err
+		return d, false, err
 	}
 	if d.AppliedOps == nil {
 		d.AppliedOps = make(map[string]int64)
@@ -47,10 +58,17 @@ func (r *persistedReceiver) loadLocked() (receiverDisk, error) {
 	if d.OpDedupCovered == nil {
 		d.OpDedupCovered = make(map[string]bool)
 	}
-	return d, nil
+	return d, true, nil
 }
 
 func (r *persistedReceiver) saveLocked(d receiverDisk) error {
+	if d.StoreID == "" {
+		id, err := newReceiverStoreID()
+		if err != nil {
+			return err
+		}
+		d.StoreID = id
+	}
 	if err := os.MkdirAll(filepath.Dir(r.path), 0o755); err != nil {
 		return err
 	}
@@ -65,11 +83,11 @@ func (r *persistedReceiver) saveLocked(d receiverDisk) error {
 func (r *persistedReceiver) setDedup(enabled bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	d, err := r.loadLocked()
+	d, existed, err := r.loadExistingLocked()
 	if err != nil {
 		return err
 	}
-	if d.DedupEnabled == enabled {
+	if d.DedupEnabled == enabled && (existed || !enabled) {
 		return nil
 	}
 	d.DedupEnabled = enabled
@@ -86,24 +104,30 @@ func (r *persistedReceiver) setDedup(enabled bool) error {
 	return r.saveLocked(d)
 }
 
-func (r *persistedReceiver) dedupState() (bool, uint64, error) {
+func (r *persistedReceiver) dedupState() (bool, uint64, string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	d, err := r.loadLocked()
-	return d.DedupEnabled, d.DedupEpoch, err
+	d, existed, err := r.loadExistingLocked()
+	if err != nil {
+		return false, 0, "", err
+	}
+	if !existed {
+		return false, 0, "", nil
+	}
+	return d.DedupEnabled, d.DedupEpoch, d.StoreID, nil
 }
 
-func (r *persistedReceiver) isFullIntervalDedupCovered(opID string, startCovered bool, startEpoch uint64) (bool, error) {
-	if !startCovered {
+func (r *persistedReceiver) isFullIntervalDedupCovered(opID string, startCovered bool, startEpoch uint64, startStoreID string) (bool, error) {
+	if !startCovered || startStoreID == "" {
 		return false, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	d, err := r.loadLocked()
+	d, existed, err := r.loadExistingLocked()
 	if err != nil {
 		return false, err
 	}
-	if !d.DedupEnabled || d.DedupEpoch != startEpoch {
+	if !existed || d.StoreID != startStoreID || !d.DedupEnabled || d.DedupEpoch != startEpoch {
 		return false, nil
 	}
 	if d.AppliedOps[opID] > 0 && !d.OpDedupCovered[opID] {
@@ -112,32 +136,37 @@ func (r *persistedReceiver) isFullIntervalDedupCovered(opID string, startCovered
 	return true, nil
 }
 
-func (r *persistedReceiver) hasApplied(opID string) (bool, error) {
+func (r *persistedReceiver) hasApplied(opID, startStoreID string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	d, err := r.loadLocked()
+	d, existed, err := r.loadExistingLocked()
 	if err != nil {
 		return false, err
+	}
+	if startStoreID != "" && (!existed || d.StoreID != startStoreID) {
+		return false, errMissingReceiverState
 	}
 	return d.AppliedOps[opID] > 0, nil
 }
 
-func (r *persistedReceiver) apply(opID string, forceDup, requireFullIntervalDedup, startCovered bool, startEpoch uint64) (ReceiverSnapshot, error) {
+func (r *persistedReceiver) apply(opID string, forceDup, requireFullIntervalDedup, startCovered bool, startEpoch uint64, startStoreID string) (ReceiverSnapshot, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	d, err := r.loadLocked()
+	d, existed, err := r.loadExistingLocked()
 	if err != nil {
 		return ReceiverSnapshot{}, err
 	}
 	if requireFullIntervalDedup && !forceDup {
-		covered := startCovered && d.DedupEnabled && d.DedupEpoch == startEpoch && (d.AppliedOps[opID] == 0 || d.OpDedupCovered[opID])
+		covered := existed && startCovered && startStoreID != "" &&
+			d.StoreID == startStoreID && d.DedupEnabled && d.DedupEpoch == startEpoch &&
+			(d.AppliedOps[opID] == 0 || d.OpDedupCovered[opID])
 		if !covered {
 			return ReceiverSnapshot{}, errDedupCoverageLost
 		}
 	}
 	d.SendAttempts++
 	if _, seen := d.AppliedOps[opID]; !seen {
-		d.OpDedupCovered[opID] = startCovered && d.DedupEnabled && d.DedupEpoch == startEpoch
+		d.OpDedupCovered[opID] = existed && startCovered && startStoreID != "" && d.StoreID == startStoreID && d.DedupEnabled && d.DedupEpoch == startEpoch
 		d.AppliedOps[opID]++
 		d.ReceiverChanges++
 	} else if !d.DedupEnabled || !d.OpDedupCovered[opID] || forceDup {
@@ -153,7 +182,7 @@ func (r *persistedReceiver) apply(opID string, forceDup, requireFullIntervalDedu
 func (r *persistedReceiver) stats() (ReceiverSnapshot, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	d, err := r.loadLocked()
+	d, _, err := r.loadExistingLocked()
 	if err != nil {
 		return ReceiverSnapshot{}, err
 	}

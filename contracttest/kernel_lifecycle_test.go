@@ -215,7 +215,7 @@ func TestKernelOwnershipTakeoverAndRunCompletion(t *testing.T) {
 
 	cfgB2 := cfg
 	cfgB2.TakeoverAfterCrash = true
-	hostB2, err := contracttest.OpenReferenceLifecycleHost(cfgB2)
+	hostB2, err := contracttest.ReopenReferenceLifecycleHost(cfgB2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +251,7 @@ func TestKernelOwnershipTakeoverAndRunCompletion(t *testing.T) {
 	if err := hostB2.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	hostB3, err := contracttest.OpenReferenceLifecycleHost(cfg)
+	hostB3, err := contracttest.ReopenReferenceLifecycleHost(cfg)
 	if err != nil {
 		t.Fatalf("reopen after stale probes failed: %v", err)
 	}
@@ -310,11 +310,11 @@ func TestKernelOwnershipTakeoverAndRunCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pre1, err := contracttest.OpenReferenceLifecycleHost(preCfg)
+	pre1, err := contracttest.ReopenReferenceLifecycleHost(preCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pre2, err := contracttest.OpenReferenceLifecycleHost(preCfg)
+	pre2, err := contracttest.ReopenReferenceLifecycleHost(preCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func TestKernelOwnershipTakeoverAndRunCompletion(t *testing.T) {
 	if _, err := pre2.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, pre2.CurrentFence()); err == nil {
 		t.Fatal("stale pre-start handle pre2 RecoverSlot(Uncertain) overwrote settlement")
 	}
-	verifyPre, err := contracttest.OpenReferenceLifecycleHost(preCfg)
+	verifyPre, err := contracttest.ReopenReferenceLifecycleHost(preCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +365,7 @@ func TestKernelOwnershipTakeoverAndRunCompletion(t *testing.T) {
 		t.Fatal("expected beta_check Current before UpgradeGraph")
 	}
 	// Pre-open B BEFORE A.UpgradeGraph!
-	preOpenB, err := contracttest.OpenReferenceLifecycleHost(upCfg)
+	preOpenB, err := contracttest.ReopenReferenceLifecycleHost(upCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +396,7 @@ func TestKernelOwnershipTakeoverAndRunCompletion(t *testing.T) {
 
 	// Open clean A2, upgrade beta policy + profile version, verify beta_check invalidated immediately,
 	// cleanly stop A2, then Start pre-opened B -> B MUST load new PlanDigest!
-	hostUpA2, err := contracttest.OpenReferenceLifecycleHost(upCfg)
+	hostUpA2, err := contracttest.ReopenReferenceLifecycleHost(upCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -591,7 +591,7 @@ func TestKernelSubprocessCrashDurability(t *testing.T) {
 				ReceiverPath:       recvPath,
 				TakeoverAfterCrash: true,
 			}
-			reopened, err := contracttest.OpenReferenceLifecycleHost(cfg)
+			reopened, err := contracttest.ReopenReferenceLifecycleHost(cfg)
 			if err != nil {
 				t.Fatalf("%s reopen: %v", phase, err)
 			}
@@ -852,7 +852,13 @@ func TestM06NegativeControlHelper(t *testing.T) {
 					}
 				}
 			}
-			h, err := contracttest.OpenReferenceLifecycleHost(cfg)
+			var h contracttest.LifecycleHost
+			var err error
+			if isReopen {
+				h, err = contracttest.ReopenReferenceLifecycleHost(cfg)
+			} else {
+				h, err = contracttest.NewReferenceLifecycleHost(cfg)
+			}
 			if err != nil {
 				return nil, err
 			}
