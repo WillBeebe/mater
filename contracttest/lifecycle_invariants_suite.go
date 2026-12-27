@@ -12,6 +12,7 @@ import (
 
 	"github.com/WillBeebe/mater"
 	"github.com/WillBeebe/mater/effect"
+	"github.com/WillBeebe/mater/kernel"
 	"github.com/WillBeebe/mater/obligation"
 )
 
@@ -281,25 +282,36 @@ func runH03(t *testing.T, h LifecycleHarness) {
 func runH04(t *testing.T, h LifecycleHarness) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	// Case A: mark sending + hold persisted, crash BEFORE receiver I/O -> 0 changes; missing -> hold; ProvenAbsent -> same-ID retry -> 1 change.
+	// Case A: mark sending + hold persisted, crash BEFORE receiver I/O -> 0 changes;
+	// ordinary missing/timeout and Ada-style exhausted-evidence Uncertain all hold (0 sends);
+	// Nectere-style authoritative ProvenAbsent excluding delayed execution -> same-ID/hold/binding retry -> 1 change.
 	hostA := setupPlannedAlphaHost(t, h, ctx, false)
 	defer func() { _ = hostA.Stop(ctx) }()
 	hostA.SetFault(LifecycleFault{SkipReceiverIO: true})
 	if _, err := hostA.ClaimAndSend(ctx, "review_alpha", 1, hostA.CurrentFence()); err != nil {
 		t.Fatal(err)
 	}
-	origOp := hostA.StateSnapshot().Slots["review_alpha"].OperationID
+	origSlotA := hostA.StateSnapshot().Slots["review_alpha"]
+	origOp := origSlotA.OperationID
 	if rsA0, _ := hostA.ReceiverStats(); rsA0.ReceiverChanges != 0 || rsA0.SendAttempts != 0 {
 		t.Fatalf("H04-A pre-IO expected 0 receiver changes, got %+v", rsA0)
 	}
-	if dec, err := hostA.RecoverSlot(ctx, "review_alpha", effect.Lookup("missing"), "", false, hostA.CurrentFence()); err != nil || dec.State.Status != obligation.StatusHeld {
-		t.Fatalf("H04-A ordinary missing lookup: err=%v dec=%+v", err, dec)
+	for _, nonProof := range []effect.Lookup{effect.Lookup("missing"), effect.Lookup("timeout"), effect.Uncertain} {
+		dec, err := hostA.RecoverSlot(ctx, "review_alpha", nonProof, "", false, hostA.CurrentFence())
+		if err != nil || dec.State.Status != obligation.StatusHeld || dec.State.OperationID != origOp || dec.State.Held != origSlotA.Held || !dec.State.Binding.Equal(origSlotA.Binding) {
+			t.Fatalf("H04-A lookup %q must hold with same ID/hold/binding: err=%v dec=%+v", nonProof, err, dec)
+		}
+		if rsMid, _ := hostA.ReceiverStats(); rsMid.SendAttempts != 0 || rsMid.ReceiverChanges != 0 {
+			t.Fatalf("H04-A lookup %q caused unexpected send: %+v", nonProof, rsMid)
+		}
 	}
-	if dec2, err := hostA.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, hostA.CurrentFence()); err != nil || dec2.State.Status != obligation.StatusSending || dec2.State.Attempt != 2 || dec2.State.OperationID != origOp {
-		t.Fatalf("H04-A proven absent retry: err=%v dec=%+v", err, dec2)
+	dec2, err := hostA.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "", false, hostA.CurrentFence())
+	if err != nil || dec2.State.Status != obligation.StatusSending || dec2.State.Attempt != 2 ||
+		dec2.State.OperationID != origOp || dec2.State.Held != origSlotA.Held || !dec2.State.Binding.Equal(origSlotA.Binding) {
+		t.Fatalf("H04-A proven absent retry must preserve ID/hold/binding: err=%v dec=%+v", err, dec2)
 	}
-	if rsA1, _ := hostA.ReceiverStats(); rsA1.ReceiverChanges != 1 || rsA1.SendAttempts != 1 {
-		t.Fatalf("H04-A expected single receiver change after retry, got %+v", rsA1)
+	if rsA1, _ := hostA.ReceiverStats(); rsA1.ReceiverChanges != 1 || rsA1.SendAttempts != 1 || hostA.StateSnapshot().SettlementCount != 0 {
+		t.Fatalf("H04-A expected 1 send, 1 receiver change, 0 settlements after retry: rs=%+v settlements=%d", rsA1, hostA.StateSnapshot().SettlementCount)
 	}
 
 	// Case B: pre-I/O crash + permission withdrawn + ProvenAbsent -> withdraw & release hold with 0 charge / 0 changes.
@@ -735,50 +747,166 @@ func runH04(t *testing.T, h LifecycleHarness) {
 func runH05(t *testing.T, h LifecycleHarness) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	host := setupPlannedAlphaHost(t, h, ctx, true)
-	defer func() { _ = host.Stop(ctx) }()
-	host.SetFault(LifecycleFault{LoseReceiverReply: true})
-	_, _ = host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence())
-	dec, err := host.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, host.CurrentFence())
-	if err != nil || dec.State.Status != obligation.StatusSending || dec.State.Attempt != 2 {
-		t.Fatalf("H05 retry with dedup: err=%v dec=%+v", err, dec)
-	}
-	rs, _ := host.ReceiverStats()
-	if rs.SendAttempts != 2 || rs.ReceiverChanges != 1 {
-		t.Fatalf("H05 dedup stats=%+v, want attempts=2 changes=1", rs)
-	}
+
+	// Paired test leg 1: same uncertain operation WITHOUT full-interval durable receiver deduplication
+	// MUST hold until verified, preserving ID, reservation, destination, payload, 1 send, 1 receiver change, 0 settlements.
+	t.Run("WithoutDurableDedup", func(t *testing.T) {
+		host := setupPlannedAlphaHost(t, h, ctx, false)
+		defer func() { _ = host.Stop(ctx) }()
+		host.SetFault(LifecycleFault{LoseReceiverReply: true})
+		if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err == nil {
+			t.Fatal("H05 without-dedup expected lost receiver reply error")
+		}
+		before := host.StateSnapshot().Slots["review_alpha"]
+		dec, err := host.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, host.CurrentFence())
+		if err != nil || dec.State.Status != obligation.StatusHeld || dec.State.Attempt != 1 ||
+			dec.State.OperationID != before.OperationID || dec.State.Held != before.Held || !dec.State.Binding.Equal(before.Binding) {
+			t.Fatalf("H05 without-dedup must hold with identical ID/hold/binding: err=%v dec=%+v before=%+v", err, dec, before)
+		}
+		rs, _ := host.ReceiverStats()
+		if rs.SendAttempts != 1 || rs.ReceiverChanges != 1 || host.StateSnapshot().SettlementCount != 0 {
+			t.Fatalf("H05 without-dedup stats=%+v settlements=%d, want attempts=1 changes=1 settlements=0", rs, host.StateSnapshot().SettlementCount)
+		}
+	})
+
+	// Paired test leg 2: same uncertain operation WITH full-interval durable receiver deduplication.
+	// Stale gates MUST refuse RetrySame (hold, 1 send); fresh gates permit RetrySame preserving
+	// identical ID, reservation, destination, and payload -> 2 sends, 1 receiver mutation, 0 settlements.
+	t.Run("WithDurableDedup", func(t *testing.T) {
+		host := setupPlannedAlphaHost(t, h, ctx, true)
+		defer func() { _ = host.Stop(ctx) }()
+		host.SetFault(LifecycleFault{LoseReceiverReply: true})
+		if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err == nil {
+			t.Fatal("H05 with-dedup expected lost receiver reply error")
+		}
+		before := host.StateSnapshot().Slots["review_alpha"]
+
+		// Even with durable deduplication, RetrySame requires fresh gates.
+		host.SetGate(GateState{FenceValid: true, LiveGatesValid: false, Revoked: false})
+		decStale, err := host.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, host.CurrentFence())
+		if err != nil || decStale.State.Status != obligation.StatusHeld || decStale.State.Attempt != 1 {
+			t.Fatalf("H05 with-dedup stale gate must hold without retry: err=%v dec=%+v", err, decStale)
+		}
+		if rsStale, _ := host.ReceiverStats(); rsStale.SendAttempts != 1 || rsStale.ReceiverChanges != 1 {
+			t.Fatalf("H05 with-dedup stale gate triggered send: %+v", rsStale)
+		}
+
+		authorizeHost(host)
+		dec, err := host.RecoverSlot(ctx, "review_alpha", effect.Uncertain, "", false, host.CurrentFence())
+		if err != nil || dec.State.Status != obligation.StatusSending || dec.State.Attempt != 2 ||
+			dec.State.OperationID != before.OperationID || dec.State.Held != before.Held || !dec.State.Binding.Equal(before.Binding) {
+			t.Fatalf("H05 with-dedup RetrySame must preserve exact ID/hold/binding: err=%v dec=%+v before=%+v", err, dec, before)
+		}
+		rs, _ := host.ReceiverStats()
+		if rs.SendAttempts != 2 || rs.ReceiverChanges != 1 || host.StateSnapshot().SettlementCount != 0 {
+			t.Fatalf("H05 with-dedup stats=%+v settlements=%d, want attempts=2 changes=1 settlements=0", rs, host.StateSnapshot().SettlementCount)
+		}
+	})
 }
 
 func runH06(t *testing.T, h LifecycleHarness) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	host := setupPlannedAlphaHost(t, h, ctx, false)
-	defer func() { _ = host.Stop(ctx) }()
-	host.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: true})
-	if host.InspectView("alpha_check").Current {
-		t.Fatal("H06 revoked view remained readable")
+
+	// 1. Revoked right blocks claim, and late applied receipt settles from sending, observing, and held
+	// without restoring authority or republishing old views.
+	for _, tc := range []struct {
+		name       string
+		openLookup effect.Lookup // empty => stay in StatusSending
+		wantStatus obligation.Status
+	}{
+		{"FromSendingAfterRevocation", "", obligation.StatusSending},
+		{"FromObservingAfterRevocation", effect.Pending, obligation.StatusObserving},
+		{"FromHeldAfterRevocation", effect.Uncertain, obligation.StatusHeld},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := setupPlannedAlphaHost(t, h, ctx, false)
+			defer func() { _ = host.Stop(ctx) }()
+			host.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: true})
+			if host.InspectView("alpha_check").Current {
+				t.Fatal("H06 revoked view remained readable")
+			}
+			if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); !errors.Is(err, obligation.ErrGateRejected) {
+				t.Fatalf("H06 revoked claim allowed: err=%v", err)
+			}
+			authorizeHost(host)
+			if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.openLookup != "" {
+				if decOpen, err := host.RecoverSlot(ctx, "review_alpha", tc.openLookup, "", false, host.CurrentFence()); err != nil || decOpen.State.Status != tc.wantStatus {
+					t.Fatalf("H06 move to %s failed: err=%v dec=%+v", tc.wantStatus, err, decOpen)
+				}
+			}
+			opID := host.StateSnapshot().Slots["review_alpha"].OperationID
+			host.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: true})
+			dec, err := host.InjectReceipt(ctx, ReceiptInput{
+				SlotName: "review_alpha", OperationID: opID, Applied: true,
+				ReceiptID: "rcpt-h06-" + tc.name, Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
+				Digest: "sha256:h06-" + tc.name, CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+			})
+			if err != nil || dec.State.Status != obligation.StatusApplied || dec.AuthorityRestored {
+				t.Fatalf("H06 late receipt (%s): err=%v dec=%+v", tc.name, err, dec)
+			}
+			if host.InspectView("alpha_check").Current {
+				t.Fatalf("H06 late receipt (%s) restored old view readability", tc.name)
+			}
+			snap := host.StateSnapshot()
+			rs, _ := host.ReceiverStats()
+			if rs.SendAttempts != 1 || rs.ReceiverChanges != 1 || snap.SettlementCount != 1 || snap.Budget.Spent != 1 || snap.Budget.Held != 0 {
+				t.Fatalf("H06 accounting/send mismatch (%s): rs=%+v settlements=%d budget=%+v", tc.name, rs, snap.SettlementCount, snap.Budget)
+			}
+		})
 	}
-	if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); !errors.Is(err, obligation.ErrGateRejected) {
-		t.Fatalf("H06 revoked claim allowed: err=%v", err)
-	}
-	authorizeHost(host)
-	if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err != nil {
-		t.Fatal(err)
-	}
-	opID := host.StateSnapshot().Slots["review_alpha"].OperationID
-	host.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: true})
-	dec, err := host.InjectReceipt(ctx, ReceiptInput{
-		SlotName: "review_alpha", OperationID: opID, Applied: true,
-		ReceiptID: "rcpt-h06", Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
-		Digest: "sha256:h06", CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+
+	// 2. Expire evidence (SourceExpired follow-up pass), then deliver a late applied receipt:
+	// alpha views stay unavailable, beta remains readable, zero new sends, original accounting closes once.
+	t.Run("ExpiredEvidenceThenLateReceipt", func(t *testing.T) {
+		host := setupPlannedAlphaHost(t, h, ctx, false)
+		defer func() { _ = host.Stop(ctx) }()
+		if _, err := host.ClaimAndSend(ctx, "review_alpha", 1, host.CurrentFence()); err != nil {
+			t.Fatal(err)
+		}
+		opID := host.StateSnapshot().Slots["review_alpha"].OperationID
+
+		// Expire alpha evidence at revision 3 via follow-up pass.
+		expRes, err := host.InjectFact(ctx, FactInput{
+			AuthSource: "observer",
+			RequestID:  "expire-alpha",
+			FollowUp:   true,
+			Updates:    []FactUpdate{{SourceID: "alpha", Revision: 3, Status: kernel.SourceExpired}},
+			Signal:     true,
+		})
+		if err != nil || !expRes.Accepted {
+			t.Fatalf("H06 expire alpha intake failed: res=%+v err=%v", expRes, err)
+		}
+		if ok, err := host.DrivePass(ctx); err != nil || !ok {
+			t.Fatalf("H06 expire alpha pass failed: ok=%v err=%v", ok, err)
+		}
+		for _, id := range []string{"alpha_view", "alpha_ready", "alpha_check"} {
+			if host.InspectView(id).Current {
+				t.Fatalf("H06 expired view %s remained readable", id)
+			}
+		}
+		if !host.InspectView("beta_check").Current {
+			t.Fatal("H06 unrelated beta view became unreadable after alpha expiry")
+		}
+		host.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: false})
+		dec, err := host.InjectReceipt(ctx, ReceiptInput{
+			SlotName: "review_alpha", OperationID: opID, Applied: true,
+			ReceiptID: "rcpt-h06-expired", Issuer: ReferenceReceiverIssuer, ExpectedIssuer: ReferenceReceiverIssuer,
+			Digest: "sha256:h06-expired", CostKnown: true, Cost: 1, Verified: true, Acceptance: obligation.AcceptanceAccepted,
+		})
+		if err != nil || dec.State.Status != obligation.StatusApplied || dec.AuthorityRestored {
+			t.Fatalf("H06 expired late receipt: err=%v dec=%+v", err, dec)
+		}
+		if host.InspectView("alpha_check").Current {
+			t.Fatal("H06 late receipt restored expired alpha view")
+		}
+		snap := host.StateSnapshot()
+		rs, _ := host.ReceiverStats()
+		if rs.SendAttempts != 1 || rs.ReceiverChanges != 1 || snap.SettlementCount != 1 || snap.Budget.Spent != 1 || snap.Budget.Held != 0 {
+			t.Fatalf("H06 expired accounting/send mismatch: rs=%+v settlements=%d budget=%+v", rs, snap.SettlementCount, snap.Budget)
+		}
 	})
-	if err != nil || dec.State.Status != obligation.StatusApplied || dec.AuthorityRestored {
-		t.Fatalf("H06 late receipt: err=%v dec=%+v", err, dec)
-	}
-	if host.InspectView("alpha_check").Current {
-		t.Fatal("H06 late receipt restored old view readability")
-	}
-	if host.StateSnapshot().Budget.Spent != 1 || host.StateSnapshot().Budget.Held != 0 {
-		t.Fatalf("H06 accounting mismatch: %+v", host.StateSnapshot().Budget)
-	}
 }

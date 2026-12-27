@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,7 +39,7 @@ func TestKernelLifecycleSuite(t *testing.T) {
 			}
 			if exportDir != "" {
 				if err := contracttest.ExportLifecycleArtifacts(exportDir, export, oracleDiffMD); err != nil {
-					t.Fatalf("ExportLifecycleArtifacts: %v", err)
+					t.Errorf("ExportLifecycleArtifacts: %v", err)
 				}
 			}
 		},
@@ -912,7 +913,10 @@ func TestM06NegativeControlHelper(t *testing.T) {
 
 func BenchmarkKernelDirtyBranches(b *testing.B) {
 	scope := contracttest.TwoReviewScope(mater.Projection)
-	_, _, prog, err := contracttest.TwoReviewProgram(scope, "v1", nil)
+	var calls atomic.Int64
+	_, _, prog, err := contracttest.TwoReviewProgram(scope, "v1", func(string) {
+		calls.Add(1)
+	})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -927,46 +931,47 @@ func BenchmarkKernelDirtyBranches(b *testing.B) {
 	one := []kernel.SourceEntry{mkSrc("alpha", 2, "1"), mkSrc("beta", 1, "0")}
 	both := []kernel.SourceEntry{mkSrc("alpha", 2, "1"), mkSrc("beta", 2, "1")}
 
-	b.Run("0_dirty", func(b *testing.B) {
-		in := kernel.Input{Trigger: "idle", TriggerBindingDigest: mater.TupleDigest("b/v1", "idle"), PriorSources: base, Sources: base}
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			prep, err := prog.Prepare(in)
-			if err != nil {
-				b.Fatal(err)
+	cases := []struct {
+		name      string
+		in        kernel.Input
+		wantCalls int64
+	}{
+		{
+			name:      "0_dirty",
+			in:        kernel.Input{Trigger: "idle", TriggerBindingDigest: mater.TupleDigest("b/v1", "idle"), PriorSources: base, Sources: base},
+			wantCalls: 0,
+		},
+		{
+			name:      "1_dirty",
+			in:        kernel.Input{Trigger: "one", TriggerBindingDigest: mater.TupleDigest("b/v1", "one"), PriorSources: base, Sources: one, Changed: []string{"alpha"}},
+			wantCalls: 3,
+		},
+		{
+			name:      "all_dirty",
+			in:        kernel.Input{Trigger: "all", TriggerBindingDigest: mater.TupleDigest("b/v1", "all"), PriorSources: base, Sources: both, Changed: []string{"alpha", "beta"}},
+			wantCalls: 6,
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			calls.Store(0)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				prep, err := prog.Prepare(tc.in)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := prog.Decide(prep); err != nil {
+					b.Fatal(err)
+				}
 			}
-			if _, err := prog.Decide(prep); err != nil {
-				b.Fatal(err)
+			b.StopTimer()
+			if calls.Load() != tc.wantCalls*int64(b.N) {
+				b.Fatalf("calls=%d for b.N=%d, want %d/op", calls.Load(), b.N, tc.wantCalls)
 			}
-		}
-	})
-	b.Run("1_dirty", func(b *testing.B) {
-		in := kernel.Input{Trigger: "one", TriggerBindingDigest: mater.TupleDigest("b/v1", "one"), PriorSources: base, Sources: one, Changed: []string{"alpha"}}
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			prep, err := prog.Prepare(in)
-			if err != nil {
-				b.Fatal(err)
-			}
-			if _, err := prog.Decide(prep); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("all_dirty", func(b *testing.B) {
-		in := kernel.Input{Trigger: "all", TriggerBindingDigest: mater.TupleDigest("b/v1", "all"), PriorSources: base, Sources: both, Changed: []string{"alpha", "beta"}}
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			prep, err := prog.Prepare(in)
-			if err != nil {
-				b.Fatal(err)
-			}
-			if _, err := prog.Decide(prep); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
+			b.ReportMetric(float64(calls.Load())/float64(b.N), "calls/op")
+		})
+	}
 }

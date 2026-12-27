@@ -368,13 +368,20 @@ func (h *refLifecycleHost) CrashStop() {
 func canonicalRequestBinding(in FactInput) mater.RequestBinding {
 	ups := slices.Clone(in.Updates)
 	sort.Slice(ups, func(i, j int) bool { return ups[i].SourceID < ups[j].SourceID })
-	fields := make([]string, 0, len(ups)*3)
+	fields := make([]string, 0, len(ups)*4)
 	for _, u := range ups {
 		fields = append(fields, u.SourceID, fmt.Sprintf("%d", u.Revision), u.Value)
+		if u.Status != "" {
+			fields = append(fields, string(u.Status))
+		}
+	}
+	conv := in.RequestSource
+	if conv == "" && in.FollowUp {
+		conv = "follow-up"
 	}
 	return mater.RequestBinding{
 		Destination:  "two-review",
-		Conversation: in.RequestSource,
+		Conversation: conv,
 		Purpose:      "check",
 		BodyDigest:   mater.TupleDigest("fact-updates/v1", fields...),
 	}
@@ -457,7 +464,7 @@ func (h *refLifecycleHost) InjectFact(_ context.Context, in FactInput) (IntakeRe
 	seq := staged.NextSeq
 	staged.Revision++
 	for _, u := range in.Updates {
-		staged.Sources[u.SourceID] = storedSource{Revision: u.Revision, Value: u.Value}
+		staged.Sources[u.SourceID] = storedSource{Revision: u.Revision, Value: u.Value, Status: u.Status}
 		for _, id := range []string{"alpha_view", "alpha_ready", "alpha_check", "beta_view", "beta_ready", "beta_check"} {
 			if branchSource(id) == u.SourceID {
 				v := staged.Views[id]
@@ -506,6 +513,20 @@ func buildSourceEntries(m map[string]storedSource) []kernel.SourceEntry {
 		if !ok {
 			continue
 		}
+		status := st.Status
+		if status == "" {
+			status = kernel.SourceValid
+		}
+		if status != kernel.SourceValid {
+			out = append(out, kernel.SourceEntry{
+				ID:            id,
+				Revision:      st.Revision,
+				LineageDigest: "lin-" + id,
+				Schema:        "count_v1",
+				Status:        status,
+			})
+			continue
+		}
 		b := []byte(st.Value)
 		out = append(out, kernel.SourceEntry{
 			ID:            id,
@@ -535,7 +556,7 @@ func (h *refLifecycleHost) Next(_ context.Context, owner mater.Owner, _ mater.Li
 	curSources := maps.Clone(h.disk.CommittedSources)
 	changed := make([]string, 0, len(req.Input.Updates)+1)
 	for _, u := range req.Input.Updates {
-		curSources[u.SourceID] = storedSource{Revision: u.Revision, Value: u.Value}
+		curSources[u.SourceID] = storedSource{Revision: u.Revision, Value: u.Value, Status: u.Status}
 		changed = append(changed, u.SourceID)
 	}
 	if h.fault.RecomputeCleanBranch && !slices.Contains(changed, "beta") {
@@ -557,7 +578,11 @@ func (h *refLifecycleHost) Next(_ context.Context, owner mater.Owner, _ mater.Li
 		Changed:              changed,
 	}
 	if h.cfg.Scope.Kind == mater.Obligation {
-		kIn.RequestSource = req.Input.RequestSource
+		if req.Input.FollowUp {
+			kIn.FollowUp = true
+		} else {
+			kIn.RequestSource = req.Input.RequestSource
+		}
 	}
 	prep, err := h.prog.Prepare(kIn)
 	if err != nil {
@@ -685,24 +710,38 @@ func (h *refLifecycleHost) Commit(ctx context.Context, g mater.Guard, prop kerne
 
 	for _, vd := range prop.Views() {
 		prev := staged.Views[vd.NodeID]
+		isVal := vd.Outcome == kernel.OutcomeValue
+		val := ""
+		dig := ""
+		if isVal {
+			val = string(vd.Value.Bytes())
+			dig = vd.ContentDigest
+		}
 		staged.Views[vd.NodeID] = ViewSnapshot{
 			NodeID:    vd.NodeID,
-			Value:     string(vd.Value.Bytes()),
-			Digest:    vd.ContentDigest,
+			Value:     val,
+			Digest:    dig,
 			Version:   g.Step,
 			EvalCount: prev.EvalCount + 1,
-			Current:   !hasPendingUpdate(&staged, branchSource(vd.NodeID), 1),
+			Current:   isVal && !hasPendingUpdate(&staged, branchSource(vd.NodeID), 1),
 		}
 	}
 	for _, dr := range prop.Decisions() {
 		prev := staged.Views[dr.NodeID]
+		isVal := dr.Outcome == kernel.OutcomeValue
+		val := ""
+		dig := ""
+		if isVal {
+			val = string(dr.Value.Bytes())
+			dig = dr.ContentDigest
+		}
 		staged.Views[dr.NodeID] = ViewSnapshot{
 			NodeID:    dr.NodeID,
-			Value:     string(dr.Value.Bytes()),
-			Digest:    dr.ContentDigest,
+			Value:     val,
+			Digest:    dig,
 			Version:   g.Step,
 			EvalCount: prev.EvalCount + 1,
-			Current:   !hasPendingUpdate(&staged, branchSource(dr.NodeID), 1),
+			Current:   isVal && !hasPendingUpdate(&staged, branchSource(dr.NodeID), 1),
 		}
 	}
 	tamperPayload := h.fault.MutateSlotPayload
@@ -763,7 +802,7 @@ func (h *refLifecycleHost) Commit(ctx context.Context, g mater.Guard, prop kerne
 		}
 	}
 	for _, u := range req.Input.Updates {
-		staged.CommittedSources[u.SourceID] = storedSource{Revision: u.Revision, Value: u.Value}
+		staged.CommittedSources[u.SourceID] = storedSource{Revision: u.Revision, Value: u.Value, Status: u.Status}
 	}
 	planDigest := h.plan.Digest()
 	staged.Decisions[decID] = DecisionSummary{

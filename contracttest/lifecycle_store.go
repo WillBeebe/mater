@@ -85,8 +85,9 @@ type storedRequest struct {
 }
 
 type storedSource struct {
-	Revision uint64 `json:"revision"`
-	Value    string `json:"value"`
+	Revision uint64              `json:"revision"`
+	Value    string              `json:"value"`
+	Status   kernel.SourceStatus `json:"status,omitempty"`
 }
 
 type persistedCounters struct {

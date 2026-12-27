@@ -3,6 +3,7 @@ package contracttest
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/WillBeebe/mater/budget"
 	"github.com/WillBeebe/mater/durable"
 	"github.com/WillBeebe/mater/effect"
+	"github.com/WillBeebe/mater/kernel"
 	"github.com/WillBeebe/mater/obligation"
 )
 
@@ -136,10 +138,12 @@ func (c *FakeClock) WaitWaiters(ctx context.Context, n int) error {
 }
 
 // FactUpdate supplies one versioned source observation update for an intake request.
+// Empty Status defaults to kernel.SourceValid.
 type FactUpdate struct {
-	SourceID string `json:"source_id"`
-	Revision uint64 `json:"revision"`
-	Value    string `json:"value"` // "0" or "1"
+	SourceID string              `json:"source_id"`
+	Revision uint64              `json:"revision"`
+	Value    string              `json:"value"` // "0" or "1" when valid; empty when unavailable
+	Status   kernel.SourceStatus `json:"status,omitempty"`
 }
 
 // FactInput is an authenticated intake request submitted to LifecycleHost.
@@ -147,6 +151,7 @@ type FactInput struct {
 	AuthSource    string       `json:"auth_source"`
 	RequestID     string       `json:"request_id"`
 	RequestSource string       `json:"request_source"`
+	FollowUp      bool         `json:"follow_up,omitempty"`
 	Updates       []FactUpdate `json:"updates"`
 	Signal        bool         `json:"signal"`
 }
@@ -379,6 +384,9 @@ func resolveLifecycleHarness(t *testing.T, h LifecycleHarness) LifecycleHarness 
 
 // ExportLifecycleArtifacts atomically writes trace_t01_t08.json and oracle_diff.md into dir.
 func ExportLifecycleArtifacts(dir string, export TraceExport, oracleDiffMD string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
 	raw, err := json.MarshalIndent(export, "", "  ")
 	if err != nil {
 		return err

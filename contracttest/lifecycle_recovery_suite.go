@@ -63,6 +63,31 @@ func runH07(t *testing.T, h LifecycleHarness) {
 func runH08(t *testing.T, h LifecycleHarness) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	// 0. Release proven-unused hold with conservation preserved (Held=0, Spent=0, Available=Total, 0 receiver changes).
+	t.Run("ProvenUnusedHoldRelease", func(t *testing.T) {
+		relHost := setupPlannedAlphaHost(t, h, ctx, false)
+		defer func() { _ = relHost.Stop(ctx) }()
+		relHost.SetFault(LifecycleFault{SkipReceiverIO: true})
+		if _, err := relHost.ClaimAndSend(ctx, "review_alpha", 1, relHost.CurrentFence()); err != nil {
+			t.Fatal(err)
+		}
+		if b := relHost.StateSnapshot().Budget; b.Held != 1 || b.Spent != 0 || b.Total-b.Held-b.Spent != 1 {
+			t.Fatalf("H08 pre-release budget mismatch: %+v", b)
+		}
+		relHost.SetGate(GateState{FenceValid: false, LiveGatesValid: false, Revoked: true})
+		decRel, err := relHost.RecoverSlot(ctx, "review_alpha", effect.ProvenAbsent, "proof-h08-unused", true, relHost.CurrentFence())
+		if err != nil || decRel.State.Status != obligation.StatusRefused || !decRel.State.HoldReleased {
+			t.Fatalf("H08 release proven-unused hold failed: err=%v dec=%+v", err, decRel)
+		}
+		b := relHost.StateSnapshot().Budget
+		if b.Held != 0 || b.Spent != 0 || b.Total != 2 || b.Held+b.Spent+(b.Total-b.Held-b.Spent) != b.Total {
+			t.Fatalf("H08 post-release conservation mismatch: %+v", b)
+		}
+		if rs, _ := relHost.ReceiverStats(); rs.SendAttempts != 0 || rs.ReceiverChanges != 0 {
+			t.Fatalf("H08 proven-unused release had receiver activity: %+v", rs)
+		}
+	})
+
 	// 1. Overrun rejected without settling.
 	host := setupPlannedAlphaHost(t, h, ctx, false)
 	defer func() { _ = host.Stop(ctx) }()

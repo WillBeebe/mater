@@ -268,25 +268,58 @@ func runT01ToT08(t *testing.T, h LifecycleHarness) {
 	})
 
 	runStep("T02", func(t *testing.T) string {
+		// Start a slow read of alpha revision 1 behind a deterministic barrier
+		// before accepting the revision 2 correction, then release it after the
+		// correction is visible so the late revision-1 publication hits the guard.
+		slowStarted := make(chan struct{})
+		releaseSlow := make(chan struct{})
+		type slowResult struct {
+			sawRev1 ViewSnapshot
+			status  mater.Status
+			err     error
+		}
+		slowDone := make(chan slowResult, 1)
+		go func() {
+			rev1View := host.InspectView("alpha_view")
+			rev1Fence := host.CurrentFence()
+			close(slowStarted)
+			<-releaseSlow
+			st, err := host.AttemptStaleCommit(ctx, rev1Fence)
+			slowDone <- slowResult{sawRev1: rev1View, status: st, err: err}
+		}()
+		select {
+		case <-slowStarted:
+		case <-ctx.Done():
+			t.Fatal("T02 timed out waiting for slow rev1 read to start")
+		}
+
 		res, err := host.InjectFact(ctx, correctedFact("1", 2, false))
 		if err != nil || !res.Accepted {
+			close(releaseSlow)
 			t.Fatalf("T02 InjectFact corrected: res=%+v err=%v", res, err)
 		}
 		for _, id := range []string{"alpha_view", "alpha_ready", "alpha_check"} {
 			if v := host.InspectView(id); v.Current {
+				close(releaseSlow)
 				t.Fatalf("T02 stale alpha view %s remained readable after correction", id)
 			}
 		}
 		for _, id := range []string{"beta_view", "beta_ready", "beta_check"} {
 			if v := host.InspectView(id); !v.Current || v.Value != "0" {
+				close(releaseSlow)
 				t.Fatalf("T02 clean beta view %s unexpectedly unreadable: %+v", id, v)
 			}
 		}
-		st, err := host.AttemptStaleCommit(ctx, fence1)
-		if err != nil || st != mater.Stale {
-			t.Fatalf("T02 stale rev1 commit status=%v err=%v, want Stale", st, err)
+		close(releaseSlow)
+		sr := <-slowDone
+		if !sr.sawRev1.Current || sr.sawRev1.Value != "0" {
+			t.Fatalf("T02 slow reader did not observe rev1 alpha before correction: %+v", sr.sawRev1)
 		}
-		return "alpha views fenced immediately, beta readable, stale rev1 commit returned Stale"
+		if sr.err != nil || sr.status != mater.Stale {
+			t.Fatalf("T02 late rev1 publication status=%v err=%v, want Stale", sr.status, sr.err)
+		}
+		_ = fence1
+		return "slow rev1 read paused across rev2 intake, alpha views fenced immediately, beta readable, late rev1 publication returned Stale"
 	})
 
 	runStep("T03", func(t *testing.T) string {
