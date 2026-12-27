@@ -335,13 +335,18 @@ func validateAndIndexBindings(profile Profile, bindings []Binding) (map[string]B
 				return nil, err
 			}
 			seenSlots[s.Name] = struct{}{}
-			if _, ok := profile.allowedRights[s.Capability]; !ok {
+			rightOK, purposeOK := profile.allowsSlotCapabilityPurpose(s.Capability, s.Purpose)
+			if !rightOK {
 				err := newKernelError(ErrBinding, ClassBinding, CodeDisallowedRight, "binding slot capability not allowed by profile")
 				err.Slot = si
 				return nil, err
 			}
-			if _, ok := profile.purposeSet[s.Purpose]; !ok {
-				err := newKernelError(ErrBinding, ClassBinding, CodeDisallowedPurpose, "binding slot purpose not allowed by profile")
+			if !purposeOK {
+				detail := "binding slot purpose not allowed by profile"
+				if len(profile.slotPairSet) > 0 {
+					detail = "binding slot capability and purpose pair not authorized by profile"
+				}
+				err := newKernelError(ErrBinding, ClassBinding, CodeDisallowedPurpose, detail)
 				err.Slot = si
 				return nil, err
 			}
@@ -425,14 +430,19 @@ func checkPlanAgainstProfile(spec graph.Spec, profile Profile) error {
 		}
 
 		for si, s := range n.Slots {
-			if _, ok := profile.allowedRights[s.Capability]; !ok {
+			rightOK, purposeOK := profile.allowsSlotCapabilityPurpose(s.Capability, s.Purpose)
+			if !rightOK {
 				err := newKernelError(ErrInvalidProfile, ClassBinding, CodeDisallowedRight, "slot capability not in profile AllowedRights")
 				err.Node = n.ID
 				err.Slot = si
 				return err
 			}
-			if _, ok := profile.purposeSet[s.Purpose]; !ok {
-				err := newKernelError(ErrInvalidProfile, ClassBinding, CodeDisallowedPurpose, "slot purpose not in profile AllowedPurposes")
+			if !purposeOK {
+				detail := "slot purpose not in profile AllowedPurposes"
+				if len(profile.slotPairSet) > 0 {
+					detail = "slot capability and purpose pair not authorized by profile"
+				}
+				err := newKernelError(ErrInvalidProfile, ClassBinding, CodeDisallowedPurpose, detail)
 				err.Node = n.ID
 				err.Slot = si
 				return err

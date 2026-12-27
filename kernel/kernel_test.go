@@ -1442,3 +1442,190 @@ func TestExampleHostNextReturnsVersionedSnapshot(t *testing.T) {
 		t.Fatal("unexpected source revision formatting")
 	}
 }
+
+func TestProfileAllowedSlotPairsAndCrossPairRefusal(t *testing.T) {
+	baseSpec := testProfileSpec(mater.Obligation)
+	baseSpec.Manifest.AllowedRights = []string{"review", "notify"}
+	baseSpec.AllowedPurposes = []string{"check", "alert"}
+	baseSpec.AllowedSlotPairs = []kernel.CapabilityPurpose{
+		{Capability: "notify", Purpose: "alert"},
+		{Capability: "review", Purpose: "check"},
+	}
+
+	prof, err := kernel.NewProfile(baseSpec)
+	if err != nil {
+		t.Fatalf("NewProfile with AllowedSlotPairs failed: %v", err)
+	}
+
+	// Getter returns sorted defensive copy; caller mutations cannot leak.
+	baseSpec.AllowedSlotPairs[0].Purpose = "tampered"
+	gotPairs := prof.AllowedSlotPairs()
+	if len(gotPairs) != 2 || gotPairs[0] != (kernel.CapabilityPurpose{Capability: "notify", Purpose: "alert"}) || gotPairs[1] != (kernel.CapabilityPurpose{Capability: "review", Purpose: "check"}) {
+		t.Fatalf("AllowedSlotPairs = %+v", gotPairs)
+	}
+	gotPairs[0].Capability = "mutated"
+	if prof.AllowedSlotPairs()[0].Capability != "notify" {
+		t.Fatal("mutating AllowedSlotPairs getter leaked into Profile")
+	}
+
+	// Reordered pairs produce identical ProfileDigest; adding/changing a pair alters ProfileDigest.
+	reordered := testProfileSpec(mater.Obligation)
+	reordered.Manifest.AllowedRights = []string{"notify", "review"}
+	reordered.AllowedPurposes = []string{"alert", "check"}
+	reordered.AllowedSlotPairs = []kernel.CapabilityPurpose{
+		{Capability: "review", Purpose: "check"},
+		{Capability: "notify", Purpose: "alert"},
+		{Capability: "review", Purpose: "check"}, // duplicate ignored canonically
+	}
+	dReordered, err := kernel.ComputeProfileDigest(reordered)
+	if err != nil {
+		t.Fatalf("ComputeProfileDigest(reordered): %v", err)
+	}
+	if dReordered != prof.Digest() {
+		t.Fatalf("reordered AllowedSlotPairs diverged: %s != %s", dReordered, prof.Digest())
+	}
+
+	unpaired := testProfileSpec(mater.Obligation)
+	unpaired.Manifest.AllowedRights = []string{"review", "notify"}
+	unpaired.AllowedPurposes = []string{"check", "alert"}
+	dUnpaired, err := kernel.ComputeProfileDigest(unpaired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dUnpaired == prof.Digest() {
+		t.Fatal("expected AllowedSlotPairs to produce a distinct ProfileDigest from unrestricted Cartesian rights/purposes")
+	}
+
+	// Authorized pair (review, check) binds cleanly.
+	twoPlan := loadTwoReviewPlan(t)
+	if _, err := kernel.Bind(twoPlan, prof, twoReviewBindings()); err != nil {
+		t.Fatalf("Bind authorized pair (review, check) failed: %v", err)
+	}
+
+	// Unauthorized cross-pair (review, alert): both capability and purpose are individually
+	// listed, yet the pair is NOT authorized and MUST fail closed at Bind.
+	crossSpec := twoPlan.Spec()
+	for i := range crossSpec.Nodes {
+		if crossSpec.Nodes[i].ID == "alpha_check" {
+			crossSpec.Nodes[i].Slots[0].Purpose = "alert"
+		}
+	}
+	crossPlan, err := graph.Compile(crossSpec, graph.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossBindings := twoReviewBindings()
+	crossBindings[1].Slots[0].Purpose = "alert"
+	_, err = kernel.Bind(crossPlan, prof, crossBindings)
+	assertKernelError(t, err, kernel.ErrBinding, kernel.CodeDisallowedPurpose)
+
+	// Plan-side check also rejects unauthorized cross-pair when binding is otherwise authorized.
+	_, err = kernel.Bind(crossPlan, prof, twoReviewBindings())
+	assertKernelError(t, err, kernel.ErrInvalidProfile, kernel.CodeDisallowedPurpose)
+
+	// AllowedSlotPairs alone (without duplicating AllowedPurposes) authorizes only listed pairs.
+	pairsOnly := testProfileSpec(mater.Obligation)
+	pairsOnly.Manifest.AllowedRights = []string{"review", "notify"}
+	pairsOnly.AllowedPurposes = nil
+	pairsOnly.AllowedSlotPairs = []kernel.CapabilityPurpose{{Capability: "review", Purpose: "check"}}
+	profPairsOnly, err := kernel.NewProfile(pairsOnly)
+	if err != nil {
+		t.Fatalf("NewProfile pairs-only failed: %v", err)
+	}
+	if _, err := kernel.Bind(twoPlan, profPairsOnly, twoReviewBindings()); err != nil {
+		t.Fatalf("Bind pairs-only authorized slot failed: %v", err)
+	}
+	_, err = kernel.Bind(crossPlan, profPairsOnly, crossBindings)
+	assertKernelError(t, err, kernel.ErrBinding, kernel.CodeDisallowedPurpose)
+
+	// Rights expansion refusal: pair capability outside Manifest.AllowedRights fails closed.
+	expandRight := testProfileSpec(mater.Obligation)
+	expandRight.Manifest.AllowedRights = []string{"review"}
+	expandRight.AllowedPurposes = []string{"check", "alert"}
+	expandRight.AllowedSlotPairs = []kernel.CapabilityPurpose{{Capability: "notify", Purpose: "alert"}}
+	_, err = kernel.NewProfile(expandRight)
+	assertKernelError(t, err, kernel.ErrInvalidProfile, kernel.CodeDisallowedRight)
+
+	// Purpose outside non-empty AllowedPurposes fails closed.
+	badPurpose := testProfileSpec(mater.Obligation)
+	badPurpose.Manifest.AllowedRights = []string{"review"}
+	badPurpose.AllowedPurposes = []string{"check"}
+	badPurpose.AllowedSlotPairs = []kernel.CapabilityPurpose{{Capability: "review", Purpose: "alert"}}
+	_, err = kernel.NewProfile(badPurpose)
+	assertKernelError(t, err, kernel.ErrInvalidProfile, kernel.CodeDisallowedPurpose)
+}
+
+func TestP12StatusOnlyChangeAndSameRevStatusConflict(t *testing.T) {
+	prof, err := kernel.NewProfile(testProfileSpec(mater.Obligation))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog, err := kernel.Bind(loadTwoReviewPlan(t), prof, twoReviewBindings())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rev1Valid := []kernel.SourceEntry{
+		validSource("alpha", 1, "lin-alpha", []byte("0")),
+		validSource("beta", 1, "lin-beta", []byte("0")),
+	}
+	rev1Revoked := []kernel.SourceEntry{
+		{ID: "alpha", Revision: 1, LineageDigest: "lin-alpha", Schema: "count_v1", Status: kernel.SourceRevoked},
+		validSource("beta", 1, "lin-beta", []byte("0")),
+	}
+	// Status change without advancing revision fails closed as conflict.
+	_, err = prog.Prepare(kernel.Input{
+		Trigger:              "same-rev-status",
+		TriggerBindingDigest: "bind-same-rev-status",
+		FollowUp:             true,
+		PriorSources:         rev1Valid,
+		Sources:              rev1Revoked,
+		Changed:              []string{"alpha"},
+	})
+	assertKernelError(t, err, kernel.ErrSourceConflict, kernel.CodeSameRevisionMutated)
+
+	// Status-only change between two unavailable states (missing rev 1 -> revoked rev 2):
+	// omitting from Changed fails closed; listing in Changed succeeds and alters Version().
+	rev1Missing := []kernel.SourceEntry{
+		{ID: "alpha", Revision: 1, LineageDigest: "lin-alpha", Schema: "count_v1", Status: kernel.SourceMissing},
+		validSource("beta", 1, "lin-beta", []byte("0")),
+	}
+	rev2Revoked := []kernel.SourceEntry{
+		{ID: "alpha", Revision: 2, LineageDigest: "lin-alpha", Schema: "count_v1", Status: kernel.SourceRevoked},
+		validSource("beta", 1, "lin-beta", []byte("0")),
+	}
+	_, err = prog.Prepare(kernel.Input{
+		Trigger:              "status-only-omit",
+		TriggerBindingDigest: "bind-status-only",
+		FollowUp:             true,
+		PriorSources:         rev1Missing,
+		Sources:              rev2Revoked,
+		Changed:              nil,
+	})
+	assertKernelError(t, err, kernel.ErrSourceConflict, kernel.CodeOmittedChange)
+
+	prepBase, err := prog.Prepare(kernel.Input{
+		Trigger:              "status-only",
+		TriggerBindingDigest: "bind-status-only",
+		RequestSource:        "beta",
+		Sources:              rev1Missing,
+		Changed:              []string{"alpha", "beta"},
+	})
+	if err != nil {
+		t.Fatalf("Prepare baseline missing alpha: %v", err)
+	}
+	prepNext, err := prog.Prepare(kernel.Input{
+		Trigger:              "status-only",
+		TriggerBindingDigest: "bind-status-only",
+		FollowUp:             true,
+		PriorSources:         rev1Missing,
+		Sources:              rev2Revoked,
+		Changed:              []string{"alpha"},
+	})
+	if err != nil {
+		t.Fatalf("Prepare status-only missing->revoked: %v", err)
+	}
+	if prepNext.Version() == prepBase.Version() {
+		t.Fatal("status-only transition missing->revoked did not change Prepared.Version()")
+	}
+}

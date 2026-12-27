@@ -190,6 +190,15 @@ type PolicyApproval struct {
 	ImplementationDigest string
 }
 
+// CapabilityPurpose pairs an authorized slot capability with an authorized slot
+// purpose. When ProfileSpec.AllowedSlotPairs is non-empty, Bind requires every
+// slot's (Capability, Purpose) pair to appear in that allowlist rather than
+// authorizing the full Cartesian product of AllowedRights and AllowedPurposes.
+type CapabilityPurpose struct {
+	Capability string
+	Purpose    string
+}
+
 // ProfileSpec specifies host-approved inputs to construct an immutable Profile.
 // If ProfileDigest is non-empty, NewProfile verifies it equals the canonical
 // digest recomputed from the remaining host-approved fields.
@@ -201,6 +210,7 @@ type ProfileSpec struct {
 	CostUnit         string
 	Codecs           []CodecSpec
 	AllowedPurposes  []string
+	AllowedSlotPairs []CapabilityPurpose
 	ApprovedPolicies []PolicyApproval
 }
 
@@ -218,6 +228,8 @@ type Profile struct {
 	allowedRights    map[string]struct{}
 	allowedPurposes  []string
 	purposeSet       map[string]struct{}
+	allowedSlotPairs []CapabilityPurpose
+	slotPairSet      map[CapabilityPurpose]struct{}
 	permittedOutputs map[string]struct{}
 	approvedPolicies []PolicyApproval
 	policyByReducer  map[string]PolicyApproval
@@ -324,6 +336,37 @@ func normalizeProfileSpec(spec ProfileSpec) (Profile, error) {
 	for _, r := range manifest.AllowedRights {
 		allowedRights[strings.TrimSpace(r)] = struct{}{}
 	}
+
+	var allowedSlotPairs []CapabilityPurpose
+	var slotPairSet map[CapabilityPurpose]struct{}
+	if len(spec.AllowedSlotPairs) > 0 {
+		slotPairSet = make(map[CapabilityPurpose]struct{}, len(spec.AllowedSlotPairs))
+		allowedSlotPairs = make([]CapabilityPurpose, 0, len(spec.AllowedSlotPairs))
+		for _, pair := range spec.AllowedSlotPairs {
+			if !isValidName(pair.Capability) || !isValidName(pair.Purpose) {
+				return Profile{}, newKernelError(ErrInvalidProfile, ClassName, CodeInvalidProfile, "invalid capability or purpose in allowed slot pair")
+			}
+			if _, ok := allowedRights[pair.Capability]; !ok {
+				return Profile{}, newKernelError(ErrInvalidProfile, ClassBinding, CodeDisallowedRight, "allowed slot pair capability is not permitted by manifest AllowedRights")
+			}
+			if len(purposeSet) > 0 {
+				if _, ok := purposeSet[pair.Purpose]; !ok {
+					return Profile{}, newKernelError(ErrInvalidProfile, ClassBinding, CodeDisallowedPurpose, "allowed slot pair purpose is not in profile AllowedPurposes")
+				}
+			}
+			if _, dup := slotPairSet[pair]; !dup {
+				slotPairSet[pair] = struct{}{}
+				allowedSlotPairs = append(allowedSlotPairs, pair)
+			}
+		}
+		slices.SortFunc(allowedSlotPairs, func(a, b CapabilityPurpose) int {
+			if c := strings.Compare(a.Capability, b.Capability); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Purpose, b.Purpose)
+		})
+	}
+
 	permittedOutputs := make(map[string]struct{})
 	if len(manifest.PermittedOutputs) > 0 {
 		for _, o := range manifest.PermittedOutputs {
@@ -333,7 +376,7 @@ func normalizeProfileSpec(spec ProfileSpec) (Profile, error) {
 		permittedOutputs[out] = struct{}{}
 	}
 
-	digest := computeCanonicalProfileDigest(manifest, spec.GraphLimits, spec.PassLimits, spec.CostUnit, codecs, allowedPurposes, approvedPolicies)
+	digest := computeCanonicalProfileDigest(manifest, spec.GraphLimits, spec.PassLimits, spec.CostUnit, codecs, allowedPurposes, allowedSlotPairs, approvedPolicies)
 
 	return Profile{
 		valid:            true,
@@ -347,6 +390,8 @@ func normalizeProfileSpec(spec ProfileSpec) (Profile, error) {
 		allowedRights:    allowedRights,
 		allowedPurposes:  allowedPurposes,
 		purposeSet:       purposeSet,
+		allowedSlotPairs: allowedSlotPairs,
+		slotPairSet:      slotPairSet,
 		permittedOutputs: permittedOutputs,
 		approvedPolicies: approvedPolicies,
 		policyByReducer:  policyByReducer,
@@ -383,6 +428,7 @@ func computeCanonicalProfileDigest(
 	costUnit string,
 	sortedCodecs []CodecSpec,
 	sortedPurposes []string,
+	sortedSlotPairs []CapabilityPurpose,
 	sortedPolicies []PolicyApproval,
 ) string {
 	ev := canonicalSortedStrings(m.PermittedEvidence)
@@ -412,6 +458,11 @@ func computeCanonicalProfileDigest(
 	policyFields := make([]string, 0, len(sortedPolicies)*3)
 	for _, ap := range sortedPolicies {
 		policyFields = append(policyFields, ap.Reducer, ap.Policy, ap.ImplementationDigest)
+	}
+
+	pairFields := make([]string, 0, len(sortedSlotPairs)*2)
+	for _, pair := range sortedSlotPairs {
+		pairFields = append(pairFields, pair.Capability, pair.Purpose)
 	}
 
 	manifestDigest := mater.TupleDigest(
@@ -456,6 +507,7 @@ func computeCanonicalProfileDigest(
 		limitsDigest,
 		costUnit,
 		mater.TupleDigest("mater.kernel.purposes/v1", sortedPurposes...),
+		mater.TupleDigest("mater.kernel.slot_pairs/v1", pairFields...),
 		mater.TupleDigest("mater.kernel.codecs/v1", codecFields...),
 		mater.TupleDigest("mater.kernel.policies/v1", policyFields...),
 	)
@@ -519,6 +571,22 @@ func (p Profile) Codecs() []CodecSpec { return slices.Clone(p.codecs) }
 
 // AllowedPurposes returns a defensive copy of the sorted allowed slot purposes.
 func (p Profile) AllowedPurposes() []string { return slices.Clone(p.allowedPurposes) }
+
+// AllowedSlotPairs returns a defensive copy of the sorted authorized slot
+// capability/purpose pairs, or nil if no explicit pair restriction was set.
+func (p Profile) AllowedSlotPairs() []CapabilityPurpose { return slices.Clone(p.allowedSlotPairs) }
+
+func (p Profile) allowsSlotCapabilityPurpose(capability, purpose string) (rightOK, purposeOK bool) {
+	if _, ok := p.allowedRights[capability]; !ok {
+		return false, false
+	}
+	if len(p.slotPairSet) > 0 {
+		_, ok := p.slotPairSet[CapabilityPurpose{Capability: capability, Purpose: purpose}]
+		return true, ok
+	}
+	_, ok := p.purposeSet[purpose]
+	return true, ok
+}
 
 // ApprovedPolicies returns a defensive copy of the sorted policy approvals.
 func (p Profile) ApprovedPolicies() []PolicyApproval { return slices.Clone(p.approvedPolicies) }
