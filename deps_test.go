@@ -19,6 +19,7 @@ const (
 var pureCorePackages = []string{
 	".",
 	"./activity",
+	"./budget",
 	"./decision",
 	"./durable",
 	"./effect",
@@ -223,6 +224,30 @@ func validatePureCoreDeps(allDepsOutput, nonStdDepsOutput string) error {
 	return nil
 }
 
+func validateBudgetLeafDeps(allDepsOutput, nonStdDepsOutput string) error {
+	budgetPkg := materModulePath + "/budget"
+	fariPolicyPkg := materModulePath + "/effect/faripolicy"
+	for _, raw := range strings.Split(strings.ReplaceAll(nonStdDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if pkg != budgetPkg && pkg != fariPolicyPkg {
+			return fmt.Errorf("mater/budget must remain a pure leaf (only %s allowed), found %q", fariPolicyPkg, pkg)
+		}
+	}
+	for _, raw := range strings.Split(strings.ReplaceAll(allDepsOutput, "\r\n", "\n"), "\n") {
+		pkg := strings.TrimSpace(raw)
+		if pkg == "" {
+			continue
+		}
+		if isForbiddenNetworkOrSQLPkg(pkg) {
+			return fmt.Errorf("mater/budget must not import %q", pkg)
+		}
+	}
+	return nil
+}
+
 func validateGraphStdlibOnly(allDepsOutput, nonStdDepsOutput string) error {
 	graphPkg := materModulePath + "/graph"
 	for _, raw := range strings.Split(strings.ReplaceAll(nonStdDepsOutput, "\r\n", "\n"), "\n") {
@@ -375,6 +400,14 @@ func TestPureCorePackagesStdlibOnly(t *testing.T) {
 	}
 }
 
+func TestBudgetLeafDeps(t *testing.T) {
+	allOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", "./budget")
+	nonStdOut := runMaterGoCmd(t, "list", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "-deps", "./budget")
+	if err := validateBudgetLeafDeps(allOut, nonStdOut); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestGraphStdlibOnly(t *testing.T) {
 	allOut := runMaterGoCmd(t, "list", "-f", "{{.ImportPath}}", "-deps", "./graph")
 	nonStdOut := runMaterGoCmd(t, "list", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "-deps", "./graph")
@@ -521,6 +554,32 @@ func TestDependencyPolicyValidators(t *testing.T) {
 		}
 		if err := validatePureCoreDeps("context\nnet\n", ""); err == nil {
 			t.Fatal("expected pure core net import leak to fail")
+		}
+	})
+
+	t.Run("budget_leaf_deps", func(t *testing.T) {
+		budgetPkg := materModulePath + "/budget"
+		fariPolicyPkg := materModulePath + "/effect/faripolicy"
+		validNonStd := budgetPkg + "\n" + fariPolicyPkg + "\n"
+		if err := validateBudgetLeafDeps("errors\nfmt\nsync\n"+validNonStd, validNonStd); err != nil {
+			t.Fatalf("expected valid budget leaf deps, got %v", err)
+		}
+		for _, bad := range []string{
+			materModulePath,
+			materModulePath + "/effect",
+			materModulePath + "/graph",
+			materModulePath + "/kernel",
+			materModulePath + "/checkpoint",
+			pgwireModulePath + "/cas",
+		} {
+			if err := validateBudgetLeafDeps(validNonStd+bad+"\n", validNonStd+bad+"\n"); err == nil {
+				t.Fatalf("expected budget importing %s to fail", bad)
+			}
+		}
+		for _, badStd := range []string{"net", "database/sql"} {
+			if err := validateBudgetLeafDeps(badStd+"\n"+validNonStd, validNonStd); err == nil {
+				t.Fatalf("expected budget importing %s to fail", badStd)
+			}
 		}
 	})
 

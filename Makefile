@@ -31,9 +31,19 @@ check-deps:
 	printf '%s\n' "$$mods" | grep -q '^github\.com/WillBeebe/pgwire v' || { \
 		echo "error: expected pinned github.com/WillBeebe/pgwire in go list -m all" >&2; exit 1; \
 	}; \
-	bad_pure="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps . ./activity ./decision ./durable ./effect ./graph ./kernel ./memory ./projection ./taskpoll | grep -v '^github\.com/WillBeebe/mater' || true)"; \
+	bad_pure="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps . ./activity ./budget ./decision ./durable ./effect ./graph ./kernel ./memory ./projection ./taskpoll | grep -v '^github\.com/WillBeebe/mater' || true)"; \
 	if [ -n "$$bad_pure" ]; then \
 		echo "error: pure mater packages must remain stdlib-only, found: $$bad_pure" >&2; \
+		exit 1; \
+	fi; \
+	bad_budget="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./budget | grep -Ev '^github\.com/WillBeebe/mater/(budget|effect/faripolicy)$$' || true)"; \
+	if [ -n "$$bad_budget" ]; then \
+		echo "error: mater/budget must remain a pure leaf (cannot import root mater, graph, kernel, checkpoint, or external packages), found: $$bad_budget" >&2; \
+		exit 1; \
+	fi; \
+	bad_budget_std="$$($(GOENV) $(GO) list -f '{{.ImportPath}}' -deps ./budget | grep -E '^(net(/|$$)|database/sql(/|$$))' || true)"; \
+	if [ -n "$$bad_budget_std" ]; then \
+		echo "error: mater/budget must not import net or database/sql, found: $$bad_budget_std" >&2; \
 		exit 1; \
 	fi; \
 	bad_graph="$$($(GOENV) $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./graph | grep -v '^github\.com/WillBeebe/mater/graph$$' || true)"; \
