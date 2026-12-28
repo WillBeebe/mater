@@ -1,0 +1,4 @@
+github.com/WillBeebe/mater v1.0.0 h1:ih8Hb+4SqcI5EmSVduzBZJlZrteFNNrrL3ACoJgg4Ds=
+github.com/WillBeebe/mater v1.0.0/go.mod h1:7KIPTtOAQWPzAtQFQSeh2UUhLZqKW0ByboOUu28Ondo=
+github.com/WillBeebe/pgwire v0.1.1 h1:YtF10gm8AExI7pt51K1VBn+JJ+Ej3sBio7GJXnvnP80=
+github.com/WillBeebe/pgwire v0.1.1/go.mod h1:11pTRzPd98t8C991pjJNmnobsdtFYqMRSnnbVx0qdZs=

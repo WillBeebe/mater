@@ -15,6 +15,6 @@ case "$(go version 2>/dev/null || true)" in
     export PATH="/tmp/go-toolchain/go/bin:$PATH"
     ;;
 esac
-export GOWORK=off GOPROXY=off GOTOOLCHAIN=local
+export GOWORK=off GOPROXY="${GOPROXY:-https://proxy.golang.org,direct}" GOTOOLCHAIN=local
 cd "$SCRIPT_DIR"
 exec go run .

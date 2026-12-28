@@ -64,7 +64,7 @@ var assets = []string{
 var sources = []string{
 	"base.fari", "engineering.fari", "home.fari",
 	"home_demo.fari", "home_demo.fari.spec",
-	"go.mod", "main.go", "main_test.go", "wave4_fari_parity_test.go", "vercel-build.sh", "vercel.json",
+	"go.mod", "go.sum", "main.go", "main_test.go", "wave4_fari_parity_test.go", "vercel-build.sh", "vercel.json",
 	"internal/farisite/site_policy.fari",
 	"internal/farisite/site_policy.fari.spec",
 	"internal/farisite/site_policy.go",
