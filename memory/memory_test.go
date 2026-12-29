@@ -847,7 +847,9 @@ func TestM10InstantRevocationBeforeRefresh(t *testing.T) {
 		}
 
 		// Nearest exception: revocation landing mid-refresh blocks stale AutoActivate.
-		started := make(chan struct{})
+		// ReadPage signals without blocking. Retain its first notification
+		// even when the builder runs before the test begins waiting.
+		started := make(chan struct{}, 1)
 		release := make(chan struct{})
 		slowSrc := blockingSource{
 			inner:   memory.NewStaticSource(rKeep),
@@ -862,7 +864,11 @@ func TestM10InstantRevocationBeforeRefresh(t *testing.T) {
 			_, berr := eng.BuildGeneration(ctx, mNext, map[string]memory.PagedSource{"src-open": slowSrc}, memory.BuildOptions{AutoActivate: true})
 			doneCh <- berr
 		}()
-		<-started
+		select {
+		case <-started:
+		case err := <-doneCh:
+			t.Fatalf("build returned before reading the blocked source: %v", err)
+		}
 		if err := eng.Revoke(memory.Revocation{Tenant: "demo", Subject: "observer", RecordKey: "k-open"}); err != nil {
 			t.Fatalf("mid-refresh Revoke: %v", err)
 		}
