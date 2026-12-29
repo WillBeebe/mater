@@ -2,7 +2,7 @@
 
 The short version is in the [README](README.md).
 
-**Standalone Go library, v0.3.0.** Mater is an embeddable Go 1.26+ library with stdlib-only core packages and an injected `checkpoint` adapter over `github.com/WillBeebe/pgwire/cas`. An **Ada** is one running invocation, from recovery to release. A **scope** survives it. A model is an optional worker, never the owner of the scope. Replacing the worker or restarting the process must not recreate an outstanding request.
+**Standalone Go library, v0.3.0.** Mater is an embeddable Go 1.27+ library with stdlib-only core packages and an injected `checkpoint` adapter over `github.com/WillBeebe/pgwire/cas`. An **Ada** is one running invocation, from recovery to release. A **scope** survives it. A model is an optional worker, never the owner of the scope. Replacing the worker or restarting the process must not recreate an outstanding request.
 
 Consider switching from build 17 to 18 while a reader is busy. Recompute the reader's answer. If someone has already commissioned a review, however, keep that commission and check its outcome. The same loop supports both; the host chooses which rule applies before it starts.
 
@@ -11,7 +11,7 @@ Consider switching from build 17 to 18 while a reader is busy. Recompute the rea
 | `Projection` | Notifications and superseded views | Install a result only under the current revision and input pin | Load the latest approved pin; abstain if unavailable |
 | `Obligation` | Notifications only | Save decision, cursor, state delta and ordered actions together | Recover the original trigger and outstanding operations before conflicting work |
 
-There is no shared service, identity registry, external storage driver, model client, or network sender. The module pins only `github.com/WillBeebe/pgwire` (`go list -m all` outputs only `github.com/WillBeebe/mater` and `github.com/WillBeebe/pgwire`, with stdlib-only core packages and `pgwire/driver` forbidden). Run `make verify` or `GOWORK=off GOPROXY=off go test -race -shuffle=on ./...` with Go 1.26 or newer.
+There is no shared service, identity registry, external storage driver, model client, or network sender. The module pins only `github.com/WillBeebe/pgwire` (`go list -m all` outputs only `github.com/WillBeebe/mater` and `github.com/WillBeebe/pgwire`, with stdlib-only core packages and `pgwire/driver` forbidden). Run `make verify` or `GOWORK=off GOPROXY=off go test -race -shuffle=on ./...` with Go 1.27 or newer.
 
 ## Lifecycle
 
