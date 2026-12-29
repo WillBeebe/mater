@@ -12,7 +12,7 @@ Its core packages use only Go’s standard library; `checkpoint` adds only `gith
 go get github.com/WillBeebe/mater@v0.3.0
 ```
 
-You need Go 1.26 or newer.
+You need Go 1.27 or newer.
 
 ## A complete example
 

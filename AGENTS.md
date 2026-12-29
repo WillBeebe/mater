@@ -1,6 +1,6 @@
 # Working on Mater
 
-Mater (`github.com/WillBeebe/mater`) is a standalone Go 1.26+ library providing a serialized, restartable decision loop, durable boundary and policy primitives, pure effect recovery, a rebuildable local memory engine, an injected fenced-checkpoint store adapter over `pgwire/cas`, and a 53-check core conformance harness (+ additive suites).
+Mater (`github.com/WillBeebe/mater`) is a standalone Go 1.27+ library providing a serialized, restartable decision loop, durable boundary and policy primitives, pure effect recovery, a rebuildable local memory engine, an injected fenced-checkpoint store adapter over `pgwire/cas`, and a 53-check core conformance harness (+ additive suites).
 
 ## Core Invariants
 
