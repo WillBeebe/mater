@@ -27,46 +27,15 @@ func (e F5TrapError) Error() string { return f5fmt.Sprintf("%s: %s", e.Code, e.M
 const f5MaxCallDepth = 16
 
 func f5AssertDepth(depth int) int {
-	next := depth + 1
-	if next > f5MaxCallDepth {
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", next, f5MaxCallDepth)})
+	if depth >= f5MaxCallDepth {
+		f5TrapDepth(depth + 1)
 	}
-	return next
+	return depth + 1
 }
 
-func f5Cmp_6(a, b int64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
+func f5TrapDepth(depth int) {
+	panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", depth, f5MaxCallDepth)})
 }
-
-func f5Cmp_11(a, b uint8) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Eq_12(a, b uint8) bool { return f5Cmp_11(a, b) == 0 }
-
-func f5Cmp_17(a, b bool) int {
-	if a == b {
-		return 0
-	}
-	if !a {
-		return -1
-	}
-	return 1
-}
-
-func f5Eq_18(a, b bool) bool { return f5Cmp_17(a, b) == 0 }
 
 func f5Impl_validate_loop_config(f5Depth int, v_has_pending_1 bool, v_every_ns_2 int64, v_has_handler_3 bool) bool {
 	f5Depth = f5AssertDepth(f5Depth)
@@ -78,7 +47,7 @@ func f5Impl_validate_loop_config(f5Depth int, v_has_pending_1 bool, v_every_ns_2
 	var _tmp_5 bool
 	_ = _tmp_5
 	if v_has_pending_1 {
-		_tmp_5 = f5Cmp_6(v_every_ns_2, int64(0)) > 0
+		_tmp_5 = (v_every_ns_2 > int64(0))
 	} else {
 		_tmp_5 = false
 	}
@@ -108,29 +77,29 @@ func TryValidateLoopConfig(v_has_pending_1 bool, v_every_ns_2 int64, v_has_handl
 	return ValidateLoopConfig(v_has_pending_1, v_every_ns_2, v_has_handler_3), nil
 }
 
-func f5Impl_should_rearm_custom_clock(f5Depth int, v_cause_7 uint8, v_has_custom_clock_8 bool) bool {
+func f5Impl_should_rearm_custom_clock(f5Depth int, v_cause_6 uint8, v_has_custom_clock_7 bool) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_cause_7
-	_ = v_has_custom_clock_8
-	var _f5Ret_9 bool
-	var _tmp_10 bool
-	_ = _tmp_10
-	_tmp_10 = f5Eq_12(v_cause_7, uint8(1))
-	if _tmp_10 {
-		_f5Ret_9 = v_has_custom_clock_8
+	_ = v_cause_6
+	_ = v_has_custom_clock_7
+	var _f5Ret_8 bool
+	var _tmp_9 bool
+	_ = _tmp_9
+	_tmp_9 = (v_cause_6 == uint8(1))
+	if _tmp_9 {
+		_f5Ret_8 = v_has_custom_clock_7
 	} else {
-		_f5Ret_9 = false
+		_f5Ret_8 = false
 	}
-	return _f5Ret_9
+	return _f5Ret_8
 }
 
-func ShouldRearmCustomClock(v_cause_7 uint8, v_has_custom_clock_8 bool) bool {
-	return f5Impl_should_rearm_custom_clock(0, v_cause_7, v_has_custom_clock_8)
+func ShouldRearmCustomClock(v_cause_6 uint8, v_has_custom_clock_7 bool) bool {
+	return f5Impl_should_rearm_custom_clock(0, v_cause_6, v_has_custom_clock_7)
 }
 
 // TryShouldRearmCustomClock validates bounds before evaluation and converts runtime traps to error.
-func TryShouldRearmCustomClock(v_cause_7 uint8, v_has_custom_clock_8 bool) (ret bool, err error) {
+func TryShouldRearmCustomClock(v_cause_6 uint8, v_has_custom_clock_7 bool) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -140,30 +109,30 @@ func TryShouldRearmCustomClock(v_cause_7 uint8, v_has_custom_clock_8 bool) (ret 
 			panic(r)
 		}
 	}()
-	return ShouldRearmCustomClock(v_cause_7, v_has_custom_clock_8), nil
+	return ShouldRearmCustomClock(v_cause_6, v_has_custom_clock_7), nil
 }
 
-func f5Impl_spec_loop_config_matches(f5Depth int, v_every_ns_13 int64) bool {
+func f5Impl_spec_loop_config_matches(f5Depth int, v_every_ns_10 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_every_ns_13
-	var _f5Ret_14 bool
-	var _tmp_15 bool
-	_ = _tmp_15
-	_tmp_15 = f5Impl_validate_loop_config(f5Depth, true, v_every_ns_13, true)
-	var _tmp_16 bool
-	_ = _tmp_16
-	_tmp_16 = f5Cmp_6(v_every_ns_13, int64(0)) > 0
-	_f5Ret_14 = f5Eq_18(_tmp_15, _tmp_16)
-	return _f5Ret_14
+	_ = v_every_ns_10
+	var _f5Ret_11 bool
+	var _tmp_12 bool
+	_ = _tmp_12
+	_tmp_12 = f5Impl_validate_loop_config(f5Depth, true, v_every_ns_10, true)
+	var _tmp_13 bool
+	_ = _tmp_13
+	_tmp_13 = (v_every_ns_10 > int64(0))
+	_f5Ret_11 = (_tmp_12 == _tmp_13)
+	return _f5Ret_11
 }
 
-func SpecLoopConfigMatches(v_every_ns_13 int64) bool {
-	return f5Impl_spec_loop_config_matches(0, v_every_ns_13)
+func SpecLoopConfigMatches(v_every_ns_10 int64) bool {
+	return f5Impl_spec_loop_config_matches(0, v_every_ns_10)
 }
 
 // TrySpecLoopConfigMatches validates bounds before evaluation and converts runtime traps to error.
-func TrySpecLoopConfigMatches(v_every_ns_13 int64) (ret bool, err error) {
+func TrySpecLoopConfigMatches(v_every_ns_10 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -173,96 +142,96 @@ func TrySpecLoopConfigMatches(v_every_ns_13 int64) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return SpecLoopConfigMatches(v_every_ns_13), nil
+	return SpecLoopConfigMatches(v_every_ns_10), nil
 }
 
 func f5Impl_spec_activity_checks_ok(f5Depth int) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	var _f5Ret_19 bool
+	var _f5Ret_14 bool
 	{
+		var _tmp_15 bool
+		_ = _tmp_15
+		_tmp_15 = f5Impl_validate_loop_config(f5Depth, true, int64(10), true)
+		var v_c_ok_16 bool = _tmp_15
+		_ = v_c_ok_16
+		var _tmp_17 bool
+		_ = _tmp_17
+		var _tmp_18 bool
+		_ = _tmp_18
+		_tmp_18 = f5Impl_validate_loop_config(f5Depth, false, int64(10), true)
+		_tmp_17 = !_tmp_18
+		var v_c_bad_pending_19 bool = _tmp_17
+		_ = v_c_bad_pending_19
 		var _tmp_20 bool
 		_ = _tmp_20
-		_tmp_20 = f5Impl_validate_loop_config(f5Depth, true, int64(10), true)
-		var v_c_ok_21 bool = _tmp_20
-		_ = v_c_ok_21
-		var _tmp_22 bool
-		_ = _tmp_22
+		var _tmp_21 bool
+		_ = _tmp_21
+		_tmp_21 = f5Impl_validate_loop_config(f5Depth, true, int64(0), true)
+		_tmp_20 = !_tmp_21
+		var v_c_bad_every_22 bool = _tmp_20
+		_ = v_c_bad_every_22
 		var _tmp_23 bool
 		_ = _tmp_23
-		_tmp_23 = f5Impl_validate_loop_config(f5Depth, false, int64(10), true)
-		_tmp_22 = !_tmp_23
-		var v_c_bad_pending_24 bool = _tmp_22
-		_ = v_c_bad_pending_24
-		var _tmp_25 bool
-		_ = _tmp_25
+		var _tmp_24 bool
+		_ = _tmp_24
+		_tmp_24 = f5Impl_validate_loop_config(f5Depth, true, int64(10), false)
+		_tmp_23 = !_tmp_24
+		var v_c_bad_handle_25 bool = _tmp_23
+		_ = v_c_bad_handle_25
 		var _tmp_26 bool
 		_ = _tmp_26
-		_tmp_26 = f5Impl_validate_loop_config(f5Depth, true, int64(0), true)
-		_tmp_25 = !_tmp_26
-		var v_c_bad_every_27 bool = _tmp_25
-		_ = v_c_bad_every_27
+		var _tmp_27 bool
+		_ = _tmp_27
 		var _tmp_28 bool
 		_ = _tmp_28
-		var _tmp_29 bool
-		_ = _tmp_29
-		_tmp_29 = f5Impl_validate_loop_config(f5Depth, true, int64(10), false)
-		_tmp_28 = !_tmp_29
-		var v_c_bad_handle_30 bool = _tmp_28
-		_ = v_c_bad_handle_30
-		var _tmp_31 bool
-		_ = _tmp_31
+		_tmp_28 = f5Impl_should_rearm_custom_clock(f5Depth, uint8(1), true)
+		if _tmp_28 {
+			var _tmp_29 bool
+			_ = _tmp_29
+			_tmp_29 = f5Impl_should_rearm_custom_clock(f5Depth, uint8(0), true)
+			_tmp_27 = !_tmp_29
+		} else {
+			_tmp_27 = false
+		}
+		if _tmp_27 {
+			var _tmp_30 bool
+			_ = _tmp_30
+			_tmp_30 = f5Impl_should_rearm_custom_clock(f5Depth, uint8(1), false)
+			_tmp_26 = !_tmp_30
+		} else {
+			_tmp_26 = false
+		}
+		var v_r1_31 bool = _tmp_26
+		_ = v_r1_31
 		var _tmp_32 bool
 		_ = _tmp_32
 		var _tmp_33 bool
 		_ = _tmp_33
-		_tmp_33 = f5Impl_should_rearm_custom_clock(f5Depth, uint8(1), true)
+		var _tmp_34 bool
+		_ = _tmp_34
+		if v_c_ok_16 {
+			_tmp_34 = v_c_bad_pending_19
+		} else {
+			_tmp_34 = false
+		}
+		if _tmp_34 {
+			_tmp_33 = v_c_bad_every_22
+		} else {
+			_tmp_33 = false
+		}
 		if _tmp_33 {
-			var _tmp_34 bool
-			_ = _tmp_34
-			_tmp_34 = f5Impl_should_rearm_custom_clock(f5Depth, uint8(0), true)
-			_tmp_32 = !_tmp_34
+			_tmp_32 = v_c_bad_handle_25
 		} else {
 			_tmp_32 = false
 		}
 		if _tmp_32 {
-			var _tmp_35 bool
-			_ = _tmp_35
-			_tmp_35 = f5Impl_should_rearm_custom_clock(f5Depth, uint8(1), false)
-			_tmp_31 = !_tmp_35
+			_f5Ret_14 = v_r1_31
 		} else {
-			_tmp_31 = false
-		}
-		var v_r1_36 bool = _tmp_31
-		_ = v_r1_36
-		var _tmp_37 bool
-		_ = _tmp_37
-		var _tmp_38 bool
-		_ = _tmp_38
-		var _tmp_39 bool
-		_ = _tmp_39
-		if v_c_ok_21 {
-			_tmp_39 = v_c_bad_pending_24
-		} else {
-			_tmp_39 = false
-		}
-		if _tmp_39 {
-			_tmp_38 = v_c_bad_every_27
-		} else {
-			_tmp_38 = false
-		}
-		if _tmp_38 {
-			_tmp_37 = v_c_bad_handle_30
-		} else {
-			_tmp_37 = false
-		}
-		if _tmp_37 {
-			_f5Ret_19 = v_r1_36
-		} else {
-			_f5Ret_19 = false
+			_f5Ret_14 = false
 		}
 	}
-	return _f5Ret_19
+	return _f5Ret_14
 }
 
 func SpecActivityChecksOk() bool {

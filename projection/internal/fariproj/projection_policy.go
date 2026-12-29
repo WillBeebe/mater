@@ -3,8 +3,6 @@ package fariproj
 
 import (
 	f5fmt "fmt"
-	f5math "math"
-	f5bits "math/bits"
 	f5utf8 "unicode/utf8"
 )
 
@@ -30,219 +28,22 @@ func (e F5TrapError) Error() string { return f5fmt.Sprintf("%s: %s", e.Code, e.M
 const f5MaxCallDepth = 16
 
 func f5AssertDepth(depth int) int {
-	next := depth + 1
-	if next > f5MaxCallDepth {
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", next, f5MaxCallDepth)})
+	if depth >= f5MaxCallDepth {
+		f5TrapDepth(depth + 1)
 	}
-	return next
+	return depth + 1
 }
 
-func f5CheckFloat64(v float64, nanPol, infPol string) float64 {
-	if f5math.IsNaN(v) {
-		switch nanPol {
-		case "canonical":
-			return f5math.Float64frombits(0x7ff8000000000000)
-		case "allow":
-			return v
-		default:
-			panic(F5TrapError{Code: "F5-FLOAT", Message: "NaN rejected by Float64Policy"})
-		}
-	}
-	if f5math.IsInf(v, 0) && infPol != "allow" {
-		panic(F5TrapError{Code: "F5-FLOAT", Message: "Inf rejected by Float64Policy"})
-	}
-	return v
+func f5TrapDepth(depth int) {
+	panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", depth, f5MaxCallDepth)})
 }
 
-func f5SignedRange[T ~int8 | ~int16 | ~int32 | ~int64]() (int64, int64) {
-	switch any(T(0)).(type) {
-	case int8:
-		return f5math.MinInt8, f5math.MaxInt8
-	case int16:
-		return f5math.MinInt16, f5math.MaxInt16
-	case int32:
-		return f5math.MinInt32, f5math.MaxInt32
-	default:
-		return f5math.MinInt64, f5math.MaxInt64
+func f5AddU64(a, b uint64) uint64 {
+	s := a + b
+	if s < a {
+		panic(F5TrapError{Code: "F5-BOUND", Message: "unsigned integer add overflow"})
 	}
-}
-
-func f5UIntMax[T ~uint8 | ~uint16 | ~uint32 | ~uint64]() uint64 {
-	switch any(T(0)).(type) {
-	case uint8:
-		return f5math.MaxUint8
-	case uint16:
-		return f5math.MaxUint16
-	case uint32:
-		return f5math.MaxUint32
-	default:
-		return f5math.MaxUint64
-	}
-}
-
-func f5SignedNeg[T ~int8 | ~int16 | ~int32 | ~int64](v T, pol string) T {
-	minV, maxV := f5SignedRange[T]()
-	if int64(v) == minV {
-		if pol == "saturating" {
-			return T(maxV)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: "signed negation overflow"})
-	}
-	return -v
-}
-
-func f5SignedAbs[T ~int8 | ~int16 | ~int32 | ~int64](v T, pol string) T {
-	if v < 0 {
-		return f5SignedNeg(v, pol)
-	}
-	return v
-}
-
-func f5ShiftOp[T ~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64](v T, sh int64, bw int, op string) T {
-	if sh < 0 || sh >= int64(bw) {
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("shift %d out of range [0, %d)", sh, bw)})
-	}
-	if op == "shl" {
-		return v << uint(sh)
-	}
-	return v >> uint(sh)
-}
-
-func f5SignedBinOp[T ~int8 | ~int16 | ~int32 | ~int64](op string, a, b T, pol string) T {
-	minV, maxV := f5SignedRange[T]()
-	ai, bi := int64(a), int64(b)
-	var res int64
-	overflow := false
-	switch op {
-	case "add":
-		if (bi > 0 && ai > maxV-bi) || (bi < 0 && ai < minV-bi) {
-			overflow = true
-			if ai > 0 {
-				res = maxV
-			} else {
-				res = minV
-			}
-		} else {
-			res = ai + bi
-		}
-	case "sub":
-		if (bi < 0 && ai > maxV+bi) || (bi > 0 && ai < minV+bi) {
-			overflow = true
-			if ai >= 0 {
-				res = maxV
-			} else {
-				res = minV
-			}
-		} else {
-			res = ai - bi
-		}
-	case "mul":
-		if ai != 0 && bi != 0 {
-			if ai == minV && bi == -1 || bi == minV && ai == -1 {
-				overflow = true
-				res = maxV
-			} else {
-				hi, lo := f5bits.Mul64(uint64(absInt64(ai)), uint64(absInt64(bi)))
-				neg := (ai < 0) != (bi < 0)
-				if hi != 0 || (!neg && lo > uint64(maxV)) || (neg && lo > uint64(maxV)+1) {
-					overflow = true
-					if neg {
-						res = minV
-					} else {
-						res = maxV
-					}
-				} else if neg {
-					res = -int64(lo)
-				} else {
-					res = int64(lo)
-				}
-			}
-		}
-	case "div":
-		if bi == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "division by zero"})
-		}
-		if ai == minV && bi == -1 {
-			overflow = true
-			res = maxV
-		} else {
-			res = ai / bi
-		}
-	case "mod":
-		if bi == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "modulo by zero"})
-		}
-		if ai == minV && bi == -1 {
-			overflow = true
-			res = 0
-		} else {
-			res = ai % bi
-		}
-	}
-	if overflow {
-		if pol == "saturating" {
-			return T(res)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("signed integer %s overflow", op)})
-	}
-	return T(res)
-}
-
-func absInt64(x int64) uint64 {
-	if x < 0 {
-		return uint64(-(x + 1)) + 1
-	}
-	return uint64(x)
-}
-
-func f5UIntBinOp[T ~uint8 | ~uint16 | ~uint32 | ~uint64](op string, a, b T, pol string) T {
-	maxV := f5UIntMax[T]()
-	au, bu := uint64(a), uint64(b)
-	var res uint64
-	overflow := false
-	switch op {
-	case "add":
-		sum, c := f5bits.Add64(au, bu, 0)
-		if c != 0 || sum > maxV {
-			overflow = true
-			res = maxV
-		} else {
-			res = sum
-		}
-	case "sub":
-		diff, br := f5bits.Sub64(au, bu, 0)
-		if br != 0 {
-			overflow = true
-			res = 0
-		} else {
-			res = diff
-		}
-	case "mul":
-		hi, lo := f5bits.Mul64(au, bu)
-		if hi != 0 || lo > maxV {
-			overflow = true
-			res = maxV
-		} else {
-			res = lo
-		}
-	case "div":
-		if bu == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "division by zero"})
-		}
-		res = au / bu
-	case "mod":
-		if bu == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "modulo by zero"})
-		}
-		res = au % bu
-	}
-	if overflow {
-		if pol == "saturating" {
-			return T(res)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("unsigned integer %s overflow", op)})
-	}
-	return T(res)
+	return s
 }
 
 type ProjectionState struct {
@@ -286,52 +87,6 @@ func f5Valid_6(v string) error {
 	return nil
 }
 
-func f5Cmp_46(a, b int64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Cmp_71(a, b uint64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Eq_72(a, b uint64) bool { return f5Cmp_71(a, b) == 0 }
-
-func f5Cmp_136(a, b uint8) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Eq_137(a, b uint8) bool { return f5Cmp_136(a, b) == 0 }
-
-func f5Cmp_157(a, b bool) int {
-	if a == b {
-		return 0
-	}
-	if !a {
-		return -1
-	}
-	return 1
-}
-
-func f5Eq_158(a, b bool) bool { return f5Cmp_157(a, b) == 0 }
-
 func f5Impl_err_pv(f5Depth int, v_st_1 ProjectionState, v_code_2 string, v_msg_3 string) ProjectionVerdict {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
@@ -356,54 +111,54 @@ func fn_err_pv(v_st_1 ProjectionState, v_code_2 string, v_msg_3 string) Projecti
 func f5Impl_init_state(f5Depth int) ProjectionState {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	var _f5Ret_8 ProjectionState
-	_f5Ret_8 = ProjectionState{Active: false, Epoch: uint64(0), Revision: uint64(0), HasPin: false, Ready: false}
-	return _f5Ret_8
+	var _f5Ret_9 ProjectionState
+	_f5Ret_9 = ProjectionState{Active: false, Epoch: uint64(0), Revision: uint64(0), HasPin: false, Ready: false}
+	return _f5Ret_9
 }
 
 func fn_init_state() ProjectionState {
 	return f5Impl_init_state(0)
 }
 
-func f5Impl_validate_init(f5Depth int, v_is_projection_kind_9 bool, v_has_loader_10 bool) ProjectionVerdict {
+func f5Impl_validate_init(f5Depth int, v_is_projection_kind_10 bool, v_has_loader_11 bool) ProjectionVerdict {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_is_projection_kind_9
-	_ = v_has_loader_10
-	var _f5Ret_11 ProjectionVerdict
-	var _tmp_12 bool
-	_ = _tmp_12
-	_tmp_12 = !v_is_projection_kind_9
-	if _tmp_12 {
-		var _tmp_13 ProjectionState
-		_ = _tmp_13
-		_tmp_13 = f5Impl_init_state(f5Depth)
-		_f5Ret_11 = f5Impl_err_pv(f5Depth, _tmp_13, "wrong_kind", "projection: scope kind must be projection")
-	} else {
-		var _tmp_14 bool
+	_ = v_is_projection_kind_10
+	_ = v_has_loader_11
+	var _f5Ret_12 ProjectionVerdict
+	var _tmp_13 bool
+	_ = _tmp_13
+	_tmp_13 = !v_is_projection_kind_10
+	if _tmp_13 {
+		var _tmp_14 ProjectionState
 		_ = _tmp_14
-		_tmp_14 = !v_has_loader_10
-		if _tmp_14 {
-			var _tmp_15 ProjectionState
-			_ = _tmp_15
-			_tmp_15 = f5Impl_init_state(f5Depth)
-			_f5Ret_11 = f5Impl_err_pv(f5Depth, _tmp_15, "missing_loader", "projection: loader is required")
-		} else {
+		_tmp_14 = f5Impl_init_state(f5Depth)
+		_f5Ret_12 = f5Impl_err_pv(f5Depth, _tmp_14, "wrong_kind", "projection: scope kind must be projection")
+	} else {
+		var _tmp_15 bool
+		_ = _tmp_15
+		_tmp_15 = !v_has_loader_11
+		if _tmp_15 {
 			var _tmp_16 ProjectionState
 			_ = _tmp_16
 			_tmp_16 = f5Impl_init_state(f5Depth)
-			_f5Ret_11 = ProjectionVerdict{Ok: true, Code: "ok", Message: "", State: _tmp_16, Epoch: uint64(0), ShouldLoad: false, CommitStatus: uint8(0), ShouldNotify: false}
+			_f5Ret_12 = f5Impl_err_pv(f5Depth, _tmp_16, "missing_loader", "projection: loader is required")
+		} else {
+			var _tmp_17 ProjectionState
+			_ = _tmp_17
+			_tmp_17 = f5Impl_init_state(f5Depth)
+			_f5Ret_12 = ProjectionVerdict{Ok: true, Code: "ok", Message: "", State: _tmp_17, Epoch: uint64(0), ShouldLoad: false, CommitStatus: uint8(0), ShouldNotify: false}
 		}
 	}
-	return _f5Ret_11
+	return _f5Ret_12
 }
 
-func ValidateInit(v_is_projection_kind_9 bool, v_has_loader_10 bool) ProjectionVerdict {
-	return f5Impl_validate_init(0, v_is_projection_kind_9, v_has_loader_10)
+func ValidateInit(v_is_projection_kind_10 bool, v_has_loader_11 bool) ProjectionVerdict {
+	return f5Impl_validate_init(0, v_is_projection_kind_10, v_has_loader_11)
 }
 
 // TryValidateInit validates bounds before evaluation and converts runtime traps to error.
-func TryValidateInit(v_is_projection_kind_9 bool, v_has_loader_10 bool) (ret ProjectionVerdict, err error) {
+func TryValidateInit(v_is_projection_kind_10 bool, v_has_loader_11 bool) (ret ProjectionVerdict, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -413,35 +168,35 @@ func TryValidateInit(v_is_projection_kind_9 bool, v_has_loader_10 bool) (ret Pro
 			panic(r)
 		}
 	}()
-	return ValidateInit(v_is_projection_kind_9, v_has_loader_10), nil
+	return ValidateInit(v_is_projection_kind_10, v_has_loader_11), nil
 }
 
-func f5Impl_approve_silent(f5Depth int, v_st_17 ProjectionState, v_has_pin_18 bool) ProjectionState {
+func f5Impl_approve_silent(f5Depth int, v_st_18 ProjectionState, v_has_pin_19 bool) ProjectionState {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_st_17
-	_ = v_has_pin_18
-	var _f5Ret_20 ProjectionState
-	_rec_21 := v_st_17
-	var _tmp_22 uint64
-	_ = _tmp_22
+	_ = v_st_18
+	_ = v_has_pin_19
+	var _f5Ret_21 ProjectionState
+	_rec_22 := v_st_18
 	var _tmp_23 uint64
 	_ = _tmp_23
-	_tmp_23 = v_st_17.Revision
-	_tmp_22 = f5UIntBinOp("add", _tmp_23, uint64(1), "checked")
-	_rec_21.Revision = _tmp_22
-	_rec_21.HasPin = v_has_pin_18
-	_rec_21.Ready = false
-	_f5Ret_20 = _rec_21
-	return _f5Ret_20
+	var _tmp_24 uint64
+	_ = _tmp_24
+	_tmp_24 = v_st_18.Revision
+	_tmp_23 = f5AddU64(_tmp_24, uint64(1))
+	_rec_22.Revision = _tmp_23
+	_rec_22.HasPin = v_has_pin_19
+	_rec_22.Ready = false
+	_f5Ret_21 = _rec_22
+	return _f5Ret_21
 }
 
-func ApproveSilent(v_st_17 ProjectionState, v_has_pin_18 bool) ProjectionState {
-	return f5Impl_approve_silent(0, v_st_17, v_has_pin_18)
+func ApproveSilent(v_st_18 ProjectionState, v_has_pin_19 bool) ProjectionState {
+	return f5Impl_approve_silent(0, v_st_18, v_has_pin_19)
 }
 
 // TryApproveSilent validates bounds before evaluation and converts runtime traps to error.
-func TryApproveSilent(v_st_17 ProjectionState, v_has_pin_18 bool) (ret ProjectionState, err error) {
+func TryApproveSilent(v_st_18 ProjectionState, v_has_pin_19 bool) (ret ProjectionState, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -451,65 +206,65 @@ func TryApproveSilent(v_st_17 ProjectionState, v_has_pin_18 bool) (ret Projectio
 			panic(r)
 		}
 	}()
-	return ApproveSilent(v_st_17, v_has_pin_18), nil
+	return ApproveSilent(v_st_18, v_has_pin_19), nil
 }
 
-func f5Impl_recover_step(f5Depth int, v_st_24 ProjectionState, v_scope_is_proj_25 bool, v_scope_valid_26 bool) ProjectionVerdict {
+func f5Impl_recover_step(f5Depth int, v_st_26 ProjectionState, v_scope_is_proj_27 bool, v_scope_valid_28 bool) ProjectionVerdict {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_st_24
-	_ = v_scope_is_proj_25
-	_ = v_scope_valid_26
-	var _f5Ret_28 ProjectionVerdict
-	var _tmp_29 bool
-	_ = _tmp_29
-	var _tmp_30 bool
-	_ = _tmp_30
-	_tmp_30 = v_st_24.Active
-	if _tmp_30 {
-		_tmp_29 = true
+	_ = v_st_26
+	_ = v_scope_is_proj_27
+	_ = v_scope_valid_28
+	var _f5Ret_30 ProjectionVerdict
+	var _tmp_31 bool
+	_ = _tmp_31
+	var _tmp_32 bool
+	_ = _tmp_32
+	_tmp_32 = v_st_26.Active
+	if _tmp_32 {
+		_tmp_31 = true
 	} else {
-		_tmp_29 = !v_scope_is_proj_25
+		_tmp_31 = !v_scope_is_proj_27
 	}
-	if _tmp_29 {
-		_f5Ret_28 = f5Impl_err_pv(f5Depth, v_st_24, "ownership_unavailable", "projection: ownership unavailable")
+	if _tmp_31 {
+		_f5Ret_30 = f5Impl_err_pv(f5Depth, v_st_26, "ownership_unavailable", "projection: ownership unavailable")
 	} else {
-		var _tmp_31 bool
-		_ = _tmp_31
-		_tmp_31 = !v_scope_valid_26
-		if _tmp_31 {
-			_f5Ret_28 = f5Impl_err_pv(f5Depth, v_st_24, "invalid_scope", "mater: invalid scope")
+		var _tmp_33 bool
+		_ = _tmp_33
+		_tmp_33 = !v_scope_valid_28
+		if _tmp_33 {
+			_f5Ret_30 = f5Impl_err_pv(f5Depth, v_st_26, "invalid_scope", "mater: invalid scope")
 		} else {
 			{
-				var _tmp_32 uint64
-				_ = _tmp_32
-				var _tmp_33 uint64
-				_ = _tmp_33
-				_tmp_33 = v_st_24.Epoch
-				_tmp_32 = f5UIntBinOp("add", _tmp_33, uint64(1), "checked")
-				var v_next_epoch_34 uint64 = _tmp_32
-				_ = v_next_epoch_34
-				var _tmp_35 ProjectionState
+				var _tmp_34 uint64
+				_ = _tmp_34
+				var _tmp_35 uint64
 				_ = _tmp_35
-				_rec_36 := v_st_24
-				_rec_36.Active = true
-				_rec_36.Epoch = v_next_epoch_34
-				_tmp_35 = _rec_36
-				var v_next_st_37 ProjectionState = _tmp_35
-				_ = v_next_st_37
-				_f5Ret_28 = ProjectionVerdict{Ok: true, Code: "ok", Message: "", State: v_next_st_37, Epoch: v_next_epoch_34, ShouldLoad: false, CommitStatus: uint8(0), ShouldNotify: false}
+				_tmp_35 = v_st_26.Epoch
+				_tmp_34 = f5AddU64(_tmp_35, uint64(1))
+				var v_next_epoch_36 uint64 = _tmp_34
+				_ = v_next_epoch_36
+				var _tmp_37 ProjectionState
+				_ = _tmp_37
+				_rec_38 := v_st_26
+				_rec_38.Active = true
+				_rec_38.Epoch = v_next_epoch_36
+				_tmp_37 = _rec_38
+				var v_next_st_39 ProjectionState = _tmp_37
+				_ = v_next_st_39
+				_f5Ret_30 = ProjectionVerdict{Ok: true, Code: "ok", Message: "", State: v_next_st_39, Epoch: v_next_epoch_36, ShouldLoad: false, CommitStatus: uint8(0), ShouldNotify: false}
 			}
 		}
 	}
-	return _f5Ret_28
+	return _f5Ret_30
 }
 
-func RecoverStep(v_st_24 ProjectionState, v_scope_is_proj_25 bool, v_scope_valid_26 bool) ProjectionVerdict {
-	return f5Impl_recover_step(0, v_st_24, v_scope_is_proj_25, v_scope_valid_26)
+func RecoverStep(v_st_26 ProjectionState, v_scope_is_proj_27 bool, v_scope_valid_28 bool) ProjectionVerdict {
+	return f5Impl_recover_step(0, v_st_26, v_scope_is_proj_27, v_scope_valid_28)
 }
 
 // TryRecoverStep validates bounds before evaluation and converts runtime traps to error.
-func TryRecoverStep(v_st_24 ProjectionState, v_scope_is_proj_25 bool, v_scope_valid_26 bool) (ret ProjectionVerdict, err error) {
+func TryRecoverStep(v_st_26 ProjectionState, v_scope_is_proj_27 bool, v_scope_valid_28 bool) (ret ProjectionVerdict, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -519,78 +274,78 @@ func TryRecoverStep(v_st_24 ProjectionState, v_scope_is_proj_25 bool, v_scope_va
 			panic(r)
 		}
 	}()
-	return RecoverStep(v_st_24, v_scope_is_proj_25, v_scope_valid_26), nil
+	return RecoverStep(v_st_26, v_scope_is_proj_27, v_scope_valid_28), nil
 }
 
-func f5Impl_next_preflight(f5Depth int, v_st_38 ProjectionState, v_owner_matches_39 bool, v_max_items_40 int64, v_max_bytes_41 int64) ProjectionVerdict {
+func f5Impl_next_preflight(f5Depth int, v_st_41 ProjectionState, v_owner_matches_42 bool, v_max_items_43 int64, v_max_bytes_44 int64) ProjectionVerdict {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_st_38
-	_ = v_owner_matches_39
-	_ = v_max_items_40
-	_ = v_max_bytes_41
-	var _f5Ret_43 ProjectionVerdict
-	var _tmp_44 bool
-	_ = _tmp_44
-	var _tmp_45 bool
-	_ = _tmp_45
-	_tmp_45 = f5Cmp_46(v_max_items_40, int64(1)) < 0
-	if _tmp_45 {
-		_tmp_44 = true
+	_ = v_st_41
+	_ = v_owner_matches_42
+	_ = v_max_items_43
+	_ = v_max_bytes_44
+	var _f5Ret_46 ProjectionVerdict
+	var _tmp_47 bool
+	_ = _tmp_47
+	var _tmp_48 bool
+	_ = _tmp_48
+	_tmp_48 = (v_max_items_43 < int64(1))
+	if _tmp_48 {
+		_tmp_47 = true
 	} else {
-		_tmp_44 = f5Cmp_46(v_max_bytes_41, int64(0)) <= 0
+		_tmp_47 = (v_max_bytes_44 <= int64(0))
 	}
-	if _tmp_44 {
-		_f5Ret_43 = f5Impl_err_pv(f5Depth, v_st_38, "invalid_limits", "projection: invalid snapshot limits")
+	if _tmp_47 {
+		_f5Ret_46 = f5Impl_err_pv(f5Depth, v_st_41, "invalid_limits", "projection: invalid snapshot limits")
 	} else {
-		var _tmp_47 bool
-		_ = _tmp_47
-		var _tmp_48 bool
-		_ = _tmp_48
 		var _tmp_49 bool
 		_ = _tmp_49
-		_tmp_49 = v_st_38.Active
-		_tmp_48 = !_tmp_49
-		if _tmp_48 {
-			_tmp_47 = true
+		var _tmp_50 bool
+		_ = _tmp_50
+		var _tmp_51 bool
+		_ = _tmp_51
+		_tmp_51 = v_st_41.Active
+		_tmp_50 = !_tmp_51
+		if _tmp_50 {
+			_tmp_49 = true
 		} else {
-			_tmp_47 = !v_owner_matches_39
+			_tmp_49 = !v_owner_matches_42
 		}
-		if _tmp_47 {
-			_f5Ret_43 = f5Impl_err_pv(f5Depth, v_st_38, "not_owner", "projection: no longer owner")
+		if _tmp_49 {
+			_f5Ret_46 = f5Impl_err_pv(f5Depth, v_st_41, "not_owner", "projection: no longer owner")
 		} else {
 			{
-				var _tmp_50 bool
-				_ = _tmp_50
-				var _tmp_51 bool
-				_ = _tmp_51
 				var _tmp_52 bool
 				_ = _tmp_52
-				_tmp_52 = v_st_38.Ready
-				_tmp_51 = !_tmp_52
-				if _tmp_51 {
-					_tmp_50 = v_st_38.HasPin
-				} else {
-					_tmp_50 = false
-				}
-				var v_load_53 bool = _tmp_50
-				_ = v_load_53
-				var _tmp_54 uint64
+				var _tmp_53 bool
+				_ = _tmp_53
+				var _tmp_54 bool
 				_ = _tmp_54
-				_tmp_54 = v_st_38.Epoch
-				_f5Ret_43 = ProjectionVerdict{Ok: true, Code: "ok", Message: "", State: v_st_38, Epoch: _tmp_54, ShouldLoad: v_load_53, CommitStatus: uint8(0), ShouldNotify: false}
+				_tmp_54 = v_st_41.Ready
+				_tmp_53 = !_tmp_54
+				if _tmp_53 {
+					_tmp_52 = v_st_41.HasPin
+				} else {
+					_tmp_52 = false
+				}
+				var v_load_55 bool = _tmp_52
+				_ = v_load_55
+				var _tmp_56 uint64
+				_ = _tmp_56
+				_tmp_56 = v_st_41.Epoch
+				_f5Ret_46 = ProjectionVerdict{Ok: true, Code: "ok", Message: "", State: v_st_41, Epoch: _tmp_56, ShouldLoad: v_load_55, CommitStatus: uint8(0), ShouldNotify: false}
 			}
 		}
 	}
-	return _f5Ret_43
+	return _f5Ret_46
 }
 
-func NextPreflight(v_st_38 ProjectionState, v_owner_matches_39 bool, v_max_items_40 int64, v_max_bytes_41 int64) ProjectionVerdict {
-	return f5Impl_next_preflight(0, v_st_38, v_owner_matches_39, v_max_items_40, v_max_bytes_41)
+func NextPreflight(v_st_41 ProjectionState, v_owner_matches_42 bool, v_max_items_43 int64, v_max_bytes_44 int64) ProjectionVerdict {
+	return f5Impl_next_preflight(0, v_st_41, v_owner_matches_42, v_max_items_43, v_max_bytes_44)
 }
 
 // TryNextPreflight validates bounds before evaluation and converts runtime traps to error.
-func TryNextPreflight(v_st_38 ProjectionState, v_owner_matches_39 bool, v_max_items_40 int64, v_max_bytes_41 int64) (ret ProjectionVerdict, err error) {
+func TryNextPreflight(v_st_41 ProjectionState, v_owner_matches_42 bool, v_max_items_43 int64, v_max_bytes_44 int64) (ret ProjectionVerdict, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -600,32 +355,32 @@ func TryNextPreflight(v_st_38 ProjectionState, v_owner_matches_39 bool, v_max_it
 			panic(r)
 		}
 	}()
-	return NextPreflight(v_st_38, v_owner_matches_39, v_max_items_40, v_max_bytes_41), nil
+	return NextPreflight(v_st_41, v_owner_matches_42, v_max_items_43, v_max_bytes_44), nil
 }
 
-func f5Impl_next_validate_size(f5Depth int, v_size_55 int64, v_max_bytes_56 int64) bool {
+func f5Impl_next_validate_size(f5Depth int, v_size_58 int64, v_max_bytes_59 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_size_55
-	_ = v_max_bytes_56
-	var _f5Ret_57 bool
-	var _tmp_58 bool
-	_ = _tmp_58
-	_tmp_58 = f5Cmp_46(v_size_55, int64(0)) >= 0
-	if _tmp_58 {
-		_f5Ret_57 = f5Cmp_46(v_size_55, v_max_bytes_56) <= 0
+	_ = v_size_58
+	_ = v_max_bytes_59
+	var _f5Ret_60 bool
+	var _tmp_61 bool
+	_ = _tmp_61
+	_tmp_61 = (v_size_58 >= int64(0))
+	if _tmp_61 {
+		_f5Ret_60 = (v_size_58 <= v_max_bytes_59)
 	} else {
-		_f5Ret_57 = false
+		_f5Ret_60 = false
 	}
-	return _f5Ret_57
+	return _f5Ret_60
 }
 
-func NextValidateSize(v_size_55 int64, v_max_bytes_56 int64) bool {
-	return f5Impl_next_validate_size(0, v_size_55, v_max_bytes_56)
+func NextValidateSize(v_size_58 int64, v_max_bytes_59 int64) bool {
+	return f5Impl_next_validate_size(0, v_size_58, v_max_bytes_59)
 }
 
 // TryNextValidateSize validates bounds before evaluation and converts runtime traps to error.
-func TryNextValidateSize(v_size_55 int64, v_max_bytes_56 int64) (ret bool, err error) {
+func TryNextValidateSize(v_size_58 int64, v_max_bytes_59 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -635,97 +390,97 @@ func TryNextValidateSize(v_size_55 int64, v_max_bytes_56 int64) (ret bool, err e
 			panic(r)
 		}
 	}()
-	return NextValidateSize(v_size_55, v_max_bytes_56), nil
+	return NextValidateSize(v_size_58, v_max_bytes_59), nil
 }
 
-func f5Impl_commit_step(f5Depth int, v_st_59 ProjectionState, v_owner_matches_60 bool, v_guard_revision_61 uint64, v_pin_matches_62 bool) ProjectionVerdict {
+func f5Impl_commit_step(f5Depth int, v_st_62 ProjectionState, v_owner_matches_63 bool, v_guard_revision_64 uint64, v_pin_matches_65 bool) ProjectionVerdict {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_st_59
-	_ = v_owner_matches_60
-	_ = v_guard_revision_61
-	_ = v_pin_matches_62
-	var _f5Ret_64 ProjectionVerdict
+	_ = v_st_62
+	_ = v_owner_matches_63
+	_ = v_guard_revision_64
+	_ = v_pin_matches_65
+	var _f5Ret_67 ProjectionVerdict
 	{
-		var _tmp_65 bool
-		_ = _tmp_65
-		var _tmp_66 bool
-		_ = _tmp_66
-		var _tmp_67 bool
-		_ = _tmp_67
 		var _tmp_68 bool
 		_ = _tmp_68
 		var _tmp_69 bool
 		_ = _tmp_69
-		_tmp_69 = v_st_59.Active
+		var _tmp_70 bool
+		_ = _tmp_70
+		var _tmp_71 bool
+		_ = _tmp_71
+		var _tmp_72 bool
+		_ = _tmp_72
+		_tmp_72 = v_st_62.Active
+		if _tmp_72 {
+			_tmp_71 = v_owner_matches_63
+		} else {
+			_tmp_71 = false
+		}
+		if _tmp_71 {
+			var _tmp_73 uint64
+			_ = _tmp_73
+			_tmp_73 = v_st_62.Revision
+			_tmp_70 = (_tmp_73 == v_guard_revision_64)
+		} else {
+			_tmp_70 = false
+		}
+		if _tmp_70 {
+			_tmp_69 = v_st_62.HasPin
+		} else {
+			_tmp_69 = false
+		}
 		if _tmp_69 {
-			_tmp_68 = v_owner_matches_60
+			_tmp_68 = v_pin_matches_65
 		} else {
 			_tmp_68 = false
 		}
-		if _tmp_68 {
-			var _tmp_70 uint64
-			_ = _tmp_70
-			_tmp_70 = v_st_59.Revision
-			_tmp_67 = f5Eq_72(_tmp_70, v_guard_revision_61)
-		} else {
-			_tmp_67 = false
-		}
-		if _tmp_67 {
-			_tmp_66 = v_st_59.HasPin
-		} else {
-			_tmp_66 = false
-		}
-		if _tmp_66 {
-			_tmp_65 = v_pin_matches_62
-		} else {
-			_tmp_65 = false
-		}
-		var v_fresh_73 bool = _tmp_65
-		_ = v_fresh_73
-		var _tmp_74 bool
-		_ = _tmp_74
-		_tmp_74 = !v_fresh_73
-		if _tmp_74 {
-			var _tmp_75 uint64
-			_ = _tmp_75
-			_tmp_75 = v_st_59.Epoch
-			_f5Ret_64 = ProjectionVerdict{Ok: true, Code: "stale", Message: "", State: v_st_59, Epoch: _tmp_75, ShouldLoad: false, CommitStatus: uint8(3), ShouldNotify: false}
-		} else {
-			var _tmp_76 bool
+		var v_fresh_74 bool = _tmp_68
+		_ = v_fresh_74
+		var _tmp_75 bool
+		_ = _tmp_75
+		_tmp_75 = !v_fresh_74
+		if _tmp_75 {
+			var _tmp_76 uint64
 			_ = _tmp_76
-			_tmp_76 = v_st_59.Ready
-			if _tmp_76 {
-				var _tmp_77 uint64
-				_ = _tmp_77
-				_tmp_77 = v_st_59.Epoch
-				_f5Ret_64 = ProjectionVerdict{Ok: true, Code: "already_applied", Message: "", State: v_st_59, Epoch: _tmp_77, ShouldLoad: false, CommitStatus: uint8(2), ShouldNotify: false}
+			_tmp_76 = v_st_62.Epoch
+			_f5Ret_67 = ProjectionVerdict{Ok: true, Code: "stale", Message: "", State: v_st_62, Epoch: _tmp_76, ShouldLoad: false, CommitStatus: uint8(3), ShouldNotify: false}
+		} else {
+			var _tmp_77 bool
+			_ = _tmp_77
+			_tmp_77 = v_st_62.Ready
+			if _tmp_77 {
+				var _tmp_78 uint64
+				_ = _tmp_78
+				_tmp_78 = v_st_62.Epoch
+				_f5Ret_67 = ProjectionVerdict{Ok: true, Code: "already_applied", Message: "", State: v_st_62, Epoch: _tmp_78, ShouldLoad: false, CommitStatus: uint8(2), ShouldNotify: false}
 			} else {
 				{
-					var _tmp_78 ProjectionState
-					_ = _tmp_78
-					_rec_79 := v_st_59
-					_rec_79.Ready = true
-					_tmp_78 = _rec_79
-					var v_next_st_80 ProjectionState = _tmp_78
-					_ = v_next_st_80
-					var _tmp_81 uint64
-					_ = _tmp_81
-					_tmp_81 = v_st_59.Epoch
-					_f5Ret_64 = ProjectionVerdict{Ok: true, Code: "applied", Message: "", State: v_next_st_80, Epoch: _tmp_81, ShouldLoad: false, CommitStatus: uint8(1), ShouldNotify: true}
+					var _tmp_79 ProjectionState
+					_ = _tmp_79
+					_rec_80 := v_st_62
+					_rec_80.Ready = true
+					_tmp_79 = _rec_80
+					var v_next_st_81 ProjectionState = _tmp_79
+					_ = v_next_st_81
+					var _tmp_82 uint64
+					_ = _tmp_82
+					_tmp_82 = v_st_62.Epoch
+					_f5Ret_67 = ProjectionVerdict{Ok: true, Code: "applied", Message: "", State: v_next_st_81, Epoch: _tmp_82, ShouldLoad: false, CommitStatus: uint8(1), ShouldNotify: true}
 				}
 			}
 		}
 	}
-	return _f5Ret_64
+	return _f5Ret_67
 }
 
-func CommitStep(v_st_59 ProjectionState, v_owner_matches_60 bool, v_guard_revision_61 uint64, v_pin_matches_62 bool) ProjectionVerdict {
-	return f5Impl_commit_step(0, v_st_59, v_owner_matches_60, v_guard_revision_61, v_pin_matches_62)
+func CommitStep(v_st_62 ProjectionState, v_owner_matches_63 bool, v_guard_revision_64 uint64, v_pin_matches_65 bool) ProjectionVerdict {
+	return f5Impl_commit_step(0, v_st_62, v_owner_matches_63, v_guard_revision_64, v_pin_matches_65)
 }
 
 // TryCommitStep validates bounds before evaluation and converts runtime traps to error.
-func TryCommitStep(v_st_59 ProjectionState, v_owner_matches_60 bool, v_guard_revision_61 uint64, v_pin_matches_62 bool) (ret ProjectionVerdict, err error) {
+func TryCommitStep(v_st_62 ProjectionState, v_owner_matches_63 bool, v_guard_revision_64 uint64, v_pin_matches_65 bool) (ret ProjectionVerdict, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -735,55 +490,55 @@ func TryCommitStep(v_st_59 ProjectionState, v_owner_matches_60 bool, v_guard_rev
 			panic(r)
 		}
 	}()
-	return CommitStep(v_st_59, v_owner_matches_60, v_guard_revision_61, v_pin_matches_62), nil
+	return CommitStep(v_st_62, v_owner_matches_63, v_guard_revision_64, v_pin_matches_65), nil
 }
 
-func f5Impl_release_step(f5Depth int, v_st_82 ProjectionState, v_owner_matches_83 bool) ProjectionVerdict {
+func f5Impl_release_step(f5Depth int, v_st_84 ProjectionState, v_owner_matches_85 bool) ProjectionVerdict {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_st_82
-	_ = v_owner_matches_83
-	var _f5Ret_85 ProjectionVerdict
-	var _tmp_86 bool
-	_ = _tmp_86
-	var _tmp_87 bool
-	_ = _tmp_87
+	_ = v_st_84
+	_ = v_owner_matches_85
+	var _f5Ret_87 ProjectionVerdict
 	var _tmp_88 bool
 	_ = _tmp_88
-	_tmp_88 = v_st_82.Active
-	_tmp_87 = !_tmp_88
-	if _tmp_87 {
-		_tmp_86 = true
+	var _tmp_89 bool
+	_ = _tmp_89
+	var _tmp_90 bool
+	_ = _tmp_90
+	_tmp_90 = v_st_84.Active
+	_tmp_89 = !_tmp_90
+	if _tmp_89 {
+		_tmp_88 = true
 	} else {
-		_tmp_86 = !v_owner_matches_83
+		_tmp_88 = !v_owner_matches_85
 	}
-	if _tmp_86 {
-		_f5Ret_85 = f5Impl_err_pv(f5Depth, v_st_82, "owner_changed", "projection: owner changed before release")
+	if _tmp_88 {
+		_f5Ret_87 = f5Impl_err_pv(f5Depth, v_st_84, "owner_changed", "projection: owner changed before release")
 	} else {
 		{
-			var _tmp_89 ProjectionState
-			_ = _tmp_89
-			_rec_90 := v_st_82
-			_rec_90.Active = false
-			_rec_90.Ready = false
-			_tmp_89 = _rec_90
-			var v_next_st_91 ProjectionState = _tmp_89
-			_ = v_next_st_91
-			var _tmp_92 uint64
-			_ = _tmp_92
-			_tmp_92 = v_st_82.Epoch
-			_f5Ret_85 = ProjectionVerdict{Ok: true, Code: "ok", Message: "", State: v_next_st_91, Epoch: _tmp_92, ShouldLoad: false, CommitStatus: uint8(0), ShouldNotify: false}
+			var _tmp_91 ProjectionState
+			_ = _tmp_91
+			_rec_92 := v_st_84
+			_rec_92.Active = false
+			_rec_92.Ready = false
+			_tmp_91 = _rec_92
+			var v_next_st_93 ProjectionState = _tmp_91
+			_ = v_next_st_93
+			var _tmp_94 uint64
+			_ = _tmp_94
+			_tmp_94 = v_st_84.Epoch
+			_f5Ret_87 = ProjectionVerdict{Ok: true, Code: "ok", Message: "", State: v_next_st_93, Epoch: _tmp_94, ShouldLoad: false, CommitStatus: uint8(0), ShouldNotify: false}
 		}
 	}
-	return _f5Ret_85
+	return _f5Ret_87
 }
 
-func ReleaseStep(v_st_82 ProjectionState, v_owner_matches_83 bool) ProjectionVerdict {
-	return f5Impl_release_step(0, v_st_82, v_owner_matches_83)
+func ReleaseStep(v_st_84 ProjectionState, v_owner_matches_85 bool) ProjectionVerdict {
+	return f5Impl_release_step(0, v_st_84, v_owner_matches_85)
 }
 
 // TryReleaseStep validates bounds before evaluation and converts runtime traps to error.
-func TryReleaseStep(v_st_82 ProjectionState, v_owner_matches_83 bool) (ret ProjectionVerdict, err error) {
+func TryReleaseStep(v_st_84 ProjectionState, v_owner_matches_85 bool) (ret ProjectionVerdict, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -793,100 +548,94 @@ func TryReleaseStep(v_st_82 ProjectionState, v_owner_matches_83 bool) (ret Proje
 			panic(r)
 		}
 	}()
-	return ReleaseStep(v_st_82, v_owner_matches_83), nil
+	return ReleaseStep(v_st_84, v_owner_matches_85), nil
 }
 
 func f5Impl_spec_projection_lifecycle_ok(f5Depth int) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	var _f5Ret_93 bool
+	var _f5Ret_96 bool
 	{
-		var _tmp_94 ProjectionVerdict
-		_ = _tmp_94
-		_tmp_94 = f5Impl_validate_init(f5Depth, true, true)
-		var v_v0_95 ProjectionVerdict = _tmp_94
-		_ = v_v0_95
-		var _tmp_96 ProjectionVerdict
-		_ = _tmp_96
-		var _tmp_97 ProjectionState
+		var _tmp_97 ProjectionVerdict
 		_ = _tmp_97
-		_tmp_97 = v_v0_95.State
-		_tmp_96 = f5Impl_recover_step(f5Depth, _tmp_97, true, true)
-		var v_r1_98 ProjectionVerdict = _tmp_96
-		_ = v_r1_98
-		var _tmp_99 ProjectionState
+		_tmp_97 = f5Impl_validate_init(f5Depth, true, true)
+		var v_v0_98 ProjectionVerdict = _tmp_97
+		_ = v_v0_98
+		var _tmp_99 ProjectionVerdict
 		_ = _tmp_99
 		var _tmp_100 ProjectionState
 		_ = _tmp_100
-		_tmp_100 = v_r1_98.State
-		_tmp_99 = f5Impl_approve_silent(f5Depth, _tmp_100, true)
-		var v_s2_101 ProjectionState = _tmp_99
-		_ = v_s2_101
-		var _tmp_102 ProjectionVerdict
+		_tmp_100 = v_v0_98.State
+		_tmp_99 = f5Impl_recover_step(f5Depth, _tmp_100, true, true)
+		var v_r1_101 ProjectionVerdict = _tmp_99
+		_ = v_r1_101
+		var _tmp_102 ProjectionState
 		_ = _tmp_102
-		_tmp_102 = f5Impl_next_preflight(f5Depth, v_s2_101, true, int64(1), int64(1024))
-		var v_n1_103 ProjectionVerdict = _tmp_102
-		_ = v_n1_103
-		var _tmp_104 ProjectionState
-		_ = _tmp_104
-		_tmp_104 = f5Impl_approve_silent(f5Depth, v_s2_101, true)
-		var v_s3_105 ProjectionState = _tmp_104
-		_ = v_s3_105
-		var _tmp_106 ProjectionVerdict
-		_ = _tmp_106
-		var _tmp_107 uint64
+		var _tmp_103 ProjectionState
+		_ = _tmp_103
+		_tmp_103 = v_r1_101.State
+		_tmp_102 = f5Impl_approve_silent(f5Depth, _tmp_103, true)
+		var v_s2_104 ProjectionState = _tmp_102
+		_ = v_s2_104
+		var _tmp_105 ProjectionVerdict
+		_ = _tmp_105
+		_tmp_105 = f5Impl_next_preflight(f5Depth, v_s2_104, true, int64(1), int64(1024))
+		var v_n1_106 ProjectionVerdict = _tmp_105
+		_ = v_n1_106
+		var _tmp_107 ProjectionState
 		_ = _tmp_107
-		var _tmp_108 ProjectionState
-		_ = _tmp_108
-		_tmp_108 = v_n1_103.State
-		_tmp_107 = _tmp_108.Revision
-		_tmp_106 = f5Impl_commit_step(f5Depth, v_s3_105, true, _tmp_107, true)
-		var v_c_stale_109 ProjectionVerdict = _tmp_106
-		_ = v_c_stale_109
-		var _tmp_110 ProjectionVerdict
+		_tmp_107 = f5Impl_approve_silent(f5Depth, v_s2_104, true)
+		var v_s3_108 ProjectionState = _tmp_107
+		_ = v_s3_108
+		var _tmp_109 ProjectionVerdict
+		_ = _tmp_109
+		var _tmp_110 uint64
 		_ = _tmp_110
-		_tmp_110 = f5Impl_next_preflight(f5Depth, v_s3_105, true, int64(1), int64(1024))
-		var v_n2_111 ProjectionVerdict = _tmp_110
-		_ = v_n2_111
-		var _tmp_112 ProjectionVerdict
-		_ = _tmp_112
-		var _tmp_113 uint64
+		var _tmp_111 ProjectionState
+		_ = _tmp_111
+		_tmp_111 = v_n1_106.State
+		_tmp_110 = _tmp_111.Revision
+		_tmp_109 = f5Impl_commit_step(f5Depth, v_s3_108, true, _tmp_110, true)
+		var v_c_stale_112 ProjectionVerdict = _tmp_109
+		_ = v_c_stale_112
+		var _tmp_113 ProjectionVerdict
 		_ = _tmp_113
-		var _tmp_114 ProjectionState
-		_ = _tmp_114
-		_tmp_114 = v_n2_111.State
-		_tmp_113 = _tmp_114.Revision
-		_tmp_112 = f5Impl_commit_step(f5Depth, v_s3_105, true, _tmp_113, true)
-		var v_c_ok_115 ProjectionVerdict = _tmp_112
-		_ = v_c_ok_115
-		var _tmp_116 ProjectionVerdict
+		_tmp_113 = f5Impl_next_preflight(f5Depth, v_s3_108, true, int64(1), int64(1024))
+		var v_n2_114 ProjectionVerdict = _tmp_113
+		_ = v_n2_114
+		var _tmp_115 ProjectionVerdict
+		_ = _tmp_115
+		var _tmp_116 uint64
 		_ = _tmp_116
 		var _tmp_117 ProjectionState
 		_ = _tmp_117
-		_tmp_117 = v_c_ok_115.State
-		var _tmp_118 uint64
-		_ = _tmp_118
-		var _tmp_119 ProjectionState
+		_tmp_117 = v_n2_114.State
+		_tmp_116 = _tmp_117.Revision
+		_tmp_115 = f5Impl_commit_step(f5Depth, v_s3_108, true, _tmp_116, true)
+		var v_c_ok_118 ProjectionVerdict = _tmp_115
+		_ = v_c_ok_118
+		var _tmp_119 ProjectionVerdict
 		_ = _tmp_119
-		_tmp_119 = v_n2_111.State
-		_tmp_118 = _tmp_119.Revision
-		_tmp_116 = f5Impl_commit_step(f5Depth, _tmp_117, true, _tmp_118, true)
-		var v_c_dup_120 ProjectionVerdict = _tmp_116
-		_ = v_c_dup_120
-		var _tmp_121 ProjectionVerdict
+		var _tmp_120 ProjectionState
+		_ = _tmp_120
+		_tmp_120 = v_c_ok_118.State
+		var _tmp_121 uint64
 		_ = _tmp_121
 		var _tmp_122 ProjectionState
 		_ = _tmp_122
-		_tmp_122 = v_c_dup_120.State
-		_tmp_121 = f5Impl_release_step(f5Depth, _tmp_122, true)
-		var v_rel_123 ProjectionVerdict = _tmp_121
-		_ = v_rel_123
-		var _tmp_124 bool
+		_tmp_122 = v_n2_114.State
+		_tmp_121 = _tmp_122.Revision
+		_tmp_119 = f5Impl_commit_step(f5Depth, _tmp_120, true, _tmp_121, true)
+		var v_c_dup_123 ProjectionVerdict = _tmp_119
+		_ = v_c_dup_123
+		var _tmp_124 ProjectionVerdict
 		_ = _tmp_124
-		var _tmp_125 bool
+		var _tmp_125 ProjectionState
 		_ = _tmp_125
-		var _tmp_126 bool
-		_ = _tmp_126
+		_tmp_125 = v_c_dup_123.State
+		_tmp_124 = f5Impl_release_step(f5Depth, _tmp_125, true)
+		var v_rel_126 ProjectionVerdict = _tmp_124
+		_ = v_rel_126
 		var _tmp_127 bool
 		_ = _tmp_127
 		var _tmp_128 bool
@@ -901,83 +650,89 @@ func f5Impl_spec_projection_lifecycle_ok(f5Depth int) bool {
 		_ = _tmp_132
 		var _tmp_133 bool
 		_ = _tmp_133
-		_tmp_133 = v_v0_95.Ok
+		var _tmp_134 bool
+		_ = _tmp_134
+		var _tmp_135 bool
+		_ = _tmp_135
+		var _tmp_136 bool
+		_ = _tmp_136
+		_tmp_136 = v_v0_98.Ok
+		if _tmp_136 {
+			_tmp_135 = v_r1_101.Ok
+		} else {
+			_tmp_135 = false
+		}
+		if _tmp_135 {
+			var _tmp_137 uint64
+			_ = _tmp_137
+			_tmp_137 = v_r1_101.Epoch
+			_tmp_134 = (_tmp_137 == uint64(1))
+		} else {
+			_tmp_134 = false
+		}
+		if _tmp_134 {
+			_tmp_133 = v_n1_106.ShouldLoad
+		} else {
+			_tmp_133 = false
+		}
 		if _tmp_133 {
-			_tmp_132 = v_r1_98.Ok
+			var _tmp_138 uint8
+			_ = _tmp_138
+			_tmp_138 = v_c_stale_112.CommitStatus
+			_tmp_132 = (_tmp_138 == uint8(3))
 		} else {
 			_tmp_132 = false
 		}
 		if _tmp_132 {
-			var _tmp_134 uint64
-			_ = _tmp_134
-			_tmp_134 = v_r1_98.Epoch
-			_tmp_131 = f5Eq_72(_tmp_134, uint64(1))
+			var _tmp_139 uint8
+			_ = _tmp_139
+			_tmp_139 = v_c_ok_118.CommitStatus
+			_tmp_131 = (_tmp_139 == uint8(1))
 		} else {
 			_tmp_131 = false
 		}
 		if _tmp_131 {
-			_tmp_130 = v_n1_103.ShouldLoad
+			_tmp_130 = v_c_ok_118.ShouldNotify
 		} else {
 			_tmp_130 = false
 		}
 		if _tmp_130 {
-			var _tmp_135 uint8
-			_ = _tmp_135
-			_tmp_135 = v_c_stale_109.CommitStatus
-			_tmp_129 = f5Eq_137(_tmp_135, uint8(3))
+			var _tmp_140 uint8
+			_ = _tmp_140
+			_tmp_140 = v_c_dup_123.CommitStatus
+			_tmp_129 = (_tmp_140 == uint8(2))
 		} else {
 			_tmp_129 = false
 		}
 		if _tmp_129 {
-			var _tmp_138 uint8
-			_ = _tmp_138
-			_tmp_138 = v_c_ok_115.CommitStatus
-			_tmp_128 = f5Eq_137(_tmp_138, uint8(1))
+			_tmp_128 = v_rel_126.Ok
 		} else {
 			_tmp_128 = false
 		}
 		if _tmp_128 {
-			_tmp_127 = v_c_ok_115.ShouldNotify
+			var _tmp_141 bool
+			_ = _tmp_141
+			var _tmp_142 ProjectionState
+			_ = _tmp_142
+			_tmp_142 = v_rel_126.State
+			_tmp_141 = _tmp_142.Active
+			_tmp_127 = !_tmp_141
 		} else {
 			_tmp_127 = false
 		}
 		if _tmp_127 {
-			var _tmp_139 uint8
-			_ = _tmp_139
-			_tmp_139 = v_c_dup_120.CommitStatus
-			_tmp_126 = f5Eq_137(_tmp_139, uint8(2))
-		} else {
-			_tmp_126 = false
-		}
-		if _tmp_126 {
-			_tmp_125 = v_rel_123.Ok
-		} else {
-			_tmp_125 = false
-		}
-		if _tmp_125 {
-			var _tmp_140 bool
-			_ = _tmp_140
-			var _tmp_141 ProjectionState
-			_ = _tmp_141
-			_tmp_141 = v_rel_123.State
-			_tmp_140 = _tmp_141.Active
-			_tmp_124 = !_tmp_140
-		} else {
-			_tmp_124 = false
-		}
-		if _tmp_124 {
-			var _tmp_142 bool
-			_ = _tmp_142
-			var _tmp_143 ProjectionState
+			var _tmp_143 bool
 			_ = _tmp_143
-			_tmp_143 = v_rel_123.State
-			_tmp_142 = _tmp_143.Ready
-			_f5Ret_93 = !_tmp_142
+			var _tmp_144 ProjectionState
+			_ = _tmp_144
+			_tmp_144 = v_rel_126.State
+			_tmp_143 = _tmp_144.Ready
+			_f5Ret_96 = !_tmp_143
 		} else {
-			_f5Ret_93 = false
+			_f5Ret_96 = false
 		}
 	}
-	return _f5Ret_93
+	return _f5Ret_96
 }
 
 func SpecProjectionLifecycleOk() bool {
@@ -998,25 +753,25 @@ func TrySpecProjectionLifecycleOk() (ret bool, err error) {
 	return SpecProjectionLifecycleOk(), nil
 }
 
-func f5Impl_spec_projection_init_check(f5Depth int, v_is_proj_144 bool, v_has_loader_145 bool) bool {
+func f5Impl_spec_projection_init_check(f5Depth int, v_is_proj_145 bool, v_has_loader_146 bool) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_is_proj_144
-	_ = v_has_loader_145
-	var _f5Ret_146 bool
-	var _tmp_147 ProjectionVerdict
-	_ = _tmp_147
-	_tmp_147 = f5Impl_validate_init(f5Depth, v_is_proj_144, v_has_loader_145)
-	_f5Ret_146 = _tmp_147.Ok
-	return _f5Ret_146
+	_ = v_is_proj_145
+	_ = v_has_loader_146
+	var _f5Ret_147 bool
+	var _tmp_148 ProjectionVerdict
+	_ = _tmp_148
+	_tmp_148 = f5Impl_validate_init(f5Depth, v_is_proj_145, v_has_loader_146)
+	_f5Ret_147 = _tmp_148.Ok
+	return _f5Ret_147
 }
 
-func SpecProjectionInitCheck(v_is_proj_144 bool, v_has_loader_145 bool) bool {
-	return f5Impl_spec_projection_init_check(0, v_is_proj_144, v_has_loader_145)
+func SpecProjectionInitCheck(v_is_proj_145 bool, v_has_loader_146 bool) bool {
+	return f5Impl_spec_projection_init_check(0, v_is_proj_145, v_has_loader_146)
 }
 
 // TrySpecProjectionInitCheck validates bounds before evaluation and converts runtime traps to error.
-func TrySpecProjectionInitCheck(v_is_proj_144 bool, v_has_loader_145 bool) (ret bool, err error) {
+func TrySpecProjectionInitCheck(v_is_proj_145 bool, v_has_loader_146 bool) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1026,24 +781,24 @@ func TrySpecProjectionInitCheck(v_is_proj_144 bool, v_has_loader_145 bool) (ret 
 			panic(r)
 		}
 	}()
-	return SpecProjectionInitCheck(v_is_proj_144, v_has_loader_145), nil
+	return SpecProjectionInitCheck(v_is_proj_145, v_has_loader_146), nil
 }
 
-func f5Impl_spec_projection_size_ok(f5Depth int, v_size_148 int64) bool {
+func f5Impl_spec_projection_size_ok(f5Depth int, v_size_149 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_size_148
-	var _f5Ret_149 bool
-	_f5Ret_149 = f5Impl_next_validate_size(f5Depth, v_size_148, int64(512))
-	return _f5Ret_149
+	_ = v_size_149
+	var _f5Ret_150 bool
+	_f5Ret_150 = f5Impl_next_validate_size(f5Depth, v_size_149, int64(512))
+	return _f5Ret_150
 }
 
-func SpecProjectionSizeOk(v_size_148 int64) bool {
-	return f5Impl_spec_projection_size_ok(0, v_size_148)
+func SpecProjectionSizeOk(v_size_149 int64) bool {
+	return f5Impl_spec_projection_size_ok(0, v_size_149)
 }
 
 // TrySpecProjectionSizeOk validates bounds before evaluation and converts runtime traps to error.
-func TrySpecProjectionSizeOk(v_size_148 int64) (ret bool, err error) {
+func TrySpecProjectionSizeOk(v_size_149 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1053,43 +808,43 @@ func TrySpecProjectionSizeOk(v_size_148 int64) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return SpecProjectionSizeOk(v_size_148), nil
+	return SpecProjectionSizeOk(v_size_149), nil
 }
 
-func f5Impl_spec_projection_size_matches(f5Depth int, v_size_150 int64) bool {
+func f5Impl_spec_projection_size_matches(f5Depth int, v_size_151 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_size_150
-	var _f5Ret_151 bool
+	_ = v_size_151
+	var _f5Ret_152 bool
 	{
-		var _tmp_152 bool
-		_ = _tmp_152
-		_tmp_152 = f5Impl_next_validate_size(f5Depth, v_size_150, int64(512))
-		var v_got_153 bool = _tmp_152
-		_ = v_got_153
-		var _tmp_154 bool
-		_ = _tmp_154
+		var _tmp_153 bool
+		_ = _tmp_153
+		_tmp_153 = f5Impl_next_validate_size(f5Depth, v_size_151, int64(512))
+		var v_got_154 bool = _tmp_153
+		_ = v_got_154
 		var _tmp_155 bool
 		_ = _tmp_155
-		_tmp_155 = f5Cmp_46(v_size_150, int64(0)) >= 0
-		if _tmp_155 {
-			_tmp_154 = f5Cmp_46(v_size_150, int64(512)) <= 0
+		var _tmp_156 bool
+		_ = _tmp_156
+		_tmp_156 = (v_size_151 >= int64(0))
+		if _tmp_156 {
+			_tmp_155 = (v_size_151 <= int64(512))
 		} else {
-			_tmp_154 = false
+			_tmp_155 = false
 		}
-		var v_want_156 bool = _tmp_154
-		_ = v_want_156
-		_f5Ret_151 = f5Eq_158(v_got_153, v_want_156)
+		var v_want_157 bool = _tmp_155
+		_ = v_want_157
+		_f5Ret_152 = (v_got_154 == v_want_157)
 	}
-	return _f5Ret_151
+	return _f5Ret_152
 }
 
-func SpecProjectionSizeMatches(v_size_150 int64) bool {
-	return f5Impl_spec_projection_size_matches(0, v_size_150)
+func SpecProjectionSizeMatches(v_size_151 int64) bool {
+	return f5Impl_spec_projection_size_matches(0, v_size_151)
 }
 
 // TrySpecProjectionSizeMatches validates bounds before evaluation and converts runtime traps to error.
-func TrySpecProjectionSizeMatches(v_size_150 int64) (ret bool, err error) {
+func TrySpecProjectionSizeMatches(v_size_151 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -1099,5 +854,5 @@ func TrySpecProjectionSizeMatches(v_size_150 int64) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return SpecProjectionSizeMatches(v_size_150), nil
+	return SpecProjectionSizeMatches(v_size_151), nil
 }

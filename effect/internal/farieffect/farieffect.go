@@ -4,8 +4,6 @@ package farieffect
 import (
 	f5json "encoding/json"
 	f5fmt "fmt"
-	f5math "math"
-	f5bits "math/bits"
 	f5slices "slices"
 	f5sort "sort"
 	f5strings "strings"
@@ -36,11 +34,14 @@ type F5Unit struct{}
 const f5MaxCallDepth = 16
 
 func f5AssertDepth(depth int) int {
-	next := depth + 1
-	if next > f5MaxCallDepth {
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", next, f5MaxCallDepth)})
+	if depth >= f5MaxCallDepth {
+		f5TrapDepth(depth + 1)
 	}
-	return next
+	return depth + 1
+}
+
+func f5TrapDepth(depth int) {
+	panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", depth, f5MaxCallDepth)})
 }
 
 type F5Option[T any] struct {
@@ -135,212 +136,12 @@ func (t *F5Tuple2[T0, T1]) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func f5CheckFloat64(v float64, nanPol, infPol string) float64 {
-	if f5math.IsNaN(v) {
-		switch nanPol {
-		case "canonical":
-			return f5math.Float64frombits(0x7ff8000000000000)
-		case "allow":
-			return v
-		default:
-			panic(F5TrapError{Code: "F5-FLOAT", Message: "NaN rejected by Float64Policy"})
-		}
+func f5AddI64(a, b int64) int64 {
+	s := a + b
+	if ((s ^ a) & (s ^ b)) < 0 {
+		panic(F5TrapError{Code: "F5-BOUND", Message: "signed integer add overflow"})
 	}
-	if f5math.IsInf(v, 0) && infPol != "allow" {
-		panic(F5TrapError{Code: "F5-FLOAT", Message: "Inf rejected by Float64Policy"})
-	}
-	return v
-}
-
-func f5SignedRange[T ~int8 | ~int16 | ~int32 | ~int64]() (int64, int64) {
-	switch any(T(0)).(type) {
-	case int8:
-		return f5math.MinInt8, f5math.MaxInt8
-	case int16:
-		return f5math.MinInt16, f5math.MaxInt16
-	case int32:
-		return f5math.MinInt32, f5math.MaxInt32
-	default:
-		return f5math.MinInt64, f5math.MaxInt64
-	}
-}
-
-func f5UIntMax[T ~uint8 | ~uint16 | ~uint32 | ~uint64]() uint64 {
-	switch any(T(0)).(type) {
-	case uint8:
-		return f5math.MaxUint8
-	case uint16:
-		return f5math.MaxUint16
-	case uint32:
-		return f5math.MaxUint32
-	default:
-		return f5math.MaxUint64
-	}
-}
-
-func f5SignedNeg[T ~int8 | ~int16 | ~int32 | ~int64](v T, pol string) T {
-	minV, maxV := f5SignedRange[T]()
-	if int64(v) == minV {
-		if pol == "saturating" {
-			return T(maxV)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: "signed negation overflow"})
-	}
-	return -v
-}
-
-func f5SignedAbs[T ~int8 | ~int16 | ~int32 | ~int64](v T, pol string) T {
-	if v < 0 {
-		return f5SignedNeg(v, pol)
-	}
-	return v
-}
-
-func f5ShiftOp[T ~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64](v T, sh int64, bw int, op string) T {
-	if sh < 0 || sh >= int64(bw) {
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("shift %d out of range [0, %d)", sh, bw)})
-	}
-	if op == "shl" {
-		return v << uint(sh)
-	}
-	return v >> uint(sh)
-}
-
-func f5SignedBinOp[T ~int8 | ~int16 | ~int32 | ~int64](op string, a, b T, pol string) T {
-	minV, maxV := f5SignedRange[T]()
-	ai, bi := int64(a), int64(b)
-	var res int64
-	overflow := false
-	switch op {
-	case "add":
-		if (bi > 0 && ai > maxV-bi) || (bi < 0 && ai < minV-bi) {
-			overflow = true
-			if ai > 0 {
-				res = maxV
-			} else {
-				res = minV
-			}
-		} else {
-			res = ai + bi
-		}
-	case "sub":
-		if (bi < 0 && ai > maxV+bi) || (bi > 0 && ai < minV+bi) {
-			overflow = true
-			if ai >= 0 {
-				res = maxV
-			} else {
-				res = minV
-			}
-		} else {
-			res = ai - bi
-		}
-	case "mul":
-		if ai != 0 && bi != 0 {
-			if ai == minV && bi == -1 || bi == minV && ai == -1 {
-				overflow = true
-				res = maxV
-			} else {
-				hi, lo := f5bits.Mul64(uint64(absInt64(ai)), uint64(absInt64(bi)))
-				neg := (ai < 0) != (bi < 0)
-				if hi != 0 || (!neg && lo > uint64(maxV)) || (neg && lo > uint64(maxV)+1) {
-					overflow = true
-					if neg {
-						res = minV
-					} else {
-						res = maxV
-					}
-				} else if neg {
-					res = -int64(lo)
-				} else {
-					res = int64(lo)
-				}
-			}
-		}
-	case "div":
-		if bi == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "division by zero"})
-		}
-		if ai == minV && bi == -1 {
-			overflow = true
-			res = maxV
-		} else {
-			res = ai / bi
-		}
-	case "mod":
-		if bi == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "modulo by zero"})
-		}
-		if ai == minV && bi == -1 {
-			overflow = true
-			res = 0
-		} else {
-			res = ai % bi
-		}
-	}
-	if overflow {
-		if pol == "saturating" {
-			return T(res)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("signed integer %s overflow", op)})
-	}
-	return T(res)
-}
-
-func absInt64(x int64) uint64 {
-	if x < 0 {
-		return uint64(-(x + 1)) + 1
-	}
-	return uint64(x)
-}
-
-func f5UIntBinOp[T ~uint8 | ~uint16 | ~uint32 | ~uint64](op string, a, b T, pol string) T {
-	maxV := f5UIntMax[T]()
-	au, bu := uint64(a), uint64(b)
-	var res uint64
-	overflow := false
-	switch op {
-	case "add":
-		sum, c := f5bits.Add64(au, bu, 0)
-		if c != 0 || sum > maxV {
-			overflow = true
-			res = maxV
-		} else {
-			res = sum
-		}
-	case "sub":
-		diff, br := f5bits.Sub64(au, bu, 0)
-		if br != 0 {
-			overflow = true
-			res = 0
-		} else {
-			res = diff
-		}
-	case "mul":
-		hi, lo := f5bits.Mul64(au, bu)
-		if hi != 0 || lo > maxV {
-			overflow = true
-			res = maxV
-		} else {
-			res = lo
-		}
-	case "div":
-		if bu == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "division by zero"})
-		}
-		res = au / bu
-	case "mod":
-		if bu == 0 {
-			panic(F5TrapError{Code: "F5-BOUND", Message: "modulo by zero"})
-		}
-		res = au % bu
-	}
-	if overflow {
-		if pol == "saturating" {
-			return T(res)
-		}
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("unsigned integer %s overflow", op)})
-	}
-	return T(res)
+	return s
 }
 
 type F5MapEntry[K, V any] struct {
@@ -470,18 +271,6 @@ func f5Valid_2(v string) error {
 	return nil
 }
 
-func f5Cmp_54(a, b int64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Eq_55(a, b int64) bool { return f5Cmp_54(a, b) == 0 }
-
 func f5Valid_92(v F5Map[string, int64]) error {
 	if uint64(len(v.Entries)) > 16 {
 		return f5fmt.Errorf("map length %d exceeds max 16", len(v.Entries))
@@ -566,11 +355,17 @@ func TrySpecIsValidLookup(v_lookup_1 string) (ret bool, err error) {
 }
 
 func f5Impl_is_valid_disposition(f5Depth int, v_d_8 string) bool {
+	return f5Checked_is_valid_disposition(f5Depth, 0, v_d_8)
+}
+
+func f5Checked_is_valid_disposition(f5Depth int, f5Checked uint64, v_d_8 string) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
 	_ = v_d_8
-	if err := f5Valid_2(v_d_8); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	if f5Checked&0x1 == 0 {
+		if err := f5Valid_2(v_d_8); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
 	}
 	var _f5Ret_9 bool
 	var _tmp_10 bool
@@ -624,11 +419,17 @@ func TryIsValidDisposition(v_d_8 string) (ret bool, err error) {
 }
 
 func f5Impl_recover(f5Depth int, v_lookup_14 string, v_replay_15 ReplayInput) string {
+	return f5Checked_recover(f5Depth, 0, v_lookup_14, v_replay_15)
+}
+
+func f5Checked_recover(f5Depth int, f5Checked uint64, v_lookup_14 string, v_replay_15 ReplayInput) string {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
 	_ = v_lookup_14
-	if err := f5Valid_2(v_lookup_14); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	if f5Checked&0x1 == 0 {
+		if err := f5Valid_2(v_lookup_14); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
 	}
 	_ = v_replay_15
 	var _f5Ret_17 string
@@ -710,29 +511,35 @@ func TryRecover(v_lookup_14 string, v_replay_15 ReplayInput) (ret string, err er
 	return Recover(v_lookup_14, v_replay_15), nil
 }
 
-func f5Impl_spec_recover_flags(f5Depth int, v_lookup_26 string, v_gate_current_27 bool, v_durable_deduplication_28 bool) string {
-	f5Depth = f5AssertDepth(f5Depth)
-	_ = f5Depth
-	_ = v_lookup_26
-	if err := f5Valid_2(v_lookup_26); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
-	}
-	_ = v_gate_current_27
-	_ = v_durable_deduplication_28
-	var _f5Ret_29 string
-	var _tmp_30 ReplayInput
-	_ = _tmp_30
-	_tmp_30 = ReplayInput{GateCurrent: v_gate_current_27, DurableDeduplication: v_durable_deduplication_28}
-	_f5Ret_29 = f5Impl_recover(f5Depth, v_lookup_26, _tmp_30)
-	return _f5Ret_29
+func f5Impl_spec_recover_flags(f5Depth int, v_lookup_27 string, v_gate_current_28 bool, v_durable_deduplication_29 bool) string {
+	return f5Checked_spec_recover_flags(f5Depth, 0, v_lookup_27, v_gate_current_28, v_durable_deduplication_29)
 }
 
-func SpecRecoverFlags(v_lookup_26 string, v_gate_current_27 bool, v_durable_deduplication_28 bool) string {
-	return f5Impl_spec_recover_flags(0, v_lookup_26, v_gate_current_27, v_durable_deduplication_28)
+func f5Checked_spec_recover_flags(f5Depth int, f5Checked uint64, v_lookup_27 string, v_gate_current_28 bool, v_durable_deduplication_29 bool) string {
+	f5Depth = f5AssertDepth(f5Depth)
+	_ = f5Depth
+	_ = v_lookup_27
+	if f5Checked&0x1 == 0 {
+		if err := f5Valid_2(v_lookup_27); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
+	}
+	_ = v_gate_current_28
+	_ = v_durable_deduplication_29
+	var _f5Ret_30 string
+	var _tmp_31 ReplayInput
+	_ = _tmp_31
+	_tmp_31 = ReplayInput{GateCurrent: v_gate_current_28, DurableDeduplication: v_durable_deduplication_29}
+	_f5Ret_30 = f5Checked_recover(f5Depth, 0x1, v_lookup_27, _tmp_31)
+	return _f5Ret_30
+}
+
+func SpecRecoverFlags(v_lookup_27 string, v_gate_current_28 bool, v_durable_deduplication_29 bool) string {
+	return f5Impl_spec_recover_flags(0, v_lookup_27, v_gate_current_28, v_durable_deduplication_29)
 }
 
 // TrySpecRecoverFlags validates bounds before evaluation and converts runtime traps to error.
-func TrySpecRecoverFlags(v_lookup_26 string, v_gate_current_27 bool, v_durable_deduplication_28 bool) (ret string, err error) {
+func TrySpecRecoverFlags(v_lookup_27 string, v_gate_current_28 bool, v_durable_deduplication_29 bool) (ret string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -742,52 +549,60 @@ func TrySpecRecoverFlags(v_lookup_26 string, v_gate_current_27 bool, v_durable_d
 			panic(r)
 		}
 	}()
-	return SpecRecoverFlags(v_lookup_26, v_gate_current_27, v_durable_deduplication_28), nil
+	return SpecRecoverFlags(v_lookup_27, v_gate_current_28, v_durable_deduplication_29), nil
 }
 
-func f5Impl_compare_dispositions(f5Depth int, v_host_31 string, v_mater_32 string) ComparisonOutput {
+func f5Impl_compare_dispositions(f5Depth int, v_host_32 string, v_mater_33 string) ComparisonOutput {
+	return f5Checked_compare_dispositions(f5Depth, 0, v_host_32, v_mater_33)
+}
+
+func f5Checked_compare_dispositions(f5Depth int, f5Checked uint64, v_host_32 string, v_mater_33 string) ComparisonOutput {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_host_31
-	if err := f5Valid_2(v_host_31); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	_ = v_host_32
+	if f5Checked&0x1 == 0 {
+		if err := f5Valid_2(v_host_32); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
 	}
-	_ = v_mater_32
-	if err := f5Valid_2(v_mater_32); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	_ = v_mater_33
+	if f5Checked&0x2 == 0 {
+		if err := f5Valid_2(v_mater_33); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
 	}
-	var _f5Ret_33 ComparisonOutput
+	var _f5Ret_34 ComparisonOutput
 	{
-		var _tmp_34 bool
-		_ = _tmp_34
 		var _tmp_35 bool
 		_ = _tmp_35
 		var _tmp_36 bool
 		_ = _tmp_36
-		_tmp_36 = f5Impl_is_valid_disposition(f5Depth, v_host_31)
+		var _tmp_37 bool
+		_ = _tmp_37
+		_tmp_37 = f5Checked_is_valid_disposition(f5Depth, 0x1, v_host_32)
+		if _tmp_37 {
+			_tmp_36 = f5Checked_is_valid_disposition(f5Depth, 0x1, v_mater_33)
+		} else {
+			_tmp_36 = false
+		}
 		if _tmp_36 {
-			_tmp_35 = f5Impl_is_valid_disposition(f5Depth, v_mater_32)
+			_tmp_35 = (v_host_32 == v_mater_33)
 		} else {
 			_tmp_35 = false
 		}
-		if _tmp_35 {
-			_tmp_34 = (v_host_31 == v_mater_32)
-		} else {
-			_tmp_34 = false
-		}
-		var v_matched_37 bool = _tmp_34
-		_ = v_matched_37
-		_f5Ret_33 = ComparisonOutput{Host: v_host_31, Mater: v_mater_32, Matched: v_matched_37}
+		var v_matched_38 bool = _tmp_35
+		_ = v_matched_38
+		_f5Ret_34 = ComparisonOutput{Host: v_host_32, Mater: v_mater_33, Matched: v_matched_38}
 	}
-	return _f5Ret_33
+	return _f5Ret_34
 }
 
-func CompareDispositions(v_host_31 string, v_mater_32 string) ComparisonOutput {
-	return f5Impl_compare_dispositions(0, v_host_31, v_mater_32)
+func CompareDispositions(v_host_32 string, v_mater_33 string) ComparisonOutput {
+	return f5Impl_compare_dispositions(0, v_host_32, v_mater_33)
 }
 
 // TryCompareDispositions validates bounds before evaluation and converts runtime traps to error.
-func TryCompareDispositions(v_host_31 string, v_mater_32 string) (ret ComparisonOutput, err error) {
+func TryCompareDispositions(v_host_32 string, v_mater_33 string) (ret ComparisonOutput, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -797,35 +612,43 @@ func TryCompareDispositions(v_host_31 string, v_mater_32 string) (ret Comparison
 			panic(r)
 		}
 	}()
-	return CompareDispositions(v_host_31, v_mater_32), nil
+	return CompareDispositions(v_host_32, v_mater_33), nil
 }
 
-func f5Impl_compare_recovery(f5Depth int, v_host_38 string, v_lookup_39 string, v_replay_40 ReplayInput) ComparisonOutput {
+func f5Impl_compare_recovery(f5Depth int, v_host_39 string, v_lookup_40 string, v_replay_41 ReplayInput) ComparisonOutput {
+	return f5Checked_compare_recovery(f5Depth, 0, v_host_39, v_lookup_40, v_replay_41)
+}
+
+func f5Checked_compare_recovery(f5Depth int, f5Checked uint64, v_host_39 string, v_lookup_40 string, v_replay_41 ReplayInput) ComparisonOutput {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_host_38
-	if err := f5Valid_2(v_host_38); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	_ = v_host_39
+	if f5Checked&0x1 == 0 {
+		if err := f5Valid_2(v_host_39); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
 	}
-	_ = v_lookup_39
-	if err := f5Valid_2(v_lookup_39); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	_ = v_lookup_40
+	if f5Checked&0x2 == 0 {
+		if err := f5Valid_2(v_lookup_40); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
 	}
-	_ = v_replay_40
-	var _f5Ret_42 ComparisonOutput
-	var _tmp_43 string
-	_ = _tmp_43
-	_tmp_43 = f5Impl_recover(f5Depth, v_lookup_39, v_replay_40)
-	_f5Ret_42 = f5Impl_compare_dispositions(f5Depth, v_host_38, _tmp_43)
-	return _f5Ret_42
+	_ = v_replay_41
+	var _f5Ret_43 ComparisonOutput
+	var _tmp_44 string
+	_ = _tmp_44
+	_tmp_44 = f5Checked_recover(f5Depth, 0x1, v_lookup_40, v_replay_41)
+	_f5Ret_43 = f5Checked_compare_dispositions(f5Depth, 0x1, v_host_39, _tmp_44)
+	return _f5Ret_43
 }
 
-func CompareRecovery(v_host_38 string, v_lookup_39 string, v_replay_40 ReplayInput) ComparisonOutput {
-	return f5Impl_compare_recovery(0, v_host_38, v_lookup_39, v_replay_40)
+func CompareRecovery(v_host_39 string, v_lookup_40 string, v_replay_41 ReplayInput) ComparisonOutput {
+	return f5Impl_compare_recovery(0, v_host_39, v_lookup_40, v_replay_41)
 }
 
 // TryCompareRecovery validates bounds before evaluation and converts runtime traps to error.
-func TryCompareRecovery(v_host_38 string, v_lookup_39 string, v_replay_40 ReplayInput) (ret ComparisonOutput, err error) {
+func TryCompareRecovery(v_host_39 string, v_lookup_40 string, v_replay_41 ReplayInput) (ret ComparisonOutput, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -835,36 +658,36 @@ func TryCompareRecovery(v_host_38 string, v_lookup_39 string, v_replay_40 Replay
 			panic(r)
 		}
 	}()
-	return CompareRecovery(v_host_38, v_lookup_39, v_replay_40), nil
+	return CompareRecovery(v_host_39, v_lookup_40, v_replay_41), nil
 }
 
-func f5Impl_spec_recover_matches(f5Depth int, v_lookup_44 string, v_gate_current_45 bool, v_durable_deduplication_46 bool, v_expected_47 string) bool {
+func f5Impl_spec_recover_matches(f5Depth int, v_lookup_46 string, v_gate_current_47 bool, v_durable_deduplication_48 bool, v_expected_49 string) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_lookup_44
-	if err := f5Valid_2(v_lookup_44); err != nil {
+	_ = v_lookup_46
+	if err := f5Valid_2(v_lookup_46); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	_ = v_gate_current_45
-	_ = v_durable_deduplication_46
-	_ = v_expected_47
-	if err := f5Valid_2(v_expected_47); err != nil {
+	_ = v_gate_current_47
+	_ = v_durable_deduplication_48
+	_ = v_expected_49
+	if err := f5Valid_2(v_expected_49); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	var _f5Ret_48 bool
-	var _tmp_49 string
-	_ = _tmp_49
-	_tmp_49 = f5Impl_spec_recover_flags(f5Depth, v_lookup_44, v_gate_current_45, v_durable_deduplication_46)
-	_f5Ret_48 = (_tmp_49 == v_expected_47)
-	return _f5Ret_48
+	var _f5Ret_50 bool
+	var _tmp_51 string
+	_ = _tmp_51
+	_tmp_51 = f5Checked_spec_recover_flags(f5Depth, 0x1, v_lookup_46, v_gate_current_47, v_durable_deduplication_48)
+	_f5Ret_50 = (_tmp_51 == v_expected_49)
+	return _f5Ret_50
 }
 
-func SpecRecoverMatches(v_lookup_44 string, v_gate_current_45 bool, v_durable_deduplication_46 bool, v_expected_47 string) bool {
-	return f5Impl_spec_recover_matches(0, v_lookup_44, v_gate_current_45, v_durable_deduplication_46, v_expected_47)
+func SpecRecoverMatches(v_lookup_46 string, v_gate_current_47 bool, v_durable_deduplication_48 bool, v_expected_49 string) bool {
+	return f5Impl_spec_recover_matches(0, v_lookup_46, v_gate_current_47, v_durable_deduplication_48, v_expected_49)
 }
 
 // TrySpecRecoverMatches validates bounds before evaluation and converts runtime traps to error.
-func TrySpecRecoverMatches(v_lookup_44 string, v_gate_current_45 bool, v_durable_deduplication_46 bool, v_expected_47 string) (ret bool, err error) {
+func TrySpecRecoverMatches(v_lookup_46 string, v_gate_current_47 bool, v_durable_deduplication_48 bool, v_expected_49 string) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -874,36 +697,36 @@ func TrySpecRecoverMatches(v_lookup_44 string, v_gate_current_45 bool, v_durable
 			panic(r)
 		}
 	}()
-	return SpecRecoverMatches(v_lookup_44, v_gate_current_45, v_durable_deduplication_46, v_expected_47), nil
+	return SpecRecoverMatches(v_lookup_46, v_gate_current_47, v_durable_deduplication_48, v_expected_49), nil
 }
 
-func f5Impl_spec_uncertain_invariant_ok(f5Depth int, v_mode_50 int64) bool {
+func f5Impl_spec_uncertain_invariant_ok(f5Depth int, v_mode_52 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_mode_50
-	var _f5Ret_51 bool
+	_ = v_mode_52
+	var _f5Ret_53 bool
 	{
-		var _tmp_52 bool
-		_ = _tmp_52
-		var _tmp_53 bool
-		_ = _tmp_53
-		_tmp_53 = f5Eq_55(v_mode_50, int64(1))
-		if _tmp_53 {
-			_tmp_52 = true
+		var _tmp_54 bool
+		_ = _tmp_54
+		var _tmp_55 bool
+		_ = _tmp_55
+		_tmp_55 = (v_mode_52 == int64(1))
+		if _tmp_55 {
+			_tmp_54 = true
 		} else {
-			_tmp_52 = f5Eq_55(v_mode_50, int64(3))
+			_tmp_54 = (v_mode_52 == int64(3))
 		}
-		var v_gate_current_56 bool = _tmp_52
+		var v_gate_current_56 bool = _tmp_54
 		_ = v_gate_current_56
 		var _tmp_57 bool
 		_ = _tmp_57
 		var _tmp_58 bool
 		_ = _tmp_58
-		_tmp_58 = f5Eq_55(v_mode_50, int64(2))
+		_tmp_58 = (v_mode_52 == int64(2))
 		if _tmp_58 {
 			_tmp_57 = true
 		} else {
-			_tmp_57 = f5Eq_55(v_mode_50, int64(3))
+			_tmp_57 = (v_mode_52 == int64(3))
 		}
 		var v_durable_dedup_59 bool = _tmp_57
 		_ = v_durable_dedup_59
@@ -920,20 +743,20 @@ func f5Impl_spec_uncertain_invariant_ok(f5Depth int, v_mode_50 int64) bool {
 			_tmp_62 = false
 		}
 		if _tmp_62 {
-			_f5Ret_51 = (v_got_61 == "retry_same")
+			_f5Ret_53 = (v_got_61 == "retry_same")
 		} else {
-			_f5Ret_51 = (v_got_61 == "hold")
+			_f5Ret_53 = (v_got_61 == "hold")
 		}
 	}
-	return _f5Ret_51
+	return _f5Ret_53
 }
 
-func SpecUncertainInvariantOk(v_mode_50 int64) bool {
-	return f5Impl_spec_uncertain_invariant_ok(0, v_mode_50)
+func SpecUncertainInvariantOk(v_mode_52 int64) bool {
+	return f5Impl_spec_uncertain_invariant_ok(0, v_mode_52)
 }
 
 // TrySpecUncertainInvariantOk validates bounds before evaluation and converts runtime traps to error.
-func TrySpecUncertainInvariantOk(v_mode_50 int64) (ret bool, err error) {
+func TrySpecUncertainInvariantOk(v_mode_52 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -943,7 +766,7 @@ func TrySpecUncertainInvariantOk(v_mode_50 int64) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return SpecUncertainInvariantOk(v_mode_50), nil
+	return SpecUncertainInvariantOk(v_mode_52), nil
 }
 
 func f5Impl_spec_compare_matched(f5Depth int, v_host_63 string, v_mater_64 string) bool {
@@ -960,7 +783,7 @@ func f5Impl_spec_compare_matched(f5Depth int, v_host_63 string, v_mater_64 strin
 	var _f5Ret_65 bool
 	var _tmp_66 ComparisonOutput
 	_ = _tmp_66
-	_tmp_66 = f5Impl_compare_dispositions(f5Depth, v_host_63, v_mater_64)
+	_tmp_66 = f5Checked_compare_dispositions(f5Depth, 0x3, v_host_63, v_mater_64)
 	_f5Ret_65 = _tmp_66.Matched
 	return _f5Ret_65
 }
@@ -1002,7 +825,7 @@ func f5Impl_spec_compare_recovery_matched(f5Depth int, v_host_67 string, v_looku
 	var _tmp_73 ReplayInput
 	_ = _tmp_73
 	_tmp_73 = ReplayInput{GateCurrent: v_gate_current_69, DurableDeduplication: v_durable_dedup_70}
-	_tmp_72 = f5Impl_compare_recovery(f5Depth, v_host_67, v_lookup_68, _tmp_73)
+	_tmp_72 = f5Checked_compare_recovery(f5Depth, 0x3, v_host_67, v_lookup_68, _tmp_73)
 	_f5Ret_71 = _tmp_72.Matched
 	return _f5Ret_71
 }
@@ -1026,11 +849,17 @@ func TrySpecCompareRecoveryMatched(v_host_67 string, v_lookup_68 string, v_gate_
 }
 
 func f5Impl_is_valid_shadow_counter(f5Depth int, v_counter_74 string) bool {
+	return f5Checked_is_valid_shadow_counter(f5Depth, 0, v_counter_74)
+}
+
+func f5Checked_is_valid_shadow_counter(f5Depth int, f5Checked uint64, v_counter_74 string) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
 	_ = v_counter_74
-	if err := f5Valid_2(v_counter_74); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	if f5Checked&0x1 == 0 {
+		if err := f5Valid_2(v_counter_74); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
 	}
 	var _f5Ret_75 bool
 	{
@@ -1112,15 +941,23 @@ func fn_is_valid_shadow_counter(v_counter_74 string) bool {
 }
 
 func f5Impl_shadow_map_put(f5Depth int, v_m_89 F5Map[string, int64], v_k_90 string, v_v_91 int64) F5Tuple2[bool, F5Map[string, int64]] {
+	return f5Checked_shadow_map_put(f5Depth, 0, v_m_89, v_k_90, v_v_91)
+}
+
+func f5Checked_shadow_map_put(f5Depth int, f5Checked uint64, v_m_89 F5Map[string, int64], v_k_90 string, v_v_91 int64) F5Tuple2[bool, F5Map[string, int64]] {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
 	_ = v_m_89
-	if err := f5Valid_92(v_m_89); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	if f5Checked&0x1 == 0 {
+		if err := f5Valid_92(v_m_89); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
 	}
 	_ = v_k_90
-	if err := f5Valid_2(v_k_90); err != nil {
-		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+	if f5Checked&0x2 == 0 {
+		if err := f5Valid_2(v_k_90); err != nil {
+			panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
+		}
 	}
 	_ = v_v_91
 	var _f5Ret_93 F5Tuple2[bool, F5Map[string, int64]]
@@ -1299,7 +1136,7 @@ func f5Impl_shadow_has_disagreements(f5Depth int, v_has_disagreements_125 bool, 
 	_ = v_disagreements_126
 	var _f5Ret_127 bool
 	if v_has_disagreements_125 {
-		_f5Ret_127 = f5Cmp_54(v_disagreements_126, int64(0)) > 0
+		_f5Ret_127 = (v_disagreements_126 > int64(0))
 	} else {
 		_f5Ret_127 = false
 	}
@@ -1339,7 +1176,7 @@ func f5Impl_shadow_set(f5Depth int, v_st_128 ShadowCounterState, v_counter_129 s
 	var _f5Ret_132 ShadowCounterOutcome
 	var _tmp_133 bool
 	_ = _tmp_133
-	_tmp_133 = f5Cmp_54(v_value_130, int64(0)) < 0
+	_tmp_133 = (v_value_130 < int64(0))
 	if _tmp_133 {
 		_f5Ret_132 = ShadowCounterOutcome{Ok: false, Code: "negative_count", State: v_st_128, DetailI64: v_value_130}
 	} else {
@@ -1347,7 +1184,7 @@ func f5Impl_shadow_set(f5Depth int, v_st_128 ShadowCounterState, v_counter_129 s
 		_ = _tmp_134
 		var _tmp_135 bool
 		_ = _tmp_135
-		_tmp_135 = f5Impl_is_valid_shadow_counter(f5Depth, v_counter_129)
+		_tmp_135 = f5Checked_is_valid_shadow_counter(f5Depth, 0x1, v_counter_129)
 		_tmp_134 = !_tmp_135
 		if _tmp_134 {
 			_f5Ret_132 = ShadowCounterOutcome{Ok: false, Code: "unknown_counter", State: v_st_128, DetailI64: int64(0)}
@@ -1358,7 +1195,7 @@ func f5Impl_shadow_set(f5Depth int, v_st_128 ShadowCounterState, v_counter_129 s
 				var _tmp_137 F5Map[string, int64]
 				_ = _tmp_137
 				_tmp_137 = v_st_128.Counters
-				_tmp_136 = f5Impl_shadow_map_put(f5Depth, _tmp_137, v_counter_129, v_value_130)
+				_tmp_136 = f5Checked_shadow_map_put(f5Depth, 0x2, _tmp_137, v_counter_129, v_value_130)
 				var v_put_res_138 F5Tuple2[bool, F5Map[string, int64]] = _tmp_136
 				_ = v_put_res_138
 				var _tmp_139 bool
@@ -1419,7 +1256,7 @@ func f5Impl_shadow_add(f5Depth int, v_st_144 ShadowCounterState, v_counter_145 s
 	var _f5Ret_147 ShadowCounterOutcome
 	var _tmp_148 bool
 	_ = _tmp_148
-	_tmp_148 = f5Cmp_54(v_delta_146, int64(0)) < 0
+	_tmp_148 = (v_delta_146 < int64(0))
 	if _tmp_148 {
 		_f5Ret_147 = ShadowCounterOutcome{Ok: false, Code: "negative_count", State: v_st_144, DetailI64: v_delta_146}
 	} else {
@@ -1427,7 +1264,7 @@ func f5Impl_shadow_add(f5Depth int, v_st_144 ShadowCounterState, v_counter_145 s
 		_ = _tmp_149
 		var _tmp_150 bool
 		_ = _tmp_150
-		_tmp_150 = f5Impl_is_valid_shadow_counter(f5Depth, v_counter_145)
+		_tmp_150 = f5Checked_is_valid_shadow_counter(f5Depth, 0x1, v_counter_145)
 		_tmp_149 = !_tmp_150
 		if _tmp_149 {
 			_f5Ret_147 = ShadowCounterOutcome{Ok: false, Code: "unknown_counter", State: v_st_144, DetailI64: int64(0)}
@@ -1450,7 +1287,7 @@ func f5Impl_shadow_add(f5Depth int, v_st_144 ShadowCounterState, v_counter_145 s
 				_ = v_cur_154
 				var _tmp_155 int64
 				_ = _tmp_155
-				_tmp_155 = f5SignedBinOp("add", v_cur_154, v_delta_146, "checked")
+				_tmp_155 = f5AddI64(v_cur_154, v_delta_146)
 				var v_next_val_156 int64 = _tmp_155
 				_ = v_next_val_156
 				var _tmp_157 F5Tuple2[bool, F5Map[string, int64]]
@@ -1458,7 +1295,7 @@ func f5Impl_shadow_add(f5Depth int, v_st_144 ShadowCounterState, v_counter_145 s
 				var _tmp_158 F5Map[string, int64]
 				_ = _tmp_158
 				_tmp_158 = v_st_144.Counters
-				_tmp_157 = f5Impl_shadow_map_put(f5Depth, _tmp_158, v_counter_145, v_next_val_156)
+				_tmp_157 = f5Checked_shadow_map_put(f5Depth, 0x2, _tmp_158, v_counter_145, v_next_val_156)
 				var v_put_res_159 F5Tuple2[bool, F5Map[string, int64]] = _tmp_157
 				_ = v_put_res_159
 				var _tmp_160 bool
@@ -1534,7 +1371,7 @@ func f5Impl_shadow_record(f5Depth int, v_st_165 ShadowCounterState, v_matched_16
 		if v_matched_166 {
 			_tmp_172 = v_cur_dis_171
 		} else {
-			_tmp_172 = f5SignedBinOp("add", v_cur_dis_171, int64(1), "checked")
+			_tmp_172 = f5AddI64(v_cur_dis_171, int64(1))
 		}
 		var v_next_dis_173 int64 = _tmp_172
 		_ = v_next_dis_173
@@ -1552,7 +1389,7 @@ func f5Impl_shadow_record(f5Depth int, v_st_165 ShadowCounterState, v_matched_16
 			var _tmp_178 int64
 			_ = _tmp_178
 			_tmp_178 = v_st_165.Matches
-			_tmp_177 = f5SignedBinOp("add", _tmp_178, int64(1), "checked")
+			_tmp_177 = f5AddI64(_tmp_178, int64(1))
 		} else {
 			_tmp_177 = v_st_165.Matches
 		}
@@ -1566,7 +1403,7 @@ func f5Impl_shadow_record(f5Depth int, v_st_165 ShadowCounterState, v_matched_16
 		var _tmp_182 int64
 		_ = _tmp_182
 		_tmp_182 = v_st_165.Total
-		_tmp_181 = f5SignedBinOp("add", _tmp_182, int64(1), "checked")
+		_tmp_181 = f5AddI64(_tmp_182, int64(1))
 		_f5Ret_167 = ShadowCounterState{Counters: _tmp_180, Total: _tmp_181, Matches: v_next_matches_179}
 	}
 	return _f5Ret_167
@@ -1881,7 +1718,7 @@ func f5Impl_spec_shadow_lifecycle_ok(f5Depth int) bool {
 			var _tmp_257 int64
 			_ = _tmp_257
 			_tmp_257 = v_o2_231.DetailI64
-			_tmp_251 = f5Eq_55(_tmp_257, int64(5))
+			_tmp_251 = (_tmp_257 == int64(5))
 		} else {
 			_tmp_251 = false
 		}
@@ -1889,7 +1726,7 @@ func f5Impl_spec_shadow_lifecycle_ok(f5Depth int) bool {
 			var _tmp_258 int64
 			_ = _tmp_258
 			_tmp_258 = v_st_238.Total
-			_tmp_250 = f5Eq_55(_tmp_258, int64(2))
+			_tmp_250 = (_tmp_258 == int64(2))
 		} else {
 			_tmp_250 = false
 		}
@@ -1897,7 +1734,7 @@ func f5Impl_spec_shadow_lifecycle_ok(f5Depth int) bool {
 			var _tmp_259 int64
 			_ = _tmp_259
 			_tmp_259 = v_st_238.Matches
-			_tmp_249 = f5Eq_55(_tmp_259, int64(1))
+			_tmp_249 = (_tmp_259 == int64(1))
 		} else {
 			_tmp_249 = false
 		}
@@ -1905,7 +1742,7 @@ func f5Impl_spec_shadow_lifecycle_ok(f5Depth int) bool {
 			var _tmp_260 int64
 			_ = _tmp_260
 			_tmp_260 = v_st_238.Disagreements
-			_tmp_248 = f5Eq_55(_tmp_260, int64(1))
+			_tmp_248 = (_tmp_260 == int64(1))
 		} else {
 			_tmp_248 = false
 		}
@@ -2008,7 +1845,7 @@ func f5Impl_spec_shadow_lifecycle_ok(f5Depth int) bool {
 			_ = _tmp_286
 			_tmp_286 = v_snap_240.Attempts
 			_tmp_285 = _tmp_286.Val
-			_tmp_243 = f5Eq_55(_tmp_285, int64(5))
+			_tmp_243 = (_tmp_285 == int64(5))
 		} else {
 			_tmp_243 = false
 		}
@@ -2038,7 +1875,7 @@ func f5Impl_spec_shadow_lifecycle_ok(f5Depth int) bool {
 			_ = _tmp_291
 			_tmp_291 = v_snap_240.Disagreements
 			_tmp_290 = _tmp_291.Val
-			_f5Ret_220 = f5Eq_55(_tmp_290, int64(1))
+			_f5Ret_220 = (_tmp_290 == int64(1))
 		} else {
 			_f5Ret_220 = false
 		}

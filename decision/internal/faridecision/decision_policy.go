@@ -28,11 +28,14 @@ func (e F5TrapError) Error() string { return f5fmt.Sprintf("%s: %s", e.Code, e.M
 const f5MaxCallDepth = 16
 
 func f5AssertDepth(depth int) int {
-	next := depth + 1
-	if next > f5MaxCallDepth {
-		panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", next, f5MaxCallDepth)})
+	if depth >= f5MaxCallDepth {
+		f5TrapDepth(depth + 1)
 	}
-	return next
+	return depth + 1
+}
+
+func f5TrapDepth(depth int) {
+	panic(F5TrapError{Code: "F5-BOUND", Message: f5fmt.Sprintf("call depth %d exceeds MaxCallDepth %d", depth, f5MaxCallDepth)})
 }
 
 type DecisionRequestCheck struct {
@@ -55,17 +58,7 @@ type AttemptOutcome struct {
 	ShouldSave   bool   `json:"should_save"`
 }
 
-func f5Cmp_9(a, b int64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
-}
-
-func f5Valid_26(v string) error {
+func f5Valid_27(v string) error {
 	if !f5utf8.ValidString(v) {
 		return f5fmt.Errorf("invalid UTF-8 string")
 	}
@@ -75,18 +68,6 @@ func f5Valid_26(v string) error {
 	_ = v
 	return nil
 }
-
-func f5Cmp_39(a, b bool) int {
-	if a == b {
-		return 0
-	}
-	if !a {
-		return -1
-	}
-	return 1
-}
-
-func f5Eq_40(a, b bool) bool { return f5Cmp_39(a, b) == 0 }
 
 func f5Impl_validate_request(f5Depth int, v_req_1 DecisionRequestCheck) bool {
 	f5Depth = f5AssertDepth(f5Depth)
@@ -116,7 +97,7 @@ func f5Impl_validate_request(f5Depth int, v_req_1 DecisionRequestCheck) bool {
 		var _tmp_8 int64
 		_ = _tmp_8
 		_tmp_8 = v_req_1.TtlNs
-		_tmp_4 = f5Cmp_9(_tmp_8, int64(0)) > 0
+		_tmp_4 = (_tmp_8 > int64(0))
 	} else {
 		_tmp_4 = false
 	}
@@ -179,30 +160,30 @@ func TryEvalLookup(v_live_hit_10 bool, v_delivered_hit_11 bool, v_req_12 Decisio
 	return EvalLookup(v_live_hit_10, v_delivered_hit_11, v_req_12), nil
 }
 
-func f5Impl_eval_complete_step(f5Depth int, v_has_err_17 bool, v_is_retired_18 bool) AttemptOutcome {
+func f5Impl_eval_complete_step(f5Depth int, v_has_err_18 bool, v_is_retired_19 bool) AttemptOutcome {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_has_err_17
-	_ = v_is_retired_18
-	var _f5Ret_19 AttemptOutcome
-	if v_has_err_17 {
-		if v_is_retired_18 {
-			_f5Ret_19 = AttemptOutcome{Action: "retry_retired", AdvanceEpoch: true, ShouldSave: false}
+	_ = v_has_err_18
+	_ = v_is_retired_19
+	var _f5Ret_20 AttemptOutcome
+	if v_has_err_18 {
+		if v_is_retired_19 {
+			_f5Ret_20 = AttemptOutcome{Action: "retry_retired", AdvanceEpoch: true, ShouldSave: false}
 		} else {
-			_f5Ret_19 = AttemptOutcome{Action: "fail", AdvanceEpoch: false, ShouldSave: false}
+			_f5Ret_20 = AttemptOutcome{Action: "fail", AdvanceEpoch: false, ShouldSave: false}
 		}
 	} else {
-		_f5Ret_19 = AttemptOutcome{Action: "validate", AdvanceEpoch: false, ShouldSave: false}
+		_f5Ret_20 = AttemptOutcome{Action: "validate", AdvanceEpoch: false, ShouldSave: false}
 	}
-	return _f5Ret_19
+	return _f5Ret_20
 }
 
-func EvalCompleteStep(v_has_err_17 bool, v_is_retired_18 bool) AttemptOutcome {
-	return f5Impl_eval_complete_step(0, v_has_err_17, v_is_retired_18)
+func EvalCompleteStep(v_has_err_18 bool, v_is_retired_19 bool) AttemptOutcome {
+	return f5Impl_eval_complete_step(0, v_has_err_18, v_is_retired_19)
 }
 
 // TryEvalCompleteStep validates bounds before evaluation and converts runtime traps to error.
-func TryEvalCompleteStep(v_has_err_17 bool, v_is_retired_18 bool) (ret AttemptOutcome, err error) {
+func TryEvalCompleteStep(v_has_err_18 bool, v_is_retired_19 bool) (ret AttemptOutcome, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -212,28 +193,28 @@ func TryEvalCompleteStep(v_has_err_17 bool, v_is_retired_18 bool) (ret AttemptOu
 			panic(r)
 		}
 	}()
-	return EvalCompleteStep(v_has_err_17, v_is_retired_18), nil
+	return EvalCompleteStep(v_has_err_18, v_is_retired_19), nil
 }
 
-func f5Impl_eval_validate_step(f5Depth int, v_valid_ok_20 bool) AttemptOutcome {
+func f5Impl_eval_validate_step(f5Depth int, v_valid_ok_21 bool) AttemptOutcome {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_valid_ok_20
-	var _f5Ret_21 AttemptOutcome
-	if v_valid_ok_20 {
-		_f5Ret_21 = AttemptOutcome{Action: "save", AdvanceEpoch: false, ShouldSave: true}
+	_ = v_valid_ok_21
+	var _f5Ret_22 AttemptOutcome
+	if v_valid_ok_21 {
+		_f5Ret_22 = AttemptOutcome{Action: "save", AdvanceEpoch: false, ShouldSave: true}
 	} else {
-		_f5Ret_21 = AttemptOutcome{Action: "reject", AdvanceEpoch: true, ShouldSave: false}
+		_f5Ret_22 = AttemptOutcome{Action: "reject", AdvanceEpoch: true, ShouldSave: false}
 	}
-	return _f5Ret_21
+	return _f5Ret_22
 }
 
-func EvalValidateStep(v_valid_ok_20 bool) AttemptOutcome {
-	return f5Impl_eval_validate_step(0, v_valid_ok_20)
+func EvalValidateStep(v_valid_ok_21 bool) AttemptOutcome {
+	return f5Impl_eval_validate_step(0, v_valid_ok_21)
 }
 
 // TryEvalValidateStep validates bounds before evaluation and converts runtime traps to error.
-func TryEvalValidateStep(v_valid_ok_20 bool) (ret AttemptOutcome, err error) {
+func TryEvalValidateStep(v_valid_ok_21 bool) (ret AttemptOutcome, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -243,45 +224,45 @@ func TryEvalValidateStep(v_valid_ok_20 bool) (ret AttemptOutcome, err error) {
 			panic(r)
 		}
 	}()
-	return EvalValidateStep(v_valid_ok_20), nil
+	return EvalValidateStep(v_valid_ok_21), nil
 }
 
-func f5Impl_spec_lookup_is(f5Depth int, v_live_hit_22 bool, v_delivered_hit_23 bool, v_ttl_ns_24 int64, v_want_action_25 string) bool {
+func f5Impl_spec_lookup_is(f5Depth int, v_live_hit_23 bool, v_delivered_hit_24 bool, v_ttl_ns_25 int64, v_want_action_26 string) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_live_hit_22
-	_ = v_delivered_hit_23
-	_ = v_ttl_ns_24
-	_ = v_want_action_25
-	if err := f5Valid_26(v_want_action_25); err != nil {
+	_ = v_live_hit_23
+	_ = v_delivered_hit_24
+	_ = v_ttl_ns_25
+	_ = v_want_action_26
+	if err := f5Valid_27(v_want_action_26); err != nil {
 		panic(F5TrapError{Code: "F5-BOUND", Message: err.Error()})
 	}
-	var _f5Ret_27 bool
+	var _f5Ret_28 bool
 	{
-		var _tmp_28 DecisionRequestCheck
-		_ = _tmp_28
-		_tmp_28 = DecisionRequestCheck{HasComplete: true, HasValidate: true, HasNew: true, TtlNs: v_ttl_ns_24, HasNow: true}
-		var v_req_29 DecisionRequestCheck = _tmp_28
-		_ = v_req_29
-		var _tmp_30 CacheLookupOutcome
-		_ = _tmp_30
-		_tmp_30 = f5Impl_eval_lookup(f5Depth, v_live_hit_22, v_delivered_hit_23, v_req_29)
-		var v_out_31 CacheLookupOutcome = _tmp_30
-		_ = v_out_31
-		var _tmp_32 string
-		_ = _tmp_32
-		_tmp_32 = v_out_31.Action
-		_f5Ret_27 = (_tmp_32 == v_want_action_25)
+		var _tmp_29 DecisionRequestCheck
+		_ = _tmp_29
+		_tmp_29 = DecisionRequestCheck{HasComplete: true, HasValidate: true, HasNew: true, TtlNs: v_ttl_ns_25, HasNow: true}
+		var v_req_30 DecisionRequestCheck = _tmp_29
+		_ = v_req_30
+		var _tmp_31 CacheLookupOutcome
+		_ = _tmp_31
+		_tmp_31 = f5Impl_eval_lookup(f5Depth, v_live_hit_23, v_delivered_hit_24, v_req_30)
+		var v_out_32 CacheLookupOutcome = _tmp_31
+		_ = v_out_32
+		var _tmp_33 string
+		_ = _tmp_33
+		_tmp_33 = v_out_32.Action
+		_f5Ret_28 = (_tmp_33 == v_want_action_26)
 	}
-	return _f5Ret_27
+	return _f5Ret_28
 }
 
-func SpecLookupIs(v_live_hit_22 bool, v_delivered_hit_23 bool, v_ttl_ns_24 int64, v_want_action_25 string) bool {
-	return f5Impl_spec_lookup_is(0, v_live_hit_22, v_delivered_hit_23, v_ttl_ns_24, v_want_action_25)
+func SpecLookupIs(v_live_hit_23 bool, v_delivered_hit_24 bool, v_ttl_ns_25 int64, v_want_action_26 string) bool {
+	return f5Impl_spec_lookup_is(0, v_live_hit_23, v_delivered_hit_24, v_ttl_ns_25, v_want_action_26)
 }
 
 // TrySpecLookupIs validates bounds before evaluation and converts runtime traps to error.
-func TrySpecLookupIs(v_live_hit_22 bool, v_delivered_hit_23 bool, v_ttl_ns_24 int64, v_want_action_25 string) (ret bool, err error) {
+func TrySpecLookupIs(v_live_hit_23 bool, v_delivered_hit_24 bool, v_ttl_ns_25 int64, v_want_action_26 string) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -291,37 +272,37 @@ func TrySpecLookupIs(v_live_hit_22 bool, v_delivered_hit_23 bool, v_ttl_ns_24 in
 			panic(r)
 		}
 	}()
-	return SpecLookupIs(v_live_hit_22, v_delivered_hit_23, v_ttl_ns_24, v_want_action_25), nil
+	return SpecLookupIs(v_live_hit_23, v_delivered_hit_24, v_ttl_ns_25, v_want_action_26), nil
 }
 
-func f5Impl_spec_ttl_matches(f5Depth int, v_ttl_ns_33 int64) bool {
+func f5Impl_spec_ttl_matches(f5Depth int, v_ttl_ns_34 int64) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	_ = v_ttl_ns_33
-	var _f5Ret_34 bool
+	_ = v_ttl_ns_34
+	var _f5Ret_35 bool
 	{
-		var _tmp_35 DecisionRequestCheck
-		_ = _tmp_35
-		_tmp_35 = DecisionRequestCheck{HasComplete: true, HasValidate: true, HasNew: true, TtlNs: v_ttl_ns_33, HasNow: true}
-		var v_req_36 DecisionRequestCheck = _tmp_35
-		_ = v_req_36
-		var _tmp_37 bool
-		_ = _tmp_37
-		_tmp_37 = f5Impl_validate_request(f5Depth, v_req_36)
+		var _tmp_36 DecisionRequestCheck
+		_ = _tmp_36
+		_tmp_36 = DecisionRequestCheck{HasComplete: true, HasValidate: true, HasNew: true, TtlNs: v_ttl_ns_34, HasNow: true}
+		var v_req_37 DecisionRequestCheck = _tmp_36
+		_ = v_req_37
 		var _tmp_38 bool
 		_ = _tmp_38
-		_tmp_38 = f5Cmp_9(v_ttl_ns_33, int64(0)) > 0
-		_f5Ret_34 = f5Eq_40(_tmp_37, _tmp_38)
+		_tmp_38 = f5Impl_validate_request(f5Depth, v_req_37)
+		var _tmp_39 bool
+		_ = _tmp_39
+		_tmp_39 = (v_ttl_ns_34 > int64(0))
+		_f5Ret_35 = (_tmp_38 == _tmp_39)
 	}
-	return _f5Ret_34
+	return _f5Ret_35
 }
 
-func SpecTtlMatches(v_ttl_ns_33 int64) bool {
-	return f5Impl_spec_ttl_matches(0, v_ttl_ns_33)
+func SpecTtlMatches(v_ttl_ns_34 int64) bool {
+	return f5Impl_spec_ttl_matches(0, v_ttl_ns_34)
 }
 
 // TrySpecTtlMatches validates bounds before evaluation and converts runtime traps to error.
-func TrySpecTtlMatches(v_ttl_ns_33 int64) (ret bool, err error) {
+func TrySpecTtlMatches(v_ttl_ns_34 int64) (ret bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if te, ok := r.(F5TrapError); ok {
@@ -331,76 +312,76 @@ func TrySpecTtlMatches(v_ttl_ns_33 int64) (ret bool, err error) {
 			panic(r)
 		}
 	}()
-	return SpecTtlMatches(v_ttl_ns_33), nil
+	return SpecTtlMatches(v_ttl_ns_34), nil
 }
 
 func f5Impl_spec_attempt_lifecycle_ok(f5Depth int) bool {
 	f5Depth = f5AssertDepth(f5Depth)
 	_ = f5Depth
-	var _f5Ret_41 bool
+	var _f5Ret_40 bool
 	{
-		var _tmp_42 AttemptOutcome
-		_ = _tmp_42
-		_tmp_42 = f5Impl_eval_complete_step(f5Depth, true, true)
-		var v_c_retry_43 AttemptOutcome = _tmp_42
-		_ = v_c_retry_43
-		var _tmp_44 AttemptOutcome
-		_ = _tmp_44
-		_tmp_44 = f5Impl_eval_complete_step(f5Depth, true, false)
-		var v_c_fail_45 AttemptOutcome = _tmp_44
-		_ = v_c_fail_45
-		var _tmp_46 AttemptOutcome
-		_ = _tmp_46
-		_tmp_46 = f5Impl_eval_complete_step(f5Depth, false, false)
-		var v_c_ok_47 AttemptOutcome = _tmp_46
-		_ = v_c_ok_47
-		var _tmp_48 AttemptOutcome
-		_ = _tmp_48
-		_tmp_48 = f5Impl_eval_validate_step(f5Depth, false)
-		var v_v_bad_49 AttemptOutcome = _tmp_48
-		_ = v_v_bad_49
-		var _tmp_50 AttemptOutcome
-		_ = _tmp_50
-		_tmp_50 = f5Impl_eval_validate_step(f5Depth, true)
-		var v_v_ok_51 AttemptOutcome = _tmp_50
-		_ = v_v_ok_51
+		var _tmp_41 AttemptOutcome
+		_ = _tmp_41
+		_tmp_41 = f5Impl_eval_complete_step(f5Depth, true, true)
+		var v_c_retry_42 AttemptOutcome = _tmp_41
+		_ = v_c_retry_42
+		var _tmp_43 AttemptOutcome
+		_ = _tmp_43
+		_tmp_43 = f5Impl_eval_complete_step(f5Depth, true, false)
+		var v_c_fail_44 AttemptOutcome = _tmp_43
+		_ = v_c_fail_44
+		var _tmp_45 AttemptOutcome
+		_ = _tmp_45
+		_tmp_45 = f5Impl_eval_complete_step(f5Depth, false, false)
+		var v_c_ok_46 AttemptOutcome = _tmp_45
+		_ = v_c_ok_46
+		var _tmp_47 AttemptOutcome
+		_ = _tmp_47
+		_tmp_47 = f5Impl_eval_validate_step(f5Depth, false)
+		var v_v_bad_48 AttemptOutcome = _tmp_47
+		_ = v_v_bad_48
+		var _tmp_49 AttemptOutcome
+		_ = _tmp_49
+		_tmp_49 = f5Impl_eval_validate_step(f5Depth, true)
+		var v_v_ok_50 AttemptOutcome = _tmp_49
+		_ = v_v_ok_50
+		var _tmp_51 bool
+		_ = _tmp_51
 		var _tmp_52 bool
 		_ = _tmp_52
 		var _tmp_53 bool
 		_ = _tmp_53
 		var _tmp_54 bool
 		_ = _tmp_54
-		var _tmp_55 bool
-		_ = _tmp_55
-		_tmp_55 = v_c_retry_43.AdvanceEpoch
-		if _tmp_55 {
-			var _tmp_56 bool
-			_ = _tmp_56
-			_tmp_56 = v_c_fail_45.AdvanceEpoch
-			_tmp_54 = !_tmp_56
-		} else {
-			_tmp_54 = false
-		}
+		_tmp_54 = v_c_retry_42.AdvanceEpoch
 		if _tmp_54 {
-			var _tmp_57 string
-			_ = _tmp_57
-			_tmp_57 = v_c_ok_47.Action
-			_tmp_53 = (_tmp_57 == "validate")
+			var _tmp_55 bool
+			_ = _tmp_55
+			_tmp_55 = v_c_fail_44.AdvanceEpoch
+			_tmp_53 = !_tmp_55
 		} else {
 			_tmp_53 = false
 		}
 		if _tmp_53 {
-			_tmp_52 = v_v_bad_49.AdvanceEpoch
+			var _tmp_56 string
+			_ = _tmp_56
+			_tmp_56 = v_c_ok_46.Action
+			_tmp_52 = (_tmp_56 == "validate")
 		} else {
 			_tmp_52 = false
 		}
 		if _tmp_52 {
-			_f5Ret_41 = v_v_ok_51.ShouldSave
+			_tmp_51 = v_v_bad_48.AdvanceEpoch
 		} else {
-			_f5Ret_41 = false
+			_tmp_51 = false
+		}
+		if _tmp_51 {
+			_f5Ret_40 = v_v_ok_50.ShouldSave
+		} else {
+			_f5Ret_40 = false
 		}
 	}
-	return _f5Ret_41
+	return _f5Ret_40
 }
 
 func SpecAttemptLifecycleOk() bool {
