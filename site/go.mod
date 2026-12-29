@@ -4,4 +4,4 @@ module github.com/WillBeebe/mater/site
 
 go 1.26.0
 
-require github.com/WillBeebe/mater v1.0.0
+require github.com/WillBeebe/mater v1.0.1
