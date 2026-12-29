@@ -18,18 +18,18 @@ type refProjectionView struct {
 }
 
 type refProjectionState struct {
-	mu          sync.Mutex
-	active      bool
-	owner       mater.Owner
-	revision    uint64
-	pin         string
-	ready       bool
-	pubPin      string
-	pubValue    string
-	pubUnavail  bool
-	published   chan struct{}
-	hooks       contracttest.ProjectionHooks
-	passCount   int
+	mu         sync.Mutex
+	active     bool
+	owner      mater.Owner
+	revision   uint64
+	pin        string
+	ready      bool
+	pubPin     string
+	pubValue   string
+	pubUnavail bool
+	published  chan struct{}
+	hooks      contracttest.ProjectionHooks
+	passCount  int
 }
 
 func newRefProjectionView(t *testing.T, hooks contracttest.ProjectionHooks) contracttest.ProjectionView {
