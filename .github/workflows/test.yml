@@ -1,0 +1,149 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GOWORK: "off"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  static-and-deps:
+    name: Static checks and dependencies
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: Check formatting (gofmt)
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+      - name: Download and verify modules
+        run: |
+          set -euo pipefail
+          go mod download
+          go mod verify
+      - name: Check dependency allowlist and boundaries
+        run: make check-deps
+      - name: Vet root module
+        run: go vet -mod=readonly ./...
+
+  test-root:
+    name: Test root module
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: Test root module with race detector
+        run: go test -mod=readonly -race -shuffle=on -count=1 ./...
+
+  test-site:
+    name: Test site module
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: site/go.sum
+      - name: Vet, test, and check site module
+        working-directory: site
+        run: |
+          set -euo pipefail
+          go vet -mod=readonly ./...
+          go test -mod=readonly -count=1 ./...
+          go run -mod=readonly . -check
+
+  test-cgo-disabled:
+    name: Test root module (CGO disabled)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: Test root module with CGO disabled
+        env:
+          CGO_ENABLED: "0"
+        run: go test -mod=readonly -count=1 ./...
+
+  test:
+    name: Test
+    needs: [static-and-deps, test-root, test-site, test-cgo-disabled]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Enforce all Mater checks succeeded
+        env:
+          RES_STATIC: ${{ needs.static-and-deps.result }}
+          RES_ROOT: ${{ needs.test-root.result }}
+          RES_SITE: ${{ needs.test-site.result }}
+          RES_CGO: ${{ needs.test-cgo-disabled.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for pair in \
+            "static-and-deps:${RES_STATIC}" \
+            "test-root:${RES_ROOT}" \
+            "test-site:${RES_SITE}" \
+            "test-cgo-disabled:${RES_CGO}"; do
+            name="${pair%%:*}"
+            res="${pair#*:}"
+            echo "${name}: ${res}"
+            if [[ "$res" != "success" ]]; then
+              echo "::error::Required job ${name} did not succeed (result=${res})"
+              failed=1
+            fi
+          done
+          exit "$failed"
