@@ -753,5 +753,28 @@ func (p Prepared) CachedParent(nodeID string) (CachedValue, bool) {
 	return cv, true
 }
 
+// ValidateCachedView checks a host-held view against this snapshot, including
+// views outside the current dirty set. It uses the same binding, codec and
+// transitive support checks as Prepare without running any reducers.
+//
+// Supply the expected view ID independently of the cache entry. A stale or
+// absent entry returns ErrRebuildRequired. A current denial or abstention is
+// a valid record, so require OutcomeValue before using the value.
+//
+// The host must authenticate the record and obtain a fresh snapshot at the
+// read boundary. Validation neither proves provenance nor replaces the
+// complete guard check at commit.
+func (p Prepared) ValidateCachedView(nodeID string, cached CachedValue) error {
+	if err := p.program.validatePrepared(p); err != nil {
+		return err
+	}
+	idx, ok := p.program.nodeIndex[nodeID]
+	if !ok || p.program.nodes[idx].node.Kind != graph.KindView {
+		return newKernelError(ErrInvalidInput, ClassSnapshot, CodeInvalidInput, "expected a declared view node")
+	}
+	_, err := p.program.validateCachedParent(&p.program.nodes[idx], cached, p.sources, p.sourceByID)
+	return err
+}
+
 // ByteSize returns the sum of verified payload byte lengths retained in p.
 func (p Prepared) ByteSize() int { return p.byteSize }
